@@ -49,6 +49,7 @@ Next time, click `viper.exe` again too.
 `F5` - Spawn Vehicle
 `F6` - Weapons
 `F7` - Clear Wanted Level
+`Ctrl+F7` / `Ctrl+Shift+F7` - Give $1,000 / $10,000 cash
 `F8` - Never Wanted
 `F9`  - God Mode
 `F10` - Spawn a Companion
@@ -57,7 +58,7 @@ Next time, click `viper.exe` again too.
 `Shift+F12` - What Am I Looking At
 
 ## Default Mods
-1. `viper_trainer`: Spawning vehicles, invincibility, weapons, etc.
+1. `viper_trainer`: Spawning vehicles, invincibility, weapons, cash, etc.
 
 ## Community Mods
 | Mod Name | Mod Link | Built By |

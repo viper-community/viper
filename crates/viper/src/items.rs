@@ -31,6 +31,10 @@ pub struct Item(u32);
 impl Item {
     /// "Body Armor", a consumable the player puts on from the inventory.
     pub const BODY_ARMOR: Item = Item(g::ITEM_BODY_ARMOR);
+    /// Cash (`currency_cash`): the count is the player's dollars in the wallet. Given like a picked
+    /// up item, so the wallet's own limit applies; a bank account holds its money elsewhere (and an
+    /// ATM moves cash there).
+    pub const CASH: Item = Item(0x7C40_7083);
 
     pub const fn from_hash(hash: u32) -> Self {
         Self(hash)
@@ -157,5 +161,6 @@ mod tests {
     fn items_by_hash() {
         assert_eq!(Item::BODY_ARMOR.hash(), 0xA4D3_299C);
         assert_eq!(Item::from_hash(5), Item(5));
+        assert_eq!(Item::CASH.hash(), viper_rt::hash::joaat("currency_cash"));
     }
 }

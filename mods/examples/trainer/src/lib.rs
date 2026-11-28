@@ -149,6 +149,10 @@ fn register(m: &mut Mod) {
 
     m.action("clear_wanted", Key::F7, |g| g.player()?.clear_wanted_level());
 
+    // Cash, through the inventory's own transaction (as a pickup adds it).
+    m.action("give_cash", viper::Chord::new(Key::F7).ctrl(), |g| give_cash(g, 1_000));
+    m.action("give_cash_big", viper::Chord::new(Key::F7).ctrl().shift(), |g| give_cash(g, 10_000));
+
     m.action("invincible", Key::F9, |g| {
         let me = g.player()?;
         let on = !me.is_invincible()?;
@@ -748,4 +752,13 @@ fn nearest_vehicle_model(g: &Game<'_>) -> Result<Model> {
             .ok_or(Error::NotFound),
         Err(e) => Err(e),
     }
+}
+
+/// Adds `n` dollars to the player's wallet (a moment later), and says so on screen.
+fn give_cash(g: &Game<'_>, n: u32) -> Result<()> {
+    let me = g.player()?;
+    viper::log!("give_cash: had {}, adding {n}", me.item_count(viper::Item::CASH).unwrap_or(0));
+    me.give_item(viper::Item::CASH, n)?;
+    let _ = g.notify(&alloc::format!("+${n}"));
+    Ok(())
 }
