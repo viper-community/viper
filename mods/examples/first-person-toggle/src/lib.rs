@@ -778,7 +778,7 @@ impl MenuHandler for ConfigMenu {
                     }
                 }
             },
-            MenuEvent::Closed | MenuEvent::Search { .. } | MenuEvent::Toggled { .. } | MenuEvent::Selected { .. } => {}
+            _ => {}
         }
         Ok(())
     }
