@@ -245,6 +245,24 @@ impl DataFile {
     }
 }
 
+/// Mounts the texture pack at `path` (a `.ttpf`, usually on a prefix from [`mount_folder`]; the
+/// extension may be left out) the way the game's content system does, then rebuilds the texture
+/// name index so models that load afterwards find the pack's textures by name, as the game's own.
+/// True when the pack is mounted (also when it already was). The record is kept for the session:
+/// the pack list may point at it.
+pub fn mount_texture_pack(path: &str) -> bool {
+    let Some(file) = DataFile::new(g::data_file::TYPE_TEXTURE_PACK, path.as_bytes()) else {
+        return false;
+    };
+    let file: &'static DataFile = Box::leak(Box::new(file));
+    // The loader's own result comes back through DataFile_Load (it returns what the loader does).
+    let ok = game_fn!(g::DATA_FILE_LOAD, fn(*const u8) -> u8)(file.ptr()) & 1 != 0;
+    if ok {
+        game_fn!(g::TEXTURE_INDEX_REBUILD, fn())();
+    }
+    ok
+}
+
 /// The index of the timecycle modifier with this name hash (namespace 0), if the game defines it.
 pub fn timecycle_modifier_index(name_hash: u32) -> Option<u32> {
     let i = game_fn!(g::TIMECYCLE_MODIFIER_INDEX, fn(usize, u32) -> u32)(game_addr(g::TIMECYCLE_MODIFIERS), name_hash);

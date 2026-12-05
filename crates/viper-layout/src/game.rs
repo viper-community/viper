@@ -2159,7 +2159,22 @@ pub mod data_file {
     /// `TIMECYCLEMOD_FILE`: timecycle modifiers (`<timecycle_modifier_data>` XML). The loader
     /// adds every modifier whose name isn't defined yet; unloading removes the file's modifiers.
     pub const TYPE_TIMECYCLE_MODIFIERS: i32 = 25;
+    /// A texture pack (`.ttpf`, the format of the game's `data/ttdb/<group>/*.ttpf`). The loader
+    /// (vtable RVA 0x0618_6950, registered for types 491 and 592) adds `.ttpf` to the path unless
+    /// it has it, opens the pack and appends it to the texture pack list (at most 255 packs); its
+    /// textures resolve by name only after [`TEXTURE_INDEX_REBUILD`]. Returns true when the pack
+    /// is mounted (also when it already was). A file name ending in `_<n>_<m>` (digits) makes the
+    /// pack shard `n` of mask `m` (`m + 1` a power of two): every key must then have
+    /// `key & m == n`, or the pack is taken unsharded.
+    pub const TYPE_TEXTURE_PACK: i32 = 491;
 }
+
+site!(
+    /// `void TexturePacks_RebuildIndex()`: takes the texture pack lock and rebuilds the index
+    /// from 64-bit texture name keys to pack entries (4096 buckets by `key & 0xFFF`), which the
+    /// game uses when a model's texture names are resolved. Mounting a pack invalidates it; the
+    /// game rebuilds it after its own batches of data files.
+    TEXTURE_INDEX_REBUILD, 0x01DA_5270, [0x41 0x57 0x41 0x56 0x56 0x57 0x53 0x48 0x83 0xec 0x30 0x8b 0x05 0x7f 0x7c 0x4f 0x07 0x49 0xbe 0x00 0x00 0x00 0x00 0xff]);
 
 site!(
     /// In `SET_TIMECYCLE_MODIFIER`'s implementation: `lea rcx, [rip+X]; call Timecycle_ModifierIndex`
@@ -3830,6 +3845,7 @@ pub const SUPPORTED: Build = Build {
         MOUNT_TABLE_READ,
         DATA_FILE_LOAD,
         DATA_FILE_UNLOAD,
+        TEXTURE_INDEX_REBUILD,
         TIMECYCLE_MODIFIERS_READ,
         TIMECYCLE_MODIFIER_INDEX,
         GET_CLOCK_DAY_OF_MONTH.handler,

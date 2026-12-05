@@ -118,6 +118,19 @@ impl Game<'_> {
         self.mount_folder(prefix, &path)
     }
 
+    /// Mounts a texture pack (`.ttpf`, the game's own texture pack format) so the game finds its
+    /// textures by name like its own: `path` is usually on a prefix the mod mounted
+    /// (`mymod:/packs/custom.ttpf`). Models that load afterwards and name a texture key of the
+    /// pack get it from there. The game drops packs mounted after a point when it unloads to that
+    /// point, so mount again if textures go missing after a session change.
+    pub fn mount_texture_pack(&self, path: &str) -> Result<()> {
+        if f::mount_texture_pack(path) {
+            Ok(())
+        } else {
+            Err(Error::Refused("the game didn't mount the texture pack"))
+        }
+    }
+
     /// Unmounts a prefix the mod mounted. The game's own prefixes are refused.
     pub fn unmount(&self, prefix: &str) -> Result<()> {
         if f::unmount(prefix) {
