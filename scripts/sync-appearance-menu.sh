@@ -53,7 +53,8 @@ fi
 SHA=$(git -C "$CACHE" rev-parse HEAD)
 SHORT=${SHA:0:7}
 
-field() { [ -f "$STAMP" ] && sed -n "s/^$1=//p" "$STAMP" || true; }
+# What main already holds (the committed stamp), so a failed build or commit is retried next run.
+field() { git show "HEAD:$STAMP" 2>/dev/null | sed -n "s/^$1=//p" || true; }
 OLD_SHA=$(field commit)
 OLD_PATCH=$(field framework_patch)
 
