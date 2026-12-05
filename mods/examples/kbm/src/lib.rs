@@ -9,6 +9,9 @@
 //! * `layout`: `"default"` (default), `"classic"`, or `"left-handed"`.
 //! * `prompts`: `"true"` (default) or `"false"` / `"0"` to disable prompt token rewriting.
 //! * `trace`: `"false"` (default) or `"true"` / `"1"` to log semantic action transitions.
+//! * `test_input`: `"false"` (default). Test farms only: `"true"` lets a test driver in the
+//!   process (debugctl's `kbm` command) hold keys as if typed, also while the window has no focus
+//!   (`test_input.rs`). Never set it for play.
 //! * `bind_<action>`: override any individual binding (e.g. `bind_jump = "Space"`, `bind_weapon_wheel = "Tab"`).
 //!
 //! Environment variable overrides:
@@ -16,6 +19,7 @@
 //! * `VIPER_KBM_LAYOUT=default|classic|left-handed` overrides `layout`.
 //! * `VIPER_KBM_PROMPTS=0` disables prompt rewriting.
 //! * `VIPER_KBM_TRACE=1` enables trace logging.
+//! * `VIPER_KBM_TEST_INPUT=1` turns on `test_input` (test farms only).
 
 #![cfg_attr(not(test), no_std)]
 
@@ -25,6 +29,7 @@ mod icon_movie;
 mod kbm;
 mod kbm_prompts;
 mod keycap_art;
+mod test_input;
 
 use viper::Mod;
 
@@ -90,6 +95,11 @@ fn register(m: &mut Mod) {
             viper::log!("kbm            not installed: {e}; skipping kbm_prompts install");
             return;
         }
+    }
+
+    if crate::test_input::switch_on() || m.setting("test_input").is_some_and(is_enabled_str) {
+        let published = kbm::enable_test_input();
+        viper::log!("kbm            TEST INPUT ON (injected keys accepted; not for play), block published={published}");
     }
 
     if prompts_enabled {

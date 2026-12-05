@@ -2126,26 +2126,99 @@ pub(crate) mod runtime {
         }
     }
 
-    fn sample_inputs(bindings: &KeyBindings) -> Option<InputState> {
-        let hwnd = host::focused_window()?;
-        ensure_wheel_hook(hwnd);
-        let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
-        let mut state = InputState {
-            vk_bits: [0; 4],
-            wheel,
+    // --- Test-only injected input (`test_input.rs`; off unless VIPER_KBM_TEST_INPUT=1) ---------
+    static TEST_ON: AtomicBool = AtomicBool::new(false);
+    static TEST_BLOCK: crate::test_input::Block = crate::test_input::Block::new();
+    /// The last post taken, the keys it holds and until when (this mod's clock). Only the pad
+    /// update thread touches these.
+    static TEST_SEQ: AtomicU32 = AtomicU32::new(0);
+    static TEST_KEYS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static TEST_UNTIL: AtomicU64 = AtomicU64::new(0);
+    static TEST_INJECTED: AtomicBool = AtomicBool::new(false);
+
+    /// Turns the injected-input hook on and publishes its block. Returns whether a driver can find it.
+    pub(crate) fn enable_test_input() -> bool {
+        TEST_SEQ.store(TEST_BLOCK.seq.load(Ordering::Acquire), Ordering::Relaxed);
+        TEST_ON.store(true, Ordering::Release);
+        crate::test_input::publish(&TEST_BLOCK)
+    }
+
+    /// The injected keys held now, and the wheel detents of a post taken this tick.
+    fn test_injected() -> ([u64; 4], i32) {
+        let now = viper::__private::rt::sys::now_ms();
+        let mut wheel = 0;
+        if let Some((seq, keys, hold, w)) = TEST_BLOCK.take(TEST_SEQ.load(Ordering::Relaxed)) {
+            TEST_SEQ.store(seq, Ordering::Relaxed);
+            for (slot, k) in TEST_KEYS.iter().zip(keys) {
+                slot.store(k, Ordering::Relaxed);
+            }
+            TEST_UNTIL.store(now + u64::from(hold), Ordering::Relaxed);
+            wheel = w;
+        }
+        if now >= TEST_UNTIL.load(Ordering::Relaxed) {
+            return ([0; 4], wheel);
+        }
+        ([0, 1, 2, 3].map(|i| TEST_KEYS[i].load(Ordering::Relaxed)), wheel)
+    }
+
+    /// Reports one tick's decision to the test block (only with the hook on).
+    fn test_report(ctx: PlayContext, raw: &InputState, plan: &TickPlan, focused: bool) {
+        let b = &TEST_BLOCK;
+        let kind = match ctx {
+            PlayContext::Vehicle { vehicle_kind, .. } => u32::from(vehicle_kind),
+            _ => 0,
         };
-        let mut polled = [0u64; 4];
-        for bind in bindings.all_binds() {
-            for &vk in bind.vks() {
-                let word = (vk >> 6) as usize;
-                let bit = 1u64 << (vk & 63);
-                if (polled[word] & bit) == 0 {
-                    polled[word] |= bit;
-                    if host::async_key_down(i32::from(vk)) {
-                        state.set_vk(vk);
+        b.ctx.store(u32::from(encode_ctx(ctx)) | (kind << 8), Ordering::Relaxed);
+        b.actions.store(plan.actions, Ordering::Relaxed);
+        b.pad_buttons.store(plan.pad_buttons, Ordering::Relaxed);
+        use crate::test_input::*;
+        let flags = if plan.right_trigger { F_RIGHT_TRIGGER } else { 0 }
+            | if plan.left_trigger { F_LEFT_TRIGGER } else { 0 }
+            | if plan.stick_y.is_some() { F_STICK_Y } else { 0 }
+            | if ctx != PlayContext::Menu { F_GAMEPLAY } else { 0 }
+            | if focused { F_FOCUSED } else { 0 }
+            | if TEST_INJECTED.load(Ordering::Relaxed) { F_INJECTED } else { 0 };
+        b.flags.store(flags, Ordering::Relaxed);
+        b.stick_x.store(plan.stick_x.to_bits(), Ordering::Relaxed);
+        b.stick_y.store(plan.stick_y.unwrap_or(0.0).to_bits(), Ordering::Relaxed);
+        for (slot, k) in b.seen_keys.iter().zip(raw.vk_bits) {
+            slot.store(k, Ordering::Relaxed);
+        }
+        b.ticks.fetch_add(1, Ordering::Release);
+    }
+
+    fn sample_inputs(bindings: &KeyBindings) -> Option<InputState> {
+        let test = TEST_ON.load(Ordering::Relaxed);
+        let focused = host::focused_window();
+        if focused.is_none() && !test {
+            return None;
+        }
+        let mut state = InputState::default();
+        if let Some(hwnd) = focused {
+            ensure_wheel_hook(hwnd);
+            state.wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+            let mut polled = [0u64; 4];
+            for bind in bindings.all_binds() {
+                for &vk in bind.vks() {
+                    let word = (vk >> 6) as usize;
+                    let bit = 1u64 << (vk & 63);
+                    if (polled[word] & bit) == 0 {
+                        polled[word] |= bit;
+                        if host::async_key_down(i32::from(vk)) {
+                            state.set_vk(vk);
+                        }
                     }
                 }
             }
+        }
+        if test {
+            // Test hook: the driver's keys go in as if they were down on the keyboard.
+            let (keys, wheel) = test_injected();
+            for (w, k) in state.vk_bits.iter_mut().zip(keys) {
+                *w |= k;
+            }
+            state.wheel = state.wheel.saturating_add(wheel);
+            TEST_INJECTED.store(keys != [0; 4] || wheel != 0, Ordering::Relaxed);
         }
         Some(state)
     }
@@ -2386,6 +2459,9 @@ pub(crate) mod runtime {
             note_kbm_active();
         }
         let plan = evaluate_with(&bindings, ctx, prompts, raw);
+        if TEST_ON.load(Ordering::Relaxed) {
+            test_report(ctx, &raw, &plan, host::focused_window().is_some());
+        }
 
         if trace_enabled() {
             static LAST_SIG: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -2812,6 +2888,19 @@ pub unsafe fn install(
     }
 }
 
+/// Turns on the test-only injected input (`test_input.rs`) after [`install`]. Returns whether
+/// its block was published (a driver can find it).
+pub fn enable_test_input() -> bool {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        runtime::enable_test_input()
+    }
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3198,6 +3287,19 @@ mod tests {
                 plan.actions, 0,
                 "bind={bind:?} must not duplicate directional SemActions alongside PAD_*"
             );
+        }
+    }
+
+    #[test]
+    fn test_input_tables_match() {
+        for a in SemAction::all() {
+            assert_eq!(crate::test_input::ACTION_NAMES[a as usize], alloc::format!("{a:?}"));
+        }
+        for (i, bit) in [PAD_MENU, PAD_VIEW, PAD_A, PAD_B, PAD_X, PAD_Y, PAD_UP, PAD_DOWN, PAD_LEFT, PAD_RIGHT, PAD_LB, PAD_RB, PAD_LS, PAD_RS]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(bit, 1 << i, "{}", crate::test_input::PAD_NAMES[i]);
         }
     }
 
