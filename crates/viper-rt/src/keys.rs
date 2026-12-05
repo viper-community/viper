@@ -308,6 +308,49 @@ impl KeyState for KeyTable {
 ///
 /// Only meaningful inside a patched game.
 pub fn read_game_keyboard() -> KeyTable {
+    let mut t = read_game_keyboard_raw();
+    merge_injected(&mut t);
+    t
+}
+
+/// Test-only injected keys (debugctl `vkey`): virtual keys held down until a local time, merged
+/// into every [`read_game_keyboard`] result. A headless game has no keyboard, and writes to the
+/// game's own table are refilled before the next read, so this is how a test drives hotkeys and
+/// menus. Inert until something calls [`inject_keys`].
+static INJECTED: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+static INJECTED_UNTIL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Holds `vks` down (and every other key up, as far as injection goes) until `until_ms`
+/// ([`crate::sys::now_ms`]); an empty slice releases them.
+pub fn inject_keys(vks: &[u8], until_ms: u64) {
+    use core::sync::atomic::Ordering;
+    let mut bits = [0u64; 4];
+    for &vk in vks {
+        bits[(vk >> 6) as usize] |= 1 << (vk & 63);
+    }
+    for (slot, b) in INJECTED.iter().zip(bits) {
+        slot.store(b, Ordering::Relaxed);
+    }
+    INJECTED_UNTIL.store(if vks.is_empty() { 0 } else { until_ms }, Ordering::Release);
+}
+
+fn merge_injected(t: &mut KeyTable) {
+    use core::sync::atomic::Ordering;
+    let until = INJECTED_UNTIL.load(Ordering::Acquire);
+    if until == 0 || crate::sys::now_ms() >= until {
+        return;
+    }
+    for (i, slot) in INJECTED.iter().enumerate() {
+        let b = slot.load(Ordering::Relaxed);
+        for bit in 0..64 {
+            if b & (1 << bit) != 0 {
+                t.0[i * 64 + bit] = viper_layout::game::KEY_DOWN;
+            }
+        }
+    }
+}
+
+fn read_game_keyboard_raw() -> KeyTable {
     use crate::link::game_addr;
     use viper_layout::game::{KEYBOARD_BUFFER, KEYBOARD_CURRENT, KEYBOARD_STATE, KEY_DOWN};
     if crate::win32::focused_window().is_some() {
