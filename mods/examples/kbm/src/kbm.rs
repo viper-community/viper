@@ -1567,10 +1567,12 @@ fn evaluate_with(b: &KeyBindings, ctx: PlayContext, prompts: PromptState, raw: I
             if down(b.phone_right) {
                 pad_buttons |= PAD_RIGHT;
             }
-            if down(b.phone_accept) {
+            // Phone accept / back (Enter / Backspace by default) only while the phone is up:
+            // otherwise Xbox A and B are jump / handbrake and crouch, and Enter would jump.
+            if phone_open && down(b.phone_accept) {
                 pad_buttons |= PAD_A;
             }
-            if down(b.phone_back) {
+            if phone_open && down(b.phone_back) {
                 pad_buttons |= PAD_B;
             }
 
@@ -1726,10 +1728,12 @@ fn evaluate_with(b: &KeyBindings, ctx: PlayContext, prompts: PromptState, raw: I
             if down(b.phone_right) {
                 pad_buttons |= PAD_RIGHT;
             }
-            if down(b.phone_accept) {
+            // Phone accept / back (Enter / Backspace by default) only while the phone is up:
+            // otherwise Xbox A and B are jump / handbrake and crouch, and Enter would jump.
+            if phone_open && down(b.phone_accept) {
                 pad_buttons |= PAD_A;
             }
-            if down(b.phone_back) {
+            if phone_open && down(b.phone_back) {
                 pad_buttons |= PAD_B;
             }
 
@@ -3288,6 +3292,27 @@ mod tests {
                 "bind={bind:?} must not duplicate directional SemActions alongside PAD_*"
             );
         }
+    }
+
+    #[test]
+    fn enter_and_backspace_act_only_on_the_phone() {
+        let b = KeyBindings::for_layout(Layout::Default);
+        let phone = PromptState { phone_open: true, ..Default::default() };
+        let driver = PlayContext::Vehicle { is_driver: true, vehicle_kind: 0 };
+        for ctx in [foot(false), foot(true), driver] {
+            for key in [Bind::Enter, Bind::Backspace] {
+                let raw = InputState::from_binds(&[key]);
+                let plan = evaluate_with(&b, ctx, PromptState::default(), raw);
+                assert_eq!(plan.pad_buttons & (PAD_A | PAD_B), 0, "{key:?} in {ctx:?} without the phone");
+            }
+            let enter = evaluate_with(&b, ctx, phone, InputState::from_binds(&[Bind::Enter]));
+            assert!(enter.pad_buttons & PAD_A != 0, "Enter accepts on the phone in {ctx:?}");
+            let back = evaluate_with(&b, ctx, phone, InputState::from_binds(&[Bind::Backspace]));
+            assert!(back.pad_buttons & PAD_B != 0, "Backspace backs out on the phone in {ctx:?}");
+        }
+        // Space still jumps (A) on foot and is the handbrake (A) in a car.
+        assert!(evaluate(&b, foot(false), InputState::from_binds(&[Bind::Space])).pad_buttons & PAD_A != 0);
+        assert!(evaluate(&b, driver, InputState::from_binds(&[Bind::Space])).pad_buttons & PAD_A != 0);
     }
 
     #[test]
