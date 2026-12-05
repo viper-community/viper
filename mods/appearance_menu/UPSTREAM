@@ -1,0 +1,5 @@
+# Mirrored by scripts/sync-appearance-menu.sh; do not edit files here, change them upstream.
+repo=https://github.com/KucaMeow/viper-appearance-menu.git
+branch=dev_custom-models
+commit=8cac679144297aea9acc3f2615495b9bdc83c739
+framework_patch=eba17243ea183cce0db2785239660ae7d1c3c8896c25e6d4a4cba26c5e861f26

@@ -1,0 +1,475 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Appearance Menu</title>
+<style>
+  :root {
+    --surface: rgba(255, 255, 255, 0.04);
+    --surface-hi: rgba(255, 255, 255, 0.07);
+    --border: rgba(255, 255, 255, 0.09);
+    --border-hi: rgba(255, 255, 255, 0.18);
+    --text: #f4f6fb;
+    --text-dim: #9aa4bf;
+    --text-muted: #687391;
+    --pink: #ff3e8a;
+    --amber: #ff9a44;
+    --cyan: #22d3ee;
+    --green: #34d399;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: transparent;
+    color: var(--text);
+    font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+    padding: 2px;
+  }
+  .stack { display: flex; flex-direction: column; gap: 12px; }
+  .section-title {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--cyan);
+    margin-bottom: 8px;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 13px 14px;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field label {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-dim);
+  }
+  input[type="text"], input[type="number"], select {
+    width: 100%;
+    background: rgba(10, 12, 19, 0.85);
+    border: 1px solid var(--border-hi);
+    border-radius: 8px;
+    color: var(--text);
+    padding: 7px 9px;
+    font-size: 12.5px;
+    font-family: inherit;
+    outline: none;
+    transition: border-color 0.15s ease;
+  }
+  input:focus, select:focus { border-color: var(--pink); }
+  .mono { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; }
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding-top: 2px;
+  }
+  .toggle-copy strong { display: block; font-size: 12.5px; font-weight: 600; }
+  .toggle-copy span { font-size: 11.5px; color: var(--text-dim); }
+  .switch { position: relative; display: inline-flex; align-items: center; cursor: pointer; }
+  .switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+  .track {
+    width: 38px; height: 21px; border-radius: 999px;
+    background: rgba(255, 255, 255, 0.14);
+    border: 1px solid var(--border-hi);
+    position: relative;
+    transition: background 0.18s ease;
+  }
+  .thumb {
+    position: absolute; top: 2px; left: 2px;
+    width: 15px; height: 15px; border-radius: 50%;
+    background: #fff;
+    transition: transform 0.18s ease;
+  }
+  .switch input:checked + .track {
+    background: linear-gradient(135deg, var(--pink), var(--amber));
+    border-color: transparent;
+  }
+  .switch input:checked + .track .thumb { transform: translateX(17px); }
+  details {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 10px 14px;
+  }
+  summary {
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-dim);
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  summary::-webkit-details-marker { display: none; }
+  summary::after { content: "+"; color: var(--cyan); font-size: 15px; }
+  details[open] summary::after { content: "−"; }
+  details[open] summary { margin-bottom: 10px; color: var(--text); }
+  .footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-top: 2px;
+  }
+  .status { font-size: 12px; color: var(--text-muted); }
+  .status.ok { color: var(--green); }
+  .actions { display: flex; gap: 8px; }
+  button {
+    border: none;
+    border-radius: 8px;
+    padding: 7px 14px;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    font-family: inherit;
+    transition: opacity 0.15s ease, transform 0.1s ease;
+  }
+  button:active { transform: translateY(1px); }
+  .btn-primary {
+    background: linear-gradient(135deg, var(--pink), var(--amber));
+    color: #fff;
+  }
+  .btn-ghost {
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid var(--border-hi);
+    color: var(--text-dim);
+  }
+  .btn-ghost:hover { color: var(--text); background: rgba(255, 255, 255, 0.1); }
+
+  .toggle-row + .toggle-row { margin-top: 10px; }
+  .list { max-height: 210px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; }
+  .list:empty { display: none; }
+  .item { display: flex; align-items: center; gap: 8px; padding: 6px 9px; }
+  .item + .item { border-top: 1px solid var(--border); }
+  .item .name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .item .name small { display: block; color: var(--text-muted); font-family: ui-monospace, Consolas, monospace; }
+  .item select { width: auto; max-width: 130px; }
+  .item button, .row button { padding: 4px 10px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .row > input, .row > select { flex: 1; width: auto; min-width: 120px; }
+  .gap { margin-top: 10px; }
+  .status.bad { color: var(--pink); }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+  <div class="stack">
+    <div class="card">
+      <div class="section-title">Outfit Editor</div>
+      <div class="row">
+        <select id="presetList" aria-label="Preset"></select>
+        <button type="button" class="btn-ghost" id="newBtn">New</button>
+        <button type="button" class="btn-ghost" id="dropBtn">Delete</button>
+      </div>
+      <div id="editor">
+        <div class="field gap"><label for="presetName">Preset name</label><input id="presetName" type="text" maxlength="40" /></div>
+        <div class="field gap"><label>Pieces</label><div id="items" class="list"></div></div>
+        <div class="row gap">
+          <input id="addId" type="text" class="mono" placeholder="ID or ID:STYLE" aria-label="Add by ID" />
+          <button type="button" class="btn-ghost" id="addBtn">Add by ID</button>
+        </div>
+        <div class="row gap">
+          <select id="kind" aria-label="Kind"></select>
+          <input id="search" type="text" placeholder="Search clothes by name or ID" aria-label="Search clothes" />
+        </div>
+        <div id="results" class="list gap"></div>
+      </div>
+      <div id="catalogNote" class="status gap"></div>
+    </div>
+    <div class="card">
+      <div class="section-title">Presets Saved in the Game</div>
+      <div class="status">Each one is a file in mods/viper_appearance_menu/presets. You can sort them into folders there or in the game, and share the files. Choose the hotkey of a preset in the game.</div>
+    </div>
+    <div class="card">
+      <div class="section-title">Appearance Menu</div>
+      <div class="toggle-row">
+        <div class="toggle-copy"><strong>Preview before wearing</strong><span>Try things on first; undone unless you keep them</span></div>
+        <label class="switch"><input id="preview" type="checkbox" /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy"><strong>Wardrobe screen</strong><span>Choose on a screen like the game's wardrobe, with a camera</span></div>
+        <label class="switch"><input id="wardrobe_screen" type="checkbox" /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy"><strong>Camera in the menu</strong><span>The camera stands in front of the character while the menu is open</span></div>
+        <label class="switch"><input id="menu_camera" type="checkbox" /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy"><strong>Only this character's clothes</strong><span>Off: also shows the other character's clothes</span></div>
+        <label class="switch"><input id="only_my_character" type="checkbox" /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy"><strong>Replace the same place</strong><span>A new hat replaces the old hat</span></div>
+        <label class="switch"><input id="replace_same_place" type="checkbox" /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy"><strong>Show hair, body and unsorted pieces</strong><span>Pieces of a kind the mod doesn't know</span></div>
+        <label class="switch"><input id="show_unsorted" type="checkbox" /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy"><strong>Show internal names</strong><span>For example GARMENT_JACKETBOMBER...</span></div>
+        <label class="switch"><input id="show_codes" type="checkbox" /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy"><strong>On-screen messages</strong><span>They always go to the log</span></div>
+        <label class="switch"><input id="notifications" type="checkbox" /><span class="track"><span class="thumb"></span></span></label>
+      </div>
+      <div class="field gap"><label for="preview_seconds">Preview time, seconds (5 to 120)</label><input id="preview_seconds" type="number" min="5" max="120" /></div>
+    </div>
+    <details>
+      <summary>Hotkeys</summary>
+      <div class="grid-3">
+        <div class="field"><label for="menu">Open Menu</label><input id="menu" type="text" class="mono" /></div>
+        <div class="field"><label for="restore">Put My Clothes Back</label><input id="restore" type="text" class="mono" /></div>
+        <div class="field"><label for="rescan">Debug: Rescan</label><input id="rescan" type="text" class="mono" /></div>
+        <div class="field"><label for="preset_1">Wear Preset 1</label><input id="preset_1" type="text" class="mono" /></div>
+        <div class="field"><label for="preset_2">Wear Preset 2</label><input id="preset_2" type="text" class="mono" /></div>
+        <div class="field"><label for="preset_3">Wear Preset 3</label><input id="preset_3" type="text" class="mono" /></div>
+        <div class="field"><label for="preset_4">Wear Preset 4</label><input id="preset_4" type="text" class="mono" /></div>
+        <div class="field"><label for="preset_5">Wear Preset 5</label><input id="preset_5" type="text" class="mono" /></div>
+      </div>
+      <div class="status gap">Examples: F8, Shift+F8, Ctrl+K, none. The emulator uses F1. The trainer uses F8 for Never Wanted.</div>
+    </details>
+    <div class="footer">
+      <span id="status" class="status"></span>
+      <div class="actions">
+        <button type="button" class="btn-ghost" id="resetBtn">Reset Settings</button>
+        <button type="button" class="btn-primary" id="saveBtn">Save</button>
+      </div>
+    </div>
+  </div>
+<script>
+  const KEYS = { menu: "F8", restore: "none", rescan: "none", preset_1: "none", preset_2: "none", preset_3: "none", preset_4: "none", preset_5: "none" };
+  const FLAGS = { preview: true, wardrobe_screen: true, menu_camera: true, only_my_character: true, replace_same_place: true, show_unsorted: true, show_codes: true, notifications: false };
+  const SECONDS = 20, MAX_PRESETS = 20, MAX_BYTES = 3900, MAX_RESULTS = 60;
+  const IDLE = "Changes apply the next time you start the game";
+  const $ = (id) => document.getElementById(id);
+  const HEX = /^(0x)?[0-9a-f]{1,8}$/i;
+  const hex8 = (s) => s.replace(/^0x/i, "").toUpperCase().padStart(8, "0");
+  let other = {}, presets = [], open = -1, catalog = [], byId = new Map();
+
+  function status(text, cls) {
+    $("status").textContent = text;
+    $("status").className = "status " + (cls || "");
+  }
+  function el(tag, cls, text) {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text) e.textContent = text;
+    return e;
+  }
+  function button(text, run) {
+    const b = el("button", "btn-ghost", text);
+    b.type = "button";
+    b.addEventListener("click", run);
+    return b;
+  }
+  function row(title, sub) {
+    const r = el("div", "item"), n = el("div", "name", title);
+    n.appendChild(el("small", "", sub));
+    r.appendChild(n);
+    return r;
+  }
+  const cleanName = (s) => s.replace(/[|"\\\x00-\x1f]/g, "").trim().slice(0, 40);
+
+  // name|model|HASH:STYLE,HASH:STYLE
+  function parsePreset(line) {
+    const p = String(line).split("|");
+    if (p.length !== 3 || !cleanName(p[0])) return null;
+    const items = p[2].split(",").map((s) => s.split(":")).filter((a) => a.length === 2 && HEX.test(a[0]) && HEX.test(a[1]))
+      .map((a) => ({ id: hex8(a[0]), style: hex8(a[1]) }));
+    const npc = p[2].split(",").some((s) => s.trim() === "NPC");
+    return items.length || npc ? { npc, name: cleanName(p[0]), model: /^[0-9a-f]{1,16}$/i.test(p[1]) ? p[1] : "0", items } : null;
+  }
+  const formatPreset = (p) => p.name + "|" + p.model + "|" + p.items.map((i) => i.id + ":" + i.style).join(",") + (p.npc ? ",NPC" : "");
+
+  // --- Editor ------------------------------------------------------------------------------
+  function renderPresets() {
+    const s = $("presetList");
+    s.replaceChildren();
+    presets.forEach((p, i) => {
+      const o = el("option", "", p.name || "(no name)");
+      o.value = String(i);
+      s.appendChild(o);
+    });
+    if (!presets.length) s.appendChild(el("option", "", "No presets yet"));
+    s.value = String(open);
+    $("editor").hidden = open < 0;
+    $("dropBtn").disabled = open < 0;
+    if (open >= 0) $("presetName").value = presets[open].name;
+    renderItems();
+  }
+  function renderItems() {
+    const box = $("items");
+    box.replaceChildren();
+    if (open < 0) return;
+    const items = presets[open].items;
+    items.forEach((it, i) => {
+      const c = byId.get(it.id);
+      const r = row(c ? c.label : "Unknown piece", it.id + ":" + it.style);
+      if (c && c.styles.length > 1) {
+        const s = el("select");
+        c.styles.forEach((v, n) => {
+          const o = el("option", "", "Style " + (n + 1));
+          o.value = v;
+          s.appendChild(o);
+        });
+        s.value = it.style;
+        s.addEventListener("change", () => { it.style = s.value; renderItems(); });
+        r.appendChild(s);
+      }
+      r.appendChild(button("Remove", () => { items.splice(i, 1); renderItems(); }));
+      box.appendChild(r);
+    });
+  }
+  function addItem(id, style) {
+    const items = presets[open].items, i = items.findIndex((x) => x.id === id);
+    if (i >= 0) items[i].style = style;
+    else items.push({ id, style });
+    renderItems();
+  }
+  function renderResults() {
+    const box = $("results"), q = $("search").value.trim().toLowerCase().split(/\s+/), kind = $("kind").value;
+    box.replaceChildren();
+    if (!catalog.length || (!kind && !q[0])) return;
+    const hits = catalog.filter((c) => (!kind || c.kind === kind) && q.every((w) => c.find.includes(w)));
+    for (const c of hits.slice(0, MAX_RESULTS)) {
+      const r = row(c.label, [c.id, c.kind, c.who].filter(Boolean).join("  "));
+      r.appendChild(button("Add", () => addItem(c.id, c.styles[0])));
+      box.appendChild(r);
+    }
+    if (hits.length > MAX_RESULTS) box.appendChild(row("Showing " + MAX_RESULTS + " of " + hits.length, "Type more to narrow it down"));
+  }
+  function edit(p) {
+    if (presets.length >= MAX_PRESETS) return status("At most " + MAX_PRESETS + " presets", "bad");
+    presets.push(p);
+    open = presets.length - 1;
+    renderPresets();
+  }
+  $("presetList").addEventListener("change", () => { open = Number($("presetList").value); renderPresets(); });
+  $("newBtn").addEventListener("click", () => edit({ name: "Outfit " + (presets.length + 1), model: "0", items: [] }));
+  $("dropBtn").addEventListener("click", () => {
+    if (open < 0) return;
+    presets.splice(open, 1);
+    open = presets.length ? Math.min(open, presets.length - 1) : -1;
+    renderPresets();
+    status("Removed. Press Save to confirm");
+  });
+  $("presetName").addEventListener("input", () => {
+    presets[open].name = cleanName($("presetName").value);
+    const o = $("presetList").options[open];
+    if (o) o.textContent = presets[open].name || "(no name)";
+  });
+  $("addBtn").addEventListener("click", () => {
+    const [id, style] = $("addId").value.trim().split(/[:\s]+/);
+    if (!HEX.test(id || "") || (style && !HEX.test(style))) return status("Type an ID such as 1A2B3C4D or 1A2B3C4D:44E21C90", "bad");
+    const c = byId.get(hex8(id));
+    if (!style && !c) return status("This ID is not in the list; add its style too (ID:STYLE)", "bad");
+    addItem(hex8(id), style ? hex8(style) : c.styles[0]);
+    $("addId").value = "";
+    status(IDLE);
+  });
+  $("search").addEventListener("input", renderResults);
+  $("kind").addEventListener("change", renderResults);
+
+  // --- Files the game wrote ------------------------------------------------------------------
+  async function readText(name) {
+    if (typeof window.viperMod.readFile !== "function") return null;
+    for (const path of [name, "viper_appearance_menu/" + name]) {
+      try {
+        const b = await window.viperMod.readFile(path);
+        if (b && b.length) return new TextDecoder().decode(b);
+      } catch (_) { /* not there */ }
+    }
+    return null;
+  }
+  async function loadFiles() {
+    const text = await readText("catalog.txt");
+    catalog = (text || "").split("\n").map((l) => l.split("|")).filter((a) => a.length === 5 && a[4]).map((a) => ({
+      id: a[0], kind: a[1], who: a[2], label: a[3], styles: a[4].split(","), find: (a[3] + " " + a[1] + " " + a[0]).toLowerCase()
+    }));
+    byId = new Map(catalog.map((c) => [c.id, c]));
+    $("kind").replaceChildren();
+    for (const k of ["", ...new Set(catalog.map((c) => c.kind))]) {
+      const o = el("option", "", k || "All kinds");
+      o.value = k;
+      $("kind").appendChild(o);
+    }
+    $("catalogNote").textContent = catalog.length
+      ? catalog.length + " pieces in the list"
+      : "Open the Appearance Menu in the game once to fill the list. Until then, add pieces by ID.";
+    renderItems();
+    renderResults();
+  }
+
+  // --- Settings ------------------------------------------------------------------------------
+  function applySettings(keys, mod) {
+    for (const k in KEYS) $(k).value = keys[k] ?? KEYS[k];
+    for (const k in FLAGS) $(k).checked = mod[k] === undefined ? FLAGS[k] : mod[k] === true || mod[k] === "true";
+    $("preview_seconds").value = mod.preview_seconds ?? SECONDS;
+  }
+  function collect() {
+    const keys = { ...(other.keys || {}) }, mod = { ...(other.mod || {}) };
+    for (const k in KEYS) keys[k] = $(k).value.trim() || KEYS[k];
+    for (const k in FLAGS) mod[k] = $(k).checked;
+    mod.preview_seconds = Math.min(120, Math.max(5, parseInt($("preview_seconds").value, 10) || SECONDS));
+    for (let i = 1; i <= MAX_PRESETS; i++) delete mod["preset_" + i];
+    presets.forEach((p, i) => { mod["preset_" + (i + 1)] = formatPreset(p); });
+    return { ...other, keys, mod };
+  }
+  $("saveBtn").addEventListener("click", () => {
+    const cfg = collect();
+    for (const k in KEYS) {
+      if (/(^|\+)\s*F1$/i.test(cfg.keys[k])) return status("The emulator uses F1; pick another key", "bad");
+    }
+    if (presets.some((p) => !p.name)) return status("Every preset needs a name", "bad");
+    if (presets.some((p) => !p.items.length && !p.npc)) return status("A preset has no pieces; add some or delete it", "bad");
+    if (new Set(presets.map((p) => p.name)).size < presets.length) return status("Two presets have the same name", "bad");
+    const size = new TextEncoder().encode(JSON.stringify(cfg)).length;
+    if (size > MAX_BYTES) return status("Too many pieces for the launcher (" + size + " of " + MAX_BYTES + " bytes). Delete a preset, or save it in the game instead", "bad");
+    window.viperMod.saveParsed(cfg);
+    other = cfg;
+    status("Saved", "ok");
+    setTimeout(() => status(IDLE), 2500);
+  });
+  $("resetBtn").addEventListener("click", () => {
+    applySettings({}, {});
+    status("Settings reset. Press Save to confirm. Presets are kept");
+  });
+
+  applySettings({}, {});
+  renderPresets();
+  status(IDLE);
+  loadFiles();
+  window.viperMod.onConfig((_raw, parsed) => {
+    other = parsed || {};
+    const mod = other.mod || {};
+    applySettings(other.keys || {}, mod);
+    presets = [];
+    for (let i = 1; i <= MAX_PRESETS; i++) {
+      const p = mod["preset_" + i] !== undefined && parsePreset(mod["preset_" + i]);
+      if (p) presets.push(p);
+    }
+    open = presets.length ? Math.min(Math.max(open, 0), presets.length - 1) : -1;
+    renderPresets();
+  });
+</script>
+</body>
+</html>

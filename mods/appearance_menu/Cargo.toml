@@ -1,0 +1,28 @@
+[package]
+name = "viper_appearance_menu"
+description = "Appearance Menu: clothes, body parts, NPCs and presets for the active character."
+version = "0.1.1"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[lib]
+name = "viper_appearance_menu"
+crate-type = ["cdylib"]
+
+[dependencies]
+viper = { path = "../../crates/viper" }
+viper-rt = { path = "../../crates/viper-rt" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = false
+strip = true
