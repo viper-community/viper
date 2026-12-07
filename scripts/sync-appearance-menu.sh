@@ -14,7 +14,7 @@
 # VIper by hand (the new patch is left in target/upstream for review).
 #
 # Usage: scripts/sync-appearance-menu.sh [--force] [--no-commit]
-# Output: UP_TO_DATE <sha> | SYNCED <sha> | BUILD_FAILED <sha> | NEEDS_FRAMEWORK <sha>
+# Output: UP_TO_DATE | SYNCED | BUILD_FAILED | NEEDS_FRAMEWORK | LOCAL_CHANGES, each with the upstream sha
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -70,6 +70,13 @@ PATCH_SUM=""
 if [ -n "$OLD_PATCH" ] && [ "$PATCH_SUM" != "$OLD_PATCH" ] && [ "${APPEARANCE_MENU_PATCH_OK:-0}" != 1 ]; then
   echo "NEEDS_FRAMEWORK $SHORT (upstream changed ${PATCH_FILE#$CACHE/}; fold it into VIper, then rerun with APPEARANCE_MENU_PATCH_OK=1)"
   exit 3
+fi
+
+# Edits made in the mirror itself (not committed) would be lost: stop and say so instead.
+if [ -n "$(git status --porcelain -- "$DEST")" ] && [ "${APPEARANCE_MENU_OVERWRITE:-0}" != 1 ]; then
+  echo "LOCAL_CHANGES $SHORT (uncommitted edits in $DEST; send them upstream or commit them, or rerun with APPEARANCE_MENU_OVERWRITE=1 to drop them)"
+  git status --short -- "$DEST" >&2
+  exit 5
 fi
 
 # Mirror. The crate is upstream's mod/ folder; target/ is ours. Upstream's agent notes
