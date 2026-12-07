@@ -1,13 +1,13 @@
 //! A trainer, as an example VIper mod.
 //!
 //! **F4** opens the trainer menu: *Spawn vehicle* (every vehicle the game has, by name, with a
-//! search field: type to filter, Enter to spawn) and *Player* (heal, invincible, infinite ammo,
-//! infinite stamina, fast run, bullet/fire/explosion proofs, no fall damage, no ragdoll, and
-//! *Character*: play as Jason, Lucia or Mandy, and back), *Vehicle* (repair, flip upright, boost,
-//! invincible vehicle, engine on/off, more power) and *Weapons* (every weapon you can carry, by name) and
-//! *World* (teleport to the map waypoint, time of day, freeze time, weather, slow motion, clear the
-//! area). Each action shows a short message on screen. Arrows or the numpad move, Enter
-//! selects, Backspace or Escape goes back.
+//! search field: type to filter, Enter to spawn), *Characters & Warp*, *Player* (heal, invincible,
+//! infinite ammo, infinite stamina, fast run, bullet/fire/explosion proofs, no fall damage, no
+//! ragdoll, and *Character*), *Vehicle* (repair, flip upright, boost, invincible vehicle, engine
+//! on/off, more power), *Weapons* (every weapon you can carry, by name), and *World* (teleport to
+//! the map waypoint, time of day, freeze time, weather, slow motion, clear the area). Each action
+//! shows a short message on screen. Arrows or the numpad move, Enter selects, Backspace or Escape
+//! goes back.
 //!
 //! | Action            | Default   | What it does                                                         |
 //! |-------------------|-----------|----------------------------------------------------------------------|
@@ -241,8 +241,12 @@ const VEHICLE: u32 = 3;
 const WEAPONS: u32 = 4;
 const WORLD: u32 = 5;
 const WEATHER: u32 = 6;
-const MAIN_WEAPONS: usize = 3;
-const MAIN_WORLD: usize = 4;
+const MAIN_SPAWN: usize = 0;
+const MAIN_CHARACTERS: usize = 1;
+const MAIN_PLAYER: usize = 2;
+const MAIN_VEHICLE: usize = 3;
+const MAIN_WEAPONS: usize = 4;
+const MAIN_WORLD: usize = 5;
 const WORLD_TELEPORT: usize = 0;
 /// World rows 1..=4: these times of day.
 const TIMES: [(&str, u32); 4] = [("Morning", 8), ("Noon", 12), ("Evening", 19), ("Night", 0)];
@@ -259,9 +263,6 @@ const SLOW: f32 = 0.3;
 const CLEAR_RADIUS: f32 = 60.0;
 /// Rounds given with a weapon from the menu.
 const MENU_AMMO: u32 = 250;
-const MAIN_SPAWN: usize = 0;
-const MAIN_PLAYER: usize = 1;
-const MAIN_VEHICLE: usize = 2;
 const VEHICLE_REPAIR: usize = 0;
 const VEHICLE_FLIP: usize = 1;
 const VEHICLE_BOOST: usize = 2;
@@ -288,12 +289,21 @@ const PLAYER_CRIMINAL: usize = 12;
 const CHARACTER: u32 = 7;
 const RELATIONSHIP: u32 = 8;
 const CRIMINAL: u32 = 9;
+const WARP_PEDS: u32 = 10;
+const CONTROL_PEDS: u32 = 11;
+/// Radius searched for other characters to warp to or take control of.
+const CHAR_SEARCH_RADIUS: f32 = 500.0;
+const CHAR_LIST_LIMIT: usize = 25;
 /// Characters for the Character page: the name shown and the ped model.
 const CHARACTERS: [(&str, Model); 3] = [
     ("Jason", Model::from_hash(0xFBF1_DAE4_1545_B75D)),
     ("Lucia", Model::from_hash(0x6B13_B6B4_3F95_9856)),
     ("Mandy", Model::from_hash(0x9546_0BFD_B390_7738)),
 ];
+
+fn character_label(model: Model) -> Option<&'static str> {
+    CHARACTERS.iter().find(|&&(_, m)| m == model).map(|&(name, _)| name)
+}
 /// The sprint multiplier of "Fast run".
 const FAST_RUN: f32 = 1.5;
 
@@ -320,6 +330,10 @@ struct TrainerMenu {
     fixed_criminal: Option<CriminalStatus>,
     /// Periodic re-apply task while `fixed_criminal` is set.
     criminal_task: Option<TaskId>,
+    /// Addresses of other characters listed on `WARP_PEDS` / `CONTROL_PEDS`.
+    listed_peds: Vec<usize>,
+    /// Original player ped address saved before `switch_player_to` (nearby takeover).
+    saved_player_ped: Option<usize>,
 }
 
 /// Logs `msg` and shows it on screen.
@@ -374,6 +388,59 @@ impl TrainerMenu {
         ))
     }
 
+    fn character_page(&self) -> Page {
+        let mut rows: Vec<Row> = CHARACTERS
+            .iter()
+            .map(|&(name, _)| Row::action(alloc::format!("Play as {name}")).description("Swap into this character model."))
+            .collect();
+        rows.push(Row::action("Back to yourself").description("Return to your original character."));
+        rows.push(Row::submenu("Warp to other character").description("Teleport next to any nearby character (Jason, Lucia, NPCs)."));
+        rows.push(Row::submenu("Control nearby character").description("Take direct control of any nearby character."));
+        Page::new(CHARACTER, "Characters & Warp", rows)
+    }
+
+    fn nearby_characters_page(&mut self, g: &Game<'_>, page_id: u32, title: &str) -> Result<Page> {
+        let me = g.player()?;
+        let here = me.position()?;
+        let my_addr = me.entity().address();
+        let mut candidates: Vec<(bool, f32, usize, String, String)> = Vec::new();
+        for p in g.peds() {
+            let addr = p.entity().address();
+            if addr == my_addr {
+                continue;
+            }
+            let Ok(pos) = p.position() else { continue };
+            let dist = pos.distance(here);
+            let model = p.model().unwrap_or(Model::from_hash(0));
+            let known = character_label(model);
+            if known.is_none() && dist > CHAR_SEARCH_RADIUS {
+                continue;
+            }
+            let label = match known {
+                Some(name) => alloc::format!("{name} (story)"),
+                None => alloc::format!("Ped {model}"),
+            };
+            let detail = alloc::format!("{dist:.0} m");
+            candidates.push((known.is_some(), dist, addr, label, detail));
+        }
+        // Story characters (Jason/Lucia/Mandy) first, then closest NPCs.
+        candidates.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(core::cmp::Ordering::Equal))
+        });
+        candidates.truncate(CHAR_LIST_LIMIT);
+        self.listed_peds = candidates.iter().map(|c| c.2).collect();
+        let rows = if candidates.is_empty() {
+            alloc::vec![Row::action("No other characters loaded nearby")]
+        } else {
+            candidates
+                .into_iter()
+                .map(|(_, _, _, label, detail)| Row::action(label).detail(detail))
+                .collect()
+        };
+        Ok(Page::new(page_id, title, rows))
+    }
+
     fn relationship_rows(&self) -> Vec<Row> {
         let mut rows = alloc::vec![
             Row::action("Natural")
@@ -403,6 +470,7 @@ impl TrainerMenu {
         }
         rows
     }
+
 }
 
 /// Runs `f` on the vehicle the player is in.
@@ -461,9 +529,10 @@ impl MenuHandler for TrainerMenu {
             MAIN,
             "VIper",
             alloc::vec![
-                Row::submenu("Spawn vehicle").description("Pick a vehicle to spawn next to you."),
+                Row::submenu("Spawn vehicle").description("Pick any car/vehicle to spawn next to you (search supported)."),
+                Row::submenu("Characters & Warp").description("Play as Jason/Lucia/Mandy, warp to or control other characters."),
                 Row::submenu("Player").description("Health, invincibility, ammo, stamina, speed, proofs, character."),
-                Row::submenu("Vehicle").description("Repair, flip, boost, invincibility."),
+                Row::submenu("Vehicle").description("Repair, flip, boost, invincibility, more power."),
                 Row::submenu("Weapons").description("Pick a weapon to carry."),
                 Row::submenu("World").description("Waypoint teleport, time, weather, slow motion."),
             ],
@@ -480,6 +549,7 @@ impl MenuHandler for TrainerMenu {
                 let rows = self.list("");
                 menu.push(Page::new(SPAWN, "Spawn vehicle", rows).with_search());
             }
+            Event::Selected { page: MAIN, row: MAIN_CHARACTERS } => menu.push(self.character_page()),
             Event::Selected { page: MAIN, row: MAIN_PLAYER } => menu.push(self.player_page(g)?),
             Event::Selected { page: MAIN, row: MAIN_VEHICLE } => menu.push(Self::vehicle_page(g)),
             Event::Selected { page: MAIN, row: MAIN_WEAPONS } => {
@@ -608,14 +678,14 @@ impl MenuHandler for TrainerMenu {
             }
             Event::Selected { page: SPAWN, row } => {
                 if let Some(&model) = self.listed.get(row) {
+                    // Close the searchable spawn menu immediately so WASD is not captured by search.
+                    menu.close();
                     // A timer step: if the model has to stream in first, it runs again until it is.
                     g.after(0, move |g| spawn(g, model));
                 }
             }
             Event::Selected { page: PLAYER, row: PLAYER_CHARACTER } => {
-                let mut rows: Vec<Row> = CHARACTERS.iter().map(|&(name, _)| Row::action(name)).collect();
-                rows.push(Row::action("Yourself").description("Back to your own character."));
-                menu.push(Page::new(CHARACTER, "Character", rows));
+                menu.push(self.character_page());
             }
             Event::Selected { page: PLAYER, row: PLAYER_RELATIONSHIP } => {
                 menu.push(Page::new(RELATIONSHIP, "Relationship status", self.relationship_rows()));
@@ -681,20 +751,81 @@ impl MenuHandler for TrainerMenu {
                     say(g, &alloc::format!("Criminal status: {} (fixed)", status.label()));
                 }
             }
-            Event::Selected { page: CHARACTER, row } => match CHARACTERS.get(row) {
-                Some(&(name, model)) => {
+            Event::Selected { page: CHARACTER, row } => match row {
+                r if r < CHARACTERS.len() => {
+                    let (name, model) = CHARACTERS[r];
+                    menu.close();
                     // The model may need to stream in first: retried until it is.
-                    g.after(0, move |g| {
-                        g.set_player_model(model)?;
-                        say(g, &alloc::format!("Playing as {name}"));
-                        Ok(())
+                    g.after(0, move |g| match g.set_player_model(model) {
+                        Ok(()) => {
+                            say(g, &alloc::format!("Playing as {name}"));
+                            Ok(())
+                        }
+                        Err(Error::ModelStreaming) => Err(Error::ModelStreaming),
+                        Err(e) => {
+                            say(g, &alloc::format!("Couldn't switch to {name}: {e}"));
+                            Ok(())
+                        }
                     });
                 }
-                None => {
-                    g.restore_player_model()?;
-                    say(g, "Back to yourself");
+                r if r == CHARACTERS.len() => {
+                    menu.close();
+                    if g.player_model_changed() {
+                        g.restore_player_model()?;
+                        self.saved_player_ped = None;
+                        say(g, "Back to yourself");
+                    } else if let Some(addr) = self.saved_player_ped.take() {
+                        let target = g.peds().into_iter().find(|p| p.entity().address() == addr);
+                        if let Some(orig) = target {
+                            g.switch_player_to(&orig)?;
+                            say(g, "Back to yourself");
+                        } else {
+                            say(g, "Original character is no longer loaded");
+                        }
+                    } else {
+                        say(g, "Already playing as yourself");
+                    }
                 }
+                r if r == CHARACTERS.len() + 1 => {
+                    menu.push(self.nearby_characters_page(g, WARP_PEDS, "Warp to character")?);
+                }
+                r if r == CHARACTERS.len() + 2 => {
+                    menu.push(self.nearby_characters_page(g, CONTROL_PEDS, "Control character")?);
+                }
+                _ => {}
             },
+            Event::Selected { page: WARP_PEDS, row } => {
+                if let Some(&addr) = self.listed_peds.get(row) {
+                    if let Some(ped) = g.peds().into_iter().find(|p| p.entity().address() == addr) {
+                        let pos = ped.position()? + viper::Vec3::new(1.5, 0.0, 0.5);
+                        g.player()?.teleport(pos)?;
+                        let label = character_label(ped.model().unwrap_or(Model::from_hash(0)))
+                            .unwrap_or("character");
+                        say(g, &alloc::format!("Warped to {label}"));
+                        menu.close();
+                    } else {
+                        say(g, "Character despawned");
+                    }
+                }
+            }
+            Event::Selected { page: CONTROL_PEDS, row } => {
+                if let Some(&addr) = self.listed_peds.get(row) {
+                    if let Some(ped) = g.peds().into_iter().find(|p| p.entity().address() == addr) {
+                        if self.saved_player_ped.is_none() && !g.player_model_changed() {
+                            if let Ok(me) = g.player() {
+                                self.saved_player_ped = Some(me.entity().address());
+                            }
+                        }
+                        g.switch_player_to(&ped)?;
+                        let label = character_label(ped.model().unwrap_or(Model::from_hash(0)))
+                            .unwrap_or("character");
+                        say(g, &alloc::format!("Now controlling {label}"));
+                        menu.close();
+                    } else {
+                        say(g, "Character despawned");
+                    }
+                }
+            }
             Event::Selected { page: PLAYER, row: PLAYER_HEAL } => {
                 g.player()?.heal()?;
                 say(g, "Healed");

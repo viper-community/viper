@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 use viper_rt::engine;
 use viper_rt::layout::game as g;
 
-use crate::{Error, Game, Ped, Result};
+use crate::{Error, Game, Ped, Player, Result};
 
 /// An item definition, by the hash the game names it with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -171,6 +171,30 @@ impl Ped<'_> {
         } else {
             Err(Error::Refused("the wallet couldn't accept more cash"))
         }
+    }
+}
+
+/// The player's money, as the game counts it (what the HUD and the phone's bank app show).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Wallet {
+    /// Cash carried in the wallet (the game caps it at $20,000).
+    pub cash: i64,
+    /// The bank account.
+    pub bank: i64,
+    /// Cash in the safehouse stash.
+    pub stash: i64,
+    /// Everything together.
+    pub total: i64,
+}
+
+impl Player<'_> {
+    /// The player's money: wallet cash, bank account, stash and total. Read-only; to add cash use
+    /// [`Ped::give_cash`].
+    pub fn wallet(&self) -> Result<Wallet> {
+        self.inventory()?;
+        // SAFETY: inside the hook, in a verified game; the getters null-check the ped and inventory.
+        let b = unsafe { engine::wallet_balances() };
+        Ok(Wallet { cash: b.cash, bank: b.bank, stash: b.stash, total: b.total })
     }
 }
 

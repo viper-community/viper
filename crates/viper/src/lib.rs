@@ -105,7 +105,7 @@ pub use game::{Game, Ped, Player, Vehicle};
 pub use hud::{Blip, BlipInfo, BlipType, Subtitle};
 pub use ids::{vehicle, Model, Weapon};
 pub use interior::Interior;
-pub use items::{Item, ItemInfo};
+pub use items::{Item, ItemInfo, Wallet};
 pub use menu::{Menu, MenuHandler, Page, Row};
 pub use ped_state::{DamageType, DeathState};
 pub use registry::{Mod, ModInfo};

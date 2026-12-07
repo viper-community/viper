@@ -1693,6 +1693,22 @@ pub const ITEM_REMOVE_REASON: u32 = 0x3B8F_078A;
 /// "Body Armor", a consumable the player uses from the inventory (found in the item registry).
 pub const ITEM_BODY_ARMOR: u32 = 0xA4D3_299C;
 
+// The local player's balances, as the game's own wallet getters read them: each takes the local
+// player ped, null-checks it and its inventory (0 without either) and sums the `CURRENCY_CASH`
+// items of one or more inventory slots.
+site!(
+    /// `i64 Wallet_LocalBank()`: the bank account (slots `0x545A_A73A` + `0x3CC9_BCDC`).
+    WALLET_LOCAL_BANK, 0x00B7_C910, [0x48 0x83 0xec 0x28 0x48 0x8b 0x05 0x1d 0xa5 0xfd 0x09 0x48]);
+site!(
+    /// `i64 Wallet_LocalStash()`: the safehouse stash (slot `0xA176_8710`).
+    WALLET_LOCAL_STASH, 0x00B7_C990, [0x48 0x83 0xec 0x28 0x48 0x8b 0x05 0x9d 0xa4 0xfd 0x09 0x48]);
+site!(
+    /// `i64 Wallet_LocalCash()`: the cash carried in the wallet (slot `0x96F2_DE61`).
+    WALLET_LOCAL_CASH, 0x00B7_C9E0, [0x48 0x83 0xec 0x28 0x48 0x8b 0x05 0x4d 0xa4 0xfd 0x09 0x48]);
+site!(
+    /// `i64 Wallet_LocalTotal()`: everything the player owns, all slots together.
+    WALLET_LOCAL_TOTAL, 0x00B7_CA30, [0x48 0x83 0xec 0x28 0x48 0x8b 0x05 0xfd 0xa3 0xfd 0x09 0x48]);
+
 site!(
     /// `Item* Inventory_FindItemByDefHash(inv+QUERY, u32* hash, int* slot, int* mode)`.
     INV_FIND_ITEM_BY_DEF, 0x01AE_EB20, [0x41 0x56 0x56 0x57 0x55 0x53 0x48 0x81 0xec 0xd0 0x00 0x00 0x00 0x48 0x89 0xd6]);
@@ -3660,6 +3676,10 @@ pub const SUPPORTED: Build = Build {
         INV_REMOVE_ITEMS,
         INV_ADD_ITEMS_CHECKED,
         INV_ITEM_COUNT,
+        WALLET_LOCAL_BANK,
+        WALLET_LOCAL_STASH,
+        WALLET_LOCAL_CASH,
+        WALLET_LOCAL_TOTAL,
         INV_FIND_ITEM_BY_DEF,
         EQUIP_INVENTORY_WEAPON,
         EQUIP_COMPONENT,

@@ -2030,6 +2030,29 @@ pub unsafe fn take_items(inventory: usize, hash: u32, count: u32) -> bool {
     txn != none
 }
 
+/// The local player's balances, from the game's own wallet getters (see [`g::WALLET_LOCAL_CASH`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WalletBalances {
+    pub cash: i64,
+    pub bank: i64,
+    pub stash: i64,
+    pub total: i64,
+}
+
+/// Reads the local player's balances. All 0 while there is no player ped or inventory: the getters
+/// check both.
+///
+/// # Safety
+/// Inside the hook, in a verified game.
+pub unsafe fn wallet_balances() -> WalletBalances {
+    WalletBalances {
+        cash: game_fn!(g::WALLET_LOCAL_CASH, fn() -> i64)(),
+        bank: game_fn!(g::WALLET_LOCAL_BANK, fn() -> i64)(),
+        stash: game_fn!(g::WALLET_LOCAL_STASH, fn() -> i64)(),
+        total: game_fn!(g::WALLET_LOCAL_TOTAL, fn() -> i64)(),
+    }
+}
+
 /// The definition hashes of every item in an inventory (each once), read from its item map.
 ///
 /// # Safety
