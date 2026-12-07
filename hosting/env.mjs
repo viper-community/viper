@@ -6,6 +6,7 @@
 //   DISCORD_WEBHOOK_URL=...
 //   (optional) DISCORD_BOT_TOKEN, DISCORD_CHANNEL_ID, DISCORD_THREAD_ID,
 //              MODERATOR_ROLE_ID, BOT_AVATAR_URL, ADMIN_TOKEN
+//   (optional) ADMIN_OPS_TOKEN  agent bearer token for the admin ops API only (>= 32 chars)
 
 import fs from "node:fs";
 import path from "node:path";
@@ -42,7 +43,7 @@ export function loadEnv() {
     domain,
     kv,
     base: {},
-    marketplace: { MARKETPLACE: kv, ...pick(["ADMIN_PASSWORD"]) },
+    marketplace: { MARKETPLACE: kv, ...pick(["ADMIN_PASSWORD", "ADMIN_OPS_TOKEN"]) },
     bot: {
       MARKETPLACE: kv,
       MARKETPLACE_URL: site,
