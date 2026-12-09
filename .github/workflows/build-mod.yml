@@ -1,0 +1,107 @@
+# Reusable build for VIper mod repositories (one repository per mod, `viper-mods/mod-<id>`).
+#
+# A mod repository calls this from `.github/workflows/build.yml`, pinned by commit SHA (the stub
+# is `templates/mod-repo/.github/workflows/build.yml`). It runs on every push and pull request so
+# authors see build failures. On a push to `main` it also records a GitHub artifact attestation
+# (Sigstore, public-good instance) for the built DLL. The marketplace server publishes a release only
+# when that attestation names this workflow at an allowed SHA, the mod's repository, `refs/heads/main`
+# and the commit; it never builds or runs mod code itself. See docs/mod-repos.md.
+#
+# Two jobs, so mod code never runs next to a signing credential:
+#   build   contents: read only, no secrets. Runs cargo (build scripts, proc macros) and uploads
+#           the DLL as the `viper-mod` artifact.
+#   attest  id-token + attestations write. Never checks out or runs anything from the mod: it
+#           downloads the artifact, checks the digest the build job reported, and attests it.
+name: Build VIper mod
+
+on:
+  workflow_call:
+    outputs:
+      dll:
+        description: File name of the built DLL
+        value: ${{ jobs.build.outputs.dll }}
+      sha256:
+        description: SHA-256 of the built DLL
+        value: ${{ jobs.build.outputs.sha256 }}
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET: x86_64-pc-windows-msvc
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      dll: ${{ steps.out.outputs.dll }}
+      sha256: ${{ steps.out.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          if [ -f rust-toolchain.toml ] || [ -f rust-toolchain ]; then
+            rustup toolchain install --profile minimal
+          else
+            rustup toolchain install stable --profile minimal
+            rustup default stable
+          fi
+          rustup target add "$TARGET"
+          rustc --version
+      - name: Build
+        run: cargo build --release --locked --target "$TARGET"
+      - name: Collect the DLL
+        id: out
+        run: |
+          set -euo pipefail
+          # viper-mod.toml names the DLL: dll = "<name>.dll"
+          dll=$(sed -n 's/^[[:space:]]*dll[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' viper-mod.toml | head -1)
+          if ! printf '%s' "$dll" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}\.dll$'; then
+            echo "::error::viper-mod.toml must name the DLL: dll = \"<name>.dll\""
+            exit 1
+          fi
+          src="target/$TARGET/release/$dll"
+          test -f "$src" || { echo "::error::cargo did not build $src"; exit 1; }
+          mkdir -p dist
+          cp "$src" "dist/$dll"
+          sum=$(sha256sum "dist/$dll" | cut -d' ' -f1)
+          printf '%s  %s\n' "$sum" "$dll" > "dist/$dll.sha256"
+          echo "dll=$dll" >> "$GITHUB_OUTPUT"
+          echo "sha256=$sum" >> "$GITHUB_OUTPUT"
+          echo "built $dll ($(stat -c %s "dist/$dll") bytes) sha256 $sum" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: viper-mod
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  attest:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: viper-mod
+          path: dist
+      - name: Check the digest the build job reported
+        env:
+          DLL: ${{ needs.build.outputs.dll }}
+          SHA: ${{ needs.build.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$DLL" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}\.dll$'
+          test "$(sha256sum "dist/$DLL" | cut -d' ' -f1)" = "$SHA"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/${{ needs.build.outputs.dll }}

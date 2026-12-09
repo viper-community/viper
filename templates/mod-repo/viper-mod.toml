@@ -1,0 +1,10 @@
+# What the VIper marketplace needs to know about this mod. The version is the one in Cargo.toml.
+id = "__ID__"                  # the store id; the repository is __ORG__/mod-__ID__
+dll = "__DLL__"                # the file cargo builds and players install (mods/<dll>)
+name = "__NAME__"
+description = "__DESCRIPTION__"
+license = "GPL-3.0-or-later"   # SPDX
+abi = 2                        # the VIper link ABI the mod is built for
+# upstream = "https://github.com/<owner>/<repo>"   # the repository this one was forked from
+# ui = "viper_mod.ui.html"     # optional launcher settings page, in the repository root
+# thumbnail = "thumbnail.png"  # optional catalog picture
