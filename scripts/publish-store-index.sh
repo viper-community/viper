@@ -6,6 +6,9 @@
 #
 # Usage:
 #   ./scripts/publish-store-index.sh [--from-kv] [--skip-download-check] [--dry-run]
+#   ./scripts/publish-store-index.sh --mirror-from DIR
+#       only copy an already signed and published DIR/store-v1.toml (+ .sig) to the GitLab,
+#       Codeberg and GitHub releases (scripts/store-cosign.sh uses this)
 #
 # Environment overrides:
 #   VIPER_SIGNING_KEY     Ed25519 release signing key (default: macOS Keychain "viper-update-signing")
@@ -23,6 +26,7 @@ cd "$ROOT"
 FROM_KV=0
 SKIP_DOWNLOAD_CHECK=0
 DRY_RUN=0
+MIRROR_FROM=""
 
 CF_BASE="https://viper-mods.com"
 GITLAB_PROJECT="${GITLAB_PROJECT:-viper-mods-group/viper}"
@@ -38,7 +42,8 @@ while [ $# -gt 0 ]; do
     --from-kv) FROM_KV=1 ;;
     --skip-download-check) SKIP_DOWNLOAD_CHECK=1 ;;
     --dry-run) DRY_RUN=1 ;;
-    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --mirror-from) [ $# -ge 2 ] || die "--mirror-from needs a directory"; MIRROR_FROM="$2"; shift ;;
+    -h|--help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option: $1" ;;
   esac
   shift
@@ -48,8 +53,10 @@ done
 if [ -z "${VIPER_SIGNING_KEY:-}" ] && command -v security >/dev/null 2>&1; then
   VIPER_SIGNING_KEY="$(security find-generic-password -s "viper-update-signing" -w 2>/dev/null || true)"
 fi
-[ -n "${VIPER_SIGNING_KEY:-}" ] || die "VIPER_SIGNING_KEY not set and not found in Keychain (viper-update-signing)"
-export VIPER_SIGNING_KEY
+if [ -z "$MIRROR_FROM" ]; then
+  [ -n "${VIPER_SIGNING_KEY:-}" ] || die "VIPER_SIGNING_KEY not set and not found in Keychain (viper-update-signing)"
+  export VIPER_SIGNING_KEY
+fi
 
 if [ -z "${GITLAB_TOKEN:-}" ] && command -v security >/dev/null 2>&1; then
   GITLAB_TOKEN="$(security find-generic-password -s "viper-gitlab-token" -w 2>/dev/null || true)"
@@ -58,7 +65,7 @@ if [ -z "${CODEBERG_TOKEN:-}" ] && command -v security >/dev/null 2>&1; then
   CODEBERG_TOKEN="$(security find-generic-password -s "viper-codeberg-token" -w 2>/dev/null || true)"
 fi
 
-VR="$ROOT/target/release/viper-release"
+VR="${VIPER_RELEASE_BIN:-$ROOT/target/release/viper-release}"
 if [ ! -x "$VR" ]; then
   log "Building viper-release"
   cargo build --release -p viper-release
@@ -67,6 +74,15 @@ fi
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
+if [ -n "$MIRROR_FROM" ]; then
+  log "Mirroring the signed store index from $MIRROR_FROM"
+  mkdir -p dist
+  "$VR" verify "$MIRROR_FROM/store-v1.toml"
+  cp "$MIRROR_FROM/store-v1.toml" dist/store-v1.toml
+  cp "$MIRROR_FROM/store-v1.toml.sig" dist/store-v1.toml.sig
+  SERIAL="$(sed -n 's/^serial = //p' dist/store-v1.toml | head -1)"
+  [ -n "$SERIAL" ] || die "could not read serial from dist/store-v1.toml"
+else
 # 1. Fetch live mods.json.
 if [ "$FROM_KV" = 1 ]; then
   log "Fetching mods.json directly from KV store"
@@ -198,6 +214,7 @@ for kv_key in releases/latest/store-v1.toml store-v1.toml; do
   VIPER_SIGNED_PUBLISH=1 "$ROOT/hosting/kv.sh" put "${kv_key}.sig" dist/store-v1.toml.sig >/dev/null
   echo "  site: ${kv_key}.sig"
 done
+fi
 
 # 5. Publish to GitLab latest release (primary source for viper-patch::store).
 if [ -n "${GITLAB_TOKEN:-}" ]; then

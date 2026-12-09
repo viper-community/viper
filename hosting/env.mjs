@@ -7,6 +7,10 @@
 //   (optional) DISCORD_BOT_TOKEN, DISCORD_CHANNEL_ID, DISCORD_THREAD_ID,
 //              MODERATOR_ROLE_ID, BOT_AVATAR_URL, ADMIN_TOKEN
 //   (optional) ADMIN_OPS_TOKEN  agent bearer token for the admin ops API only (>= 32 chars)
+//   (optional) mod CI (docs/mod-repos.md): STORE_SIGNING_KEY (store-only key, 64 hex),
+//              GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY_B64 (the App's PEM, base64),
+//              GITHUB_APP_CLIENT_ID, GITHUB_APP_CLIENT_SECRET, MODS_ORG, MOD_CI_ENABLED=1,
+//              MOD_CI_WORKFLOW_SHAS, MOD_CI_DISCORD=0, MOD_UPLOAD_ENABLED=1
 
 import fs from "node:fs";
 import path from "node:path";
@@ -14,6 +18,18 @@ import { fileURLToPath } from "node:url";
 import { SqliteKV } from "./runtime.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+const MOD_CI_KEYS = [
+  "STORE_SIGNING_KEY",
+  "GITHUB_APP_ID",
+  "GITHUB_APP_PRIVATE_KEY_B64",
+  "GITHUB_APP_CLIENT_ID",
+  "GITHUB_APP_CLIENT_SECRET",
+  "MODS_ORG",
+  "MOD_CI_ENABLED",
+  "MOD_CI_WORKFLOW_SHAS",
+  "MOD_CI_DISCORD",
+  "MOD_UPLOAD_ENABLED",
+];
 
 function parseDotenv(text) {
   const out = {};
@@ -43,7 +59,12 @@ export function loadEnv() {
     domain,
     kv,
     base: {},
-    marketplace: { MARKETPLACE: kv, ...pick(["ADMIN_PASSWORD", "ADMIN_OPS_TOKEN"]) },
+    marketplace: {
+      MARKETPLACE: kv,
+      MOD_CI_DATA_DIR: dataDir,
+      ...pick(["ADMIN_PASSWORD", "ADMIN_OPS_TOKEN"]),
+      ...pick(MOD_CI_KEYS),
+    },
     bot: {
       MARKETPLACE: kv,
       MARKETPLACE_URL: site,

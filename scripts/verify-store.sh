@@ -42,7 +42,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-VR="$ROOT/target/release/viper-release"
+VR="${VIPER_RELEASE_BIN:-$ROOT/target/release/viper-release}"
 if [ ! -x "$VR" ]; then
   log "Building viper-release"
   cargo build --release -p viper-release

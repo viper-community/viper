@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Local wrapper for the server's KV store.
 #   hosting/kv.sh put <key> <file> | get <key> [out] | delete <key> | list [prefix]
+#   hosting/kv.sh put-if <key> <file> <guard-key> <sha256>
+#       put only while <guard-key> still holds bytes with that SHA-256 (exit 3 otherwise)
 set -euo pipefail
 HOST="${VIPER_HOST:-adrohqnt@is1.flokinet.is}"
 KEY="${VIPER_SSH_KEY:-$HOME/.ssh/viper_flokinet}"
 RUN="cd ~/viper-hosting && ~/nodevenv/viper-hosting/24/bin/node --no-warnings kv-cli.mjs"
 q() { printf '%q' "$1"; }
 case "${1:-}" in
-  put)
+  put|put-if)
     key_norm="${2#/}"
     case "$key_norm" in
       mods.json|store-v1.toml|store-v1.toml.sig|releases/latest/store-v1.toml|releases/latest/store-v1.toml.sig)
@@ -22,10 +24,14 @@ EOF
         fi
         ;;
     esac
-    ssh -i "$KEY" -o BatchMode=yes "$HOST" "$RUN put $(q "$2")" < "$3"
+    if [ "$1" = put-if ]; then
+      ssh -i "$KEY" -o BatchMode=yes "$HOST" "$RUN put-if $(q "$2") $(q "$4") $(q "$5")" < "$3"
+    else
+      ssh -i "$KEY" -o BatchMode=yes "$HOST" "$RUN put $(q "$2")" < "$3"
+    fi
     ;;
   get) if [ -n "${3:-}" ]; then ssh -i "$KEY" -o BatchMode=yes "$HOST" "$RUN get $(q "$2")" > "$3"; else ssh -i "$KEY" -o BatchMode=yes "$HOST" "$RUN get $(q "$2")"; fi ;;
   delete) ssh -i "$KEY" -o BatchMode=yes "$HOST" "$RUN delete $(q "$2")" ;;
   list) ssh -i "$KEY" -o BatchMode=yes "$HOST" "$RUN list $(q "${2:-}")" ;;
-  *) echo "usage: $0 put <key> <file> | get <key> [out] | delete <key> | list [prefix]" >&2; exit 1 ;;
+  *) echo "usage: $0 put <key> <file> | put-if <key> <file> <guard-key> <sha256> | get <key> [out] | delete <key> | list [prefix]" >&2; exit 1 ;;
 esac
