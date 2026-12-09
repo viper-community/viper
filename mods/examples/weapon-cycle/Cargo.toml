@@ -1,0 +1,27 @@
+[package]
+name = "viper-weapon-cycle"
+description = "Switch between multiple owned weapons of the same type (e.g. multiple pistols, rifles, shotguns) without dropping your current gun."
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[lib]
+name = "viper_weapon_cycle"
+crate-type = ["cdylib"]
+
+[dependencies]
+viper = { path = "../../../crates/viper" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = false
+strip = true

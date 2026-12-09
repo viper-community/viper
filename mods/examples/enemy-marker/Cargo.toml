@@ -1,0 +1,28 @@
+[package]
+name = "viper-enemy-marker"
+description = "Marks nearby hostile enemies, cops/LEO, gang members, and guard/K9 attack dogs with color-coded minimap blips and universal 3D-projected Scaleform overhead markers, with hostile-group propagation, anti-ambush close-spawn blocker, timed pulse scans, Auto-Mark Always (autoload), and rebindable hotkeys."
+version = "0.2.3"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[lib]
+name = "viper_enemy_marker"
+crate-type = ["cdylib"]
+
+[dependencies]
+viper = { path = "../../../crates/viper" }
+viper-rt = { path = "../../../crates/viper-rt" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = false
+strip = true
