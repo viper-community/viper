@@ -422,6 +422,97 @@ mod imp {
 
         Ok(Some(tramp.cast()))
     }
+
+    /// Applies or reverts a verified, reversible inline byte patch at `rva` in the mapped game
+    /// image.
+    ///
+    /// - When `enable` is `true`, verifies the live bytes match `original` before writing
+    ///   `patched` (or returns `Ok(HookStatus::AlreadyPatched)` if they already match `patched`).
+    /// - When `enable` is `false`, verifies the live bytes match `patched` before restoring
+    ///   `original` (or returns `Ok(HookStatus::AlreadyPatched)` if they already match `original`).
+    ///
+    /// For naturally aligned 2-, 4-, or 8-byte patches, the write is issued as a single atomic
+    /// store so concurrent game threads never observe a torn instruction.
+    ///
+    /// # Safety
+    /// `image_base..image_base + image_size` must be the mapped game image, and `patched` must be
+    /// valid machine code that preserves the calling convention and stack invariants of `rva`.
+    pub unsafe fn patch_bytes(
+        image_base: usize,
+        image_size: usize,
+        rva: u32,
+        original: &[u8],
+        patched: &[u8],
+        enable: bool,
+    ) -> Result<HookStatus, String> {
+        use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64};
+
+        let api = win32::api().ok_or_else(|| String::from("host Win32 APIs unavailable"))?;
+        if original.is_empty() || original.len() != patched.len() {
+            return Err(String::from("patch_bytes: mismatched or empty slice lengths"));
+        }
+        let len = original.len();
+        let end = (rva as usize)
+            .checked_add(len)
+            .ok_or_else(|| String::from("patch_bytes: RVA overflow"))?;
+        if end > image_size {
+            return Err(format!("patch_bytes: RVA {rva:#x} outside image"));
+        }
+
+        let (from, to) = if enable {
+            (original, patched)
+        } else {
+            (patched, original)
+        };
+        let target = image_base + rva as usize;
+        let actual = core::slice::from_raw_parts(target as *const u8, len);
+        if actual == to {
+            return Ok(HookStatus::AlreadyPatched);
+        }
+        if actual != from {
+            return Err(format!(
+                "patch_bytes at {rva:#x} mismatch: expected {:02x?}, found {:02x?}",
+                from, actual
+            ));
+        }
+
+        let mut old = 0u32;
+        if (api.virtual_protect)(
+            target as *const c_void,
+            len,
+            PAGE_EXECUTE_READWRITE,
+            &mut old,
+        ) == 0
+        {
+            return Err(format!("VirtualProtect(RWX) at {target:#x} failed"));
+        }
+
+        match len {
+            2 if target & 1 == 0 => {
+                let v = u16::from_le_bytes([to[0], to[1]]);
+                AtomicU16::from_ptr(target as *mut u16).store(v, Ordering::Release);
+            }
+            4 if target & 3 == 0 => {
+                let v = u32::from_le_bytes([to[0], to[1], to[2], to[3]]);
+                AtomicU32::from_ptr(target as *mut u32).store(v, Ordering::Release);
+            }
+            8 if target & 7 == 0 => {
+                let v = u64::from_le_bytes([
+                    to[0], to[1], to[2], to[3], to[4], to[5], to[6], to[7],
+                ]);
+                AtomicU64::from_ptr(target as *mut u64).store(v, Ordering::Release);
+            }
+            _ => {
+                core::ptr::copy_nonoverlapping(to.as_ptr(), target as *mut u8, len);
+            }
+        }
+
+        let mut unused = 0u32;
+        (api.virtual_protect)(target as *const c_void, len, old, &mut unused);
+        (api.flush_instruction_cache)((api.get_current_process)(), target as *const c_void, len);
+
+        Ok(HookStatus::Installed)
+    }
 }
 
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
@@ -466,6 +557,19 @@ mod imp {
     ) -> Result<Option<*const c_void>, String> {
         Err(String::from("runtime hooks are only supported on Windows x86_64"))
     }
+
+    pub unsafe fn patch_bytes(
+        _image_base: usize,
+        _image_size: usize,
+        _rva: u32,
+        _original: &[u8],
+        _patched: &[u8],
+        _enable: bool,
+    ) -> Result<HookStatus, String> {
+        Err(String::from("runtime hooks are only supported on Windows x86_64"))
+    }
 }
 
-pub use imp::{detour_prologue, is_branch_patched, is_prologue_patched, redirect_with_tail_jumps};
+pub use imp::{
+    detour_prologue, is_branch_patched, is_prologue_patched, patch_bytes, redirect_with_tail_jumps,
+};

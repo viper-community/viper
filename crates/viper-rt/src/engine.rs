@@ -807,7 +807,46 @@ pub unsafe fn set_run_multiplier(ped: usize, mult: f32) -> bool {
 /// `ped` must be a live `CPed`.
 pub unsafe fn ragdoll_blocked(ped: usize) -> Option<bool> {
     let comp = game_fn!(g::RAGDOLL_COMPONENT, fn(u32) -> usize)(entity_id(ped));
-    (comp != 0).then(|| rd::<u32>(comp + g::RAGDOLL_BLOCK_FLAGS) & g::RAGDOLL_BLOCKED != 0)
+    (comp != 0).then(|| (rd::<u32>(comp + g::RAGDOLL_MODE) & g::RAGDOLL_MODE_MASK) == 0)
+}
+
+/// Blocks (`blocked = true`) or restores (`blocked = false`) ragdoll on `ped`.
+///
+/// Clears the low two mode bits at [`g::RAGDOLL_MODE`] (checked by every ragdoll activation gate)
+/// and sets all cause-specific blocking bits (0..=32) in both [`g::RAGDOLL_BLOCK_FLAGS`] and
+/// [`g::RAGDOLL_BLOCK_FLAGS_HARD`]. Restoring writes the ped's default mode from
+/// [`g::RAGDOLL_DEFAULT_MODE`] and clears those blocking bits. Returns `false` if the ped has no
+/// ragdoll component.
+///
+/// # Safety
+/// `ped` must be a live `CPed`.
+pub unsafe fn set_ragdoll_blocked(ped: usize, blocked: bool) -> bool {
+    let id = entity_id(ped);
+    let comp = game_fn!(g::RAGDOLL_COMPONENT, fn(u32) -> usize)(id);
+    if comp == 0 {
+        return false;
+    }
+    let mode_ptr = (comp + g::RAGDOLL_MODE) as *mut u32;
+    let lo = (comp + g::RAGDOLL_BLOCK_FLAGS) as *mut u32;
+    let hi = (comp + g::RAGDOLL_BLOCK_FLAGS_HI) as *mut u32;
+    let hard_lo = (comp + g::RAGDOLL_BLOCK_FLAGS_HARD) as *mut u32;
+    let hard_hi = (comp + g::RAGDOLL_BLOCK_FLAGS_HARD_HI) as *mut u32;
+    if blocked {
+        *mode_ptr &= !g::RAGDOLL_MODE_MASK;
+        *lo |= g::RAGDOLL_BLOCK_ALL_LO;
+        *hi |= g::RAGDOLL_BLOCK_ALL_HI;
+        *hard_lo |= g::RAGDOLL_BLOCK_ALL_LO;
+        *hard_hi |= g::RAGDOLL_BLOCK_ALL_HI;
+    } else {
+        let default_mode = game_fn!(g::RAGDOLL_DEFAULT_MODE, fn(u32) -> u32)(id) & g::RAGDOLL_MODE_MASK;
+        let mode = if default_mode == 0 { 1 } else { default_mode };
+        *mode_ptr = (*mode_ptr & !g::RAGDOLL_MODE_MASK) | mode;
+        *lo &= !g::RAGDOLL_BLOCK_ALL_LO;
+        *hi &= !g::RAGDOLL_BLOCK_ALL_HI;
+        *hard_lo &= !g::RAGDOLL_BLOCK_ALL_LO;
+        *hard_hi &= !g::RAGDOLL_BLOCK_ALL_HI;
+    }
+    true
 }
 
 /// A ped's health as the game keeps it.
@@ -1535,6 +1574,16 @@ pub fn create_vehicle(model_id: u32, at: Vec3, heading: f32) -> Option<(usize, O
     }
 }
 
+/// Finalizes a newly created vehicle once the world entity manager has finished registering it:
+/// adds it to the render scene (making it visible), queues physics/world activation, and removes
+/// it from the world manager's pending-creation set.
+///
+/// # Safety
+/// `veh` must be a live `CVehicle` created with `params`.
+pub unsafe fn finalize_vehicle(veh: usize, params: &mut VehicleParams) {
+    game_fn!(g::VEHICLE_POST_CREATE, fn(usize, usize))(veh, params.addr());
+}
+
 /// Inserts a newly registered entity into the world scene and wakes its physics body once the
 /// world entity manager has attached its physics instance (`entity + 0x38`). Returns `false` if
 /// the physics instance isn't ready yet (try again on a later hook call).
@@ -1580,11 +1629,56 @@ pub unsafe fn ped_vehicle(ped: usize) -> Option<usize> {
     None
 }
 
-/// Seats a ped in a vehicle at once. Returns `false` if the ped has no vehicle component.
+/// Whether `veh` has finished world registration enough to have a seat component.
+///
+/// Vehicles created with [`create_vehicle`] are registered asynchronously by the world entity
+/// manager on a following frame; until then this is `false` and seating would be refused.
+///
+/// # Safety
+/// `veh` must be a live `CVehicle`.
+pub unsafe fn vehicle_seat_ready(veh: usize) -> bool {
+    let id = entity_id(veh);
+    if game_fn!(g::VEHICLE_SEAT_COMPONENT, fn(u32) -> usize)(id) == 0 {
+        return false;
+    }
+    let c0d = game_fn!(g::VEHICLE_COMP_0D, fn(u32) -> usize)(id);
+    c0d != 0 && rd::<u8>(c0d + g::VEHICLE_COMP_0D_FLAGS) & g::VEHICLE_COMP_0D_NO_SEAT == 0
+}
+
+/// Pure check matching the early refusals of [`g::SET_PED_IN_VEHICLE`], so [`seat_ped`] never
+/// calls [`g::PED_INTO_VEHICLE`] (which clears the ped's tasks up front) when seating would be
+/// refused and leave the ped unable to move.
+///
+/// # Safety
+/// `ped` and `veh` must be a live `CPed` and `CVehicle`.
+pub unsafe fn can_seat_ped(ped: usize, veh: usize, seat: u32) -> bool {
+    let ped_id = entity_id(ped);
+    let veh_id = entity_id(veh);
+    let c0d = game_fn!(g::VEHICLE_COMP_0D, fn(u32) -> usize)(veh_id);
+    if c0d == 0 || rd::<u8>(c0d + g::VEHICLE_COMP_0D_FLAGS) & g::VEHICLE_COMP_0D_NO_SEAT != 0 {
+        return false;
+    }
+    let vc = game_fn!(g::PED_COMPONENT_71, fn(u32) -> usize)(ped_id);
+    if vc != 0 && rd::<u32>(vc + g::PED_VEHCOMP_PENDING_SEAT) != u32::MAX {
+        return false;
+    }
+    let mount = game_fn!(g::PED_MOUNT_COMPONENT, fn(u32) -> usize)(ped_id);
+    if mount != 0 {
+        game_fn!(g::VEHICLE_MOUNT_HAS_SEAT, fn(usize, u32) -> bool)(veh, seat)
+    } else {
+        game_fn!(g::PED_CAN_SEAT_IN_VEHICLE, fn(usize, usize, u32) -> bool)(ped, veh, seat)
+    }
+}
+
+/// Seats a ped in a vehicle at once. Returns `false` without disturbing the ped's tasks if the
+/// vehicle or ped is not ready to be seated.
 ///
 /// # Safety
 /// `ped` and `veh` must be a live `CPed` and `CVehicle`.
 pub unsafe fn seat_ped(ped: usize, veh: usize, seat: u32) -> bool {
+    if !can_seat_ped(ped, veh, seat) {
+        return false;
+    }
     // The game's own command: clears the ped's tasks first, which a direct seat call doesn't.
     game_fn!(g::PED_INTO_VEHICLE, fn(usize, usize, u8, u32))(ped, veh, 0, seat);
     ped_vehicle(ped) == Some(veh)
@@ -2005,6 +2099,15 @@ pub unsafe fn weapons_enabled(ped: usize) -> Option<bool> {
     (wm != 0).then(|| rd::<u8>(wm + g::WEAPON_MGR_ENABLED) & g::WEAPON_MGR_ENABLED_BIT != 0)
 }
 
+/// Game clock timestamp (ms) of the last shot fired by `ped` (`None` if no weapon manager).
+///
+/// # Safety
+/// `ped` must be a live `CPed`.
+pub unsafe fn ped_last_fired_ms(ped: usize) -> Option<u32> {
+    let wm = weapon_manager(ped);
+    (wm != 0).then(|| rd::<u32>(wm + g::WEAPON_MGR_LAST_FIRED_MS))
+}
+
 /// Lets the ped hold weapons, through the game's own setter. Without it no weapon object is created
 /// when a weapon is equipped.
 ///
@@ -2094,12 +2197,23 @@ pub unsafe fn wanted_level(ped: usize) -> u32 {
     }
 }
 
-/// Clears the player's wanted level the way the clear-wanted script command does.
+/// Clears the player's wanted level thoroughly: regular stars, police pursuit tasks, all three
+/// wanted/APB incident slots (including the red wanted / recognition state), vehicle and clothing
+/// recognition, witnessed-crime records, and the HUD clear event.
 ///
 /// # Safety
 /// `ped` must be a live player `CPed`.
 pub unsafe fn clear_wanted_level(ped: usize) {
+    // `WANTED_CLEAR_FOR_PLAYER` drops the regular wanted level to 0 and queues the HUD clear
+    // event, but passes `r8b = 0` to `0x145828B60`, leaving the red wanted / recognition / APB
+    // state intact.
     game_fn!(g::WANTED_CLEAR_FOR_PLAYER, fn(usize))(ped);
+    // `WANTED_SET_LEVEL(ped, 0, ...)` jumps to `0x142367780` -> `0x1423679F0(wanted, 1)`.
+    // Because `WANTED_CURRENT_LEVEL` is now 0, it also runs `0x142AF50A0` (clearing entity /
+    // vehicle / ped recognition), clears cop tasks, clears vehicle recognition (`0x142D475E0`),
+    // calls `0x145828B60(..., 4, 1)` to wipe all three APB/incident slots, and clears
+    // witnessed-crime / clothing recognition records.
+    game_fn!(g::WANTED_SET_LEVEL, fn(usize, i32, u8, u8, u8))(ped, 0, 1, 1, 1);
 }
 
 /// Sets the ped's wanted level at once, as the set-wanted script command does:
@@ -2152,6 +2266,172 @@ pub unsafe fn set_ignored_by_police(ped: usize, ignored: bool) -> bool {
             f & !g::WANTED_IGNORE_CRIMES
         },
     );
+    true
+}
+
+/// Whether the persistent "everyone ignores player" flag (`CWantedComp + 0x10` bit 20) is set.
+/// `None` without a wanted component.
+///
+/// # Safety
+/// `ped` must be a live `CPed`.
+pub unsafe fn ignored_by_everyone(ped: usize) -> Option<bool> {
+    let w = wanted_component(ped);
+    (w != 0).then(|| rd::<u32>(w + g::WANTED_PERSISTENT_FLAGS) & g::WANTED_IGNORE_EVERYONE != 0)
+}
+
+/// Sets or clears the persistent AI perception/detection ignore flags in `CWantedComp + 0x10`
+/// (`WANTED_IGNORE_EVERYONE_MASK`).
+///
+/// Intentionally does **not** set `g_bEveryoneIgnoresPlayer` (`0x09E4_0A60`) to `true`:
+/// `0x00D1_2C71` already sets all five AI perception ignore flags directly from
+/// `WANTED_IGNORE_EVERYONE_MASK`, whereas `g_bEveryoneIgnoresPlayer == true` also trips
+/// `0x0123_5CC0` (entity interaction gate for Buildings/Vehicles/Peds/Objects), which breaks
+/// doors and keypads. Clearing it to `false` here also recovers sessions where an older build
+/// left it set.
+///
+/// # Safety
+/// `ped` must be a live `CPed`.
+pub unsafe fn set_ignored_by_everyone(ped: usize, ignored: bool) -> bool {
+    let w = wanted_component(ped);
+    if w == 0 {
+        return false;
+    }
+    let f = rd::<u32>(w + g::WANTED_PERSISTENT_FLAGS);
+    wr::<u32>(
+        w + g::WANTED_PERSISTENT_FLAGS,
+        if ignored {
+            f | g::WANTED_IGNORE_EVERYONE_MASK
+        } else {
+            f & !g::WANTED_IGNORE_EVERYONE_MASK
+        },
+    );
+    game_fn!(g::SET_EVERYONE_IGNORE_GLOBAL, fn(bool))(false);
+    true
+}
+
+static NEVER_WANTED_PATCHED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Whether this mod currently has the runtime never-wanted code patches installed.
+pub fn is_never_wanted_patched() -> bool {
+    NEVER_WANTED_PATCHED.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Installs (`on == true`) or reverts (`on == false`) the reversible inline code patches that
+/// enforce "Never wanted" without polling:
+///
+/// 1. [`g::WANTED_GET_MAX_POINTS`] (`0x009A_F480`): `xor eax, eax; nop*4; ret` — clamps all
+///    `CWantedComp` and APB/incident point writes (`Wanted_SetPoints`, `Incident_SetPoints`,
+///    `Wanted_Update`, `Incident_Update`) to `0` even if missions/scripts raise `g_WantedMaxLevel`.
+/// 2. [`g::WANTED_GET_MAX_LEVEL`] (`0x00E6_B1B0`): `xor eax, eax; nop*4; ret` — makes
+///    `Wanted_IsEnabled` return `false` and prevents `0x0236_7300` from bumping wanted level.
+/// 3. [`g::WANTED_IGNORE_READ`] (`0x000E_A540`, `Wanted_IgnoresCrimes`): 2-byte `jmp short +0x1f`
+///    to its own `mov al, 1; jmp ret` epilogue at `+0x21` — ignores all crimes including
+///    `edx != 0` (unignorable) crimes, across character switches and respawns.
+///
+/// Returns `true` if all patches are in the requested state. Fails safely (rolling back any
+/// partial patch on enable) if the host Win32 API is unavailable or the bytes do not match.
+///
+/// # Safety
+/// Must be called on the runtime's home thread inside a linked game image.
+pub unsafe fn set_never_wanted_patch(on: bool) -> bool {
+    use core::sync::atomic::Ordering;
+
+    const RET_ZERO_8: [u8; 8] = [0x31, 0xc0, 0x90, 0x90, 0x90, 0x90, 0xc3, 0xcc];
+    const IGNORE_ORIG_2: [u8; 2] = [0x85, 0xd2];
+    const IGNORE_PATCH_2: [u8; 2] = [0xeb, 0x1f];
+    const IGNORE_EPILOGUE_OFF: usize = 0x21;
+    const IGNORE_EPILOGUE_BYTES: [u8; 4] = [0xb0, 0x01, 0xeb, 0xf7];
+
+    let base = crate::hooks::game_base();
+    let size = crate::hooks::game_size();
+    if base == 0 {
+        return false;
+    }
+
+    if on {
+        let epi_rva = g::WANTED_IGNORE_READ.rva as usize + IGNORE_EPILOGUE_OFF;
+        if epi_rva + IGNORE_EPILOGUE_BYTES.len() > size {
+            return false;
+        }
+        let epi = core::slice::from_raw_parts(
+            (base + epi_rva) as *const u8,
+            IGNORE_EPILOGUE_BYTES.len(),
+        );
+        if epi != IGNORE_EPILOGUE_BYTES {
+            crate::log!("never_wanted patch skipped: Wanted_IgnoresCrimes epilogue mismatch");
+            return false;
+        }
+    }
+
+    let r1 = crate::hooks::patch_bytes(
+        base,
+        size,
+        g::WANTED_GET_MAX_POINTS.rva,
+        g::WANTED_GET_MAX_POINTS.bytes,
+        &RET_ZERO_8,
+        on,
+    );
+    if let Err(e) = r1 {
+        crate::log!("never_wanted patch (max points) failed: {e}");
+        return false;
+    }
+
+    let r2 = crate::hooks::patch_bytes(
+        base,
+        size,
+        g::WANTED_GET_MAX_LEVEL.rva,
+        g::WANTED_GET_MAX_LEVEL.bytes,
+        &RET_ZERO_8,
+        on,
+    );
+    if let Err(e) = r2 {
+        crate::log!("never_wanted patch (max level) failed: {e}");
+        if on {
+            let _ = crate::hooks::patch_bytes(
+                base,
+                size,
+                g::WANTED_GET_MAX_POINTS.rva,
+                g::WANTED_GET_MAX_POINTS.bytes,
+                &RET_ZERO_8,
+                false,
+            );
+        }
+        return false;
+    }
+
+    let r3 = crate::hooks::patch_bytes(
+        base,
+        size,
+        g::WANTED_IGNORE_READ.rva,
+        &IGNORE_ORIG_2,
+        &IGNORE_PATCH_2,
+        on,
+    );
+    if let Err(e) = r3 {
+        crate::log!("never_wanted patch (ignore crimes) failed: {e}");
+        if on {
+            let _ = crate::hooks::patch_bytes(
+                base,
+                size,
+                g::WANTED_GET_MAX_LEVEL.rva,
+                g::WANTED_GET_MAX_LEVEL.bytes,
+                &RET_ZERO_8,
+                false,
+            );
+            let _ = crate::hooks::patch_bytes(
+                base,
+                size,
+                g::WANTED_GET_MAX_POINTS.rva,
+                g::WANTED_GET_MAX_POINTS.bytes,
+                &RET_ZERO_8,
+                false,
+            );
+        }
+        return false;
+    }
+
+    NEVER_WANTED_PATCHED.store(on, Ordering::Release);
     true
 }
 

@@ -29,6 +29,7 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::math::Vec3;
 use crate::sys;
@@ -84,7 +85,14 @@ pub struct Header {
     pub ready: u32,
     pub _pad: u32,
     pub next_seq: u64,
-    pub _reserved: [u64; 3],
+    /// Monotonic timestamp (ms) until which an open VIper mod menu is blocking game input.
+    /// Zero when no menu is blocking. Accessed lock-free as an atomic `u64`.
+    pub menu_block_until_ms: u64,
+    /// Raw real-controller button state published by input hooks (e.g. `viper_kbm`) so menus can
+    /// read DualSense/GameInput controllers while game input is suppressed:
+    /// low 16 bits = XInput-compatible button bitmask, high 48 bits = timestamp (`now_ms`).
+    pub raw_pad_state: u64,
+    pub _reserved: [u64; 1],
 }
 
 #[repr(C)]
@@ -198,6 +206,100 @@ pub enum NoBus {
     NoAddress,
 }
 
+/// Cached pointer to the shared bus block once discovered (`0` = not yet found).
+static CACHED_BLOCK: AtomicUsize = AtomicUsize::new(0);
+
+/// Maximum age (ms) of [`Header::raw_pad_state`] before it is treated as stale.
+pub const RAW_PAD_STALE_MS: u64 = 250;
+
+fn cached_block() -> Option<*mut Block> {
+    let p = CACHED_BLOCK.load(Ordering::Acquire);
+    if p != 0 {
+        return Some(p as *mut Block);
+    }
+    for &addr in &ADDRESSES {
+        let Some(r) = sys::query(addr) else { return None };
+        if !r.writable() || r.base != addr || r.size < SIZE {
+            continue;
+        }
+        let b = addr as *mut Block;
+        // SAFETY: committed writable bus block checked above.
+        unsafe {
+            let magic = read_volatile(addr_of!((*b).header.magic));
+            let ready = read_volatile(addr_of!((*b).header.ready));
+            if magic == MAGIC && ready == 1 {
+                core::sync::atomic::fence(Ordering::Acquire);
+                if read_volatile(addr_of!((*b).header.version)) == VERSION {
+                    CACHED_BLOCK.store(addr, Ordering::Release);
+                    return Some(b);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Encodes `(buttons, now_ms)` into the packed `Header::raw_pad_state` word.
+#[inline]
+pub const fn pack_raw_pad_state(buttons: u16, now_ms: u64) -> u64 {
+    ((now_ms & 0x0000_FFFF_FFFF_FFFF) << 16) | (buttons as u64)
+}
+
+/// Decodes a packed `Header::raw_pad_state` word if it is fresh relative to `now_ms`.
+#[inline]
+pub const fn unpack_raw_pad_state(packed: u64, now_ms: u64) -> Option<u16> {
+    if packed == 0 {
+        return None;
+    }
+    let ts = packed >> 16;
+    let age = (now_ms & 0x0000_FFFF_FFFF_FFFF).wrapping_sub(ts);
+    if age <= RAW_PAD_STALE_MS {
+        Some((packed & 0xFFFF) as u16)
+    } else {
+        None
+    }
+}
+
+/// Extends the shared bus's menu-input-block deadline to at least `until_ms` (lock-free).
+pub fn set_menu_blocking_until(until_ms: u64) {
+    if let Some(b) = cached_block() {
+        // SAFETY: `Header::menu_block_until_ms` is an aligned `u64` in the committed bus block.
+        unsafe {
+            let slot = AtomicU64::from_ptr(addr_of_mut!((*b).header.menu_block_until_ms));
+            slot.fetch_max(until_ms, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Returns `true` if any VIper mod currently has an open menu (or is in its close grace window)
+/// blocking game input at `now_ms` (lock-free).
+pub fn any_menu_blocking(now_ms: u64) -> bool {
+    let Some(b) = cached_block() else { return false };
+    // SAFETY: `Header::menu_block_until_ms` is an aligned `u64` in the committed bus block.
+    let until = unsafe { AtomicU64::from_ptr(addr_of_mut!((*b).header.menu_block_until_ms)).load(Ordering::Acquire) };
+    until != 0 && now_ms < until
+}
+
+/// Publishes raw real-controller button bits (`XINPUT_GAMEPAD_*` layout) to the shared bus so
+/// VIper menus can read non-XInput (e.g. DualSense HID) controllers while game input is blocked.
+pub fn publish_raw_pad_buttons(buttons: u16, now_ms: u64) {
+    if let Some(b) = cached_block() {
+        let packed = pack_raw_pad_state(buttons, now_ms);
+        // SAFETY: `Header::raw_pad_state` is an aligned `u64` in the committed bus block.
+        unsafe {
+            AtomicU64::from_ptr(addr_of_mut!((*b).header.raw_pad_state)).store(packed, Ordering::Release);
+        }
+    }
+}
+
+/// Reads recently published raw real-controller button bits from the shared bus, if fresh.
+pub fn recent_raw_pad_buttons(now_ms: u64) -> Option<u16> {
+    let b = cached_block()?;
+    // SAFETY: `Header::raw_pad_state` is an aligned `u64` in the committed bus block.
+    let packed = unsafe { AtomicU64::from_ptr(addr_of_mut!((*b).header.raw_pad_state)).load(Ordering::Acquire) };
+    unpack_raw_pad_state(packed, now_ms)
+}
+
 /// Publishes whether the local player is currently inside a vehicle into the tail of the shared
 /// bus block (`base + SIZE - 8`) so the host input layer can switch W/S cleanly between walking
 /// and driving without fighting Xbox controls.
@@ -234,6 +336,7 @@ impl Bus {
                     core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
                     write_volatile(addr_of_mut!((*b).header.ready), 1);
                 }
+                CACHED_BLOCK.store(addr, Ordering::Release);
                 return Ok(Self { block: b, me: None });
             }
             let Some(r) = sys::query(addr) else { return Err(NoBus::NoImports) };
@@ -255,6 +358,7 @@ impl Bus {
                     if version != VERSION {
                         break;
                     }
+                    CACHED_BLOCK.store(addr, Ordering::Release);
                     return Ok(Self { block: b, me: None });
                 }
                 sys::sleep_ms(1);
@@ -440,6 +544,184 @@ pub struct ExportInfo {
     pub help: String,
     /// Whether its mod is running (has had a hook call lately).
     pub running: bool,
+}
+
+// --- Button prompts --------------------------------------------------------------------------------
+//
+// Which mod shows a context button prompt ("(Square) Kidnap") on which controller button, shared by
+// every mod so two of them never show or answer the same button at once. The table sits in the
+// bus block's spare room after [`Block`]: mods built before it never read or write there, so the
+// bus [`VERSION`] stays 1 and old and new mods keep sharing one bus. Read and written only under
+// the header's lock.
+
+/// Where the [`PromptTable`] sits in the bus block.
+pub const PROMPT_TABLE_OFFSET: usize = SIZE - 8192;
+/// `"VIPRPRM1"`: the table is set up (zeroed memory reads as "not yet").
+pub const PROMPT_MAGIC: u64 = u64::from_le_bytes(*b"VIPRPRM1");
+pub const PROMPT_SLOTS: usize = 16;
+pub const PROMPT_LABEL_LEN: usize = 48;
+pub const PROMPT_KEY_LEN: usize = 24;
+
+/// One shown prompt: a mod holding a controller button (and its keyboard binding) until `until_ms`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PromptSlot {
+    /// Index of the owning [`ModSlot`] plus one (0 = free).
+    pub owner: u16,
+    /// The controller button, as a code from the mod side (`1..`; 0 = free).
+    pub button: u8,
+    /// Higher wins; an equal priority leaves the button with the mod already holding it.
+    pub priority: u8,
+    pub _pad: u32,
+    /// The claim lapses at this time (ms, the same clock as heartbeats) unless renewed.
+    pub until_ms: u64,
+    /// What the prompt says ("Kidnap"), UTF-8, NUL-padded.
+    pub label: [u8; PROMPT_LABEL_LEN],
+    /// The keyboard binding as written in config files ("E", "Ctrl+K"), or empty.
+    pub key: [u8; PROMPT_KEY_LEN],
+}
+
+#[repr(C)]
+pub struct PromptTable {
+    pub magic: u64,
+    pub slots: [PromptSlot; PROMPT_SLOTS],
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<PromptSlot>() == 88);
+    assert!(core::mem::size_of::<Block>() <= PROMPT_TABLE_OFFSET);
+    // The last 8 bytes of the block hold the in-vehicle word ([`set_player_in_vehicle`]).
+    assert!(PROMPT_TABLE_OFFSET + core::mem::size_of::<PromptTable>() <= SIZE - 8);
+};
+
+/// A claim for [`PromptTable::claim`].
+#[derive(Clone, Copy, Debug)]
+pub struct PromptClaim<'a> {
+    pub owner: u16,
+    pub button: u8,
+    pub priority: u8,
+    pub label: &'a str,
+    pub key: &'a str,
+    pub until_ms: u64,
+}
+
+/// What [`PromptTable::claim`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaimResult {
+    /// The claimant holds the button (and its keyboard binding) now.
+    Held,
+    /// Another mod holds the button, or the same keyboard binding, at an equal or higher priority.
+    Taken { by: u16 },
+    /// Every slot is in use.
+    Full,
+}
+
+fn same_key(a: &[u8], b: &str) -> bool {
+    let a = name_of(a);
+    !a.is_empty() && a.eq_ignore_ascii_case(b)
+}
+
+impl PromptTable {
+    /// Sets a zeroed table up; `false` if the memory holds something else (a later layout).
+    pub fn ready(&mut self) -> bool {
+        if self.magic == 0 {
+            self.slots = [PromptSlot::zeroed(); PROMPT_SLOTS];
+            self.magic = PROMPT_MAGIC;
+        }
+        self.magic == PROMPT_MAGIC
+    }
+
+    fn expire(&mut self, now: u64) {
+        for s in self.slots.iter_mut().filter(|s| s.owner != 0 && s.until_ms <= now) {
+            *s = PromptSlot::zeroed();
+        }
+    }
+
+    /// Takes or renews a claim on a button. A claim of higher priority than every other live claim
+    /// on that button or keyboard binding evicts them; an equal one loses to the holder, so a prompt
+    /// on screen doesn't flip between two mods. A mod holds at most one prompt per button: a new
+    /// claim on the same button replaces its label.
+    pub fn claim(&mut self, c: &PromptClaim<'_>, now: u64) -> ClaimResult {
+        self.expire(now);
+        let clashes = |s: &PromptSlot| s.owner != 0 && s.owner != c.owner && (s.button == c.button || same_key(&s.key, c.key));
+        if let Some(s) = self.slots.iter().find(|s| clashes(s) && s.priority >= c.priority) {
+            return ClaimResult::Taken { by: s.owner };
+        }
+        for s in self.slots.iter_mut().filter(|s| clashes(s)) {
+            *s = PromptSlot::zeroed();
+        }
+        let at = self.slots.iter().position(|s| s.owner == c.owner && s.button == c.button).or_else(|| self.slots.iter().position(|s| s.owner == 0));
+        let Some(at) = at else { return ClaimResult::Full };
+        let s = &mut self.slots[at];
+        *s = PromptSlot::zeroed();
+        s.owner = c.owner;
+        s.button = c.button;
+        s.priority = c.priority;
+        s.until_ms = c.until_ms;
+        put_name(&mut s.label, c.label);
+        put_name(&mut s.key, c.key);
+        ClaimResult::Held
+    }
+
+    /// Whether `owner` holds `button` at `now`.
+    pub fn holds(&self, owner: u16, button: u8, now: u64) -> bool {
+        self.slots.iter().any(|s| s.owner == owner && s.button == button && s.until_ms > now)
+    }
+
+    /// Gives a button up. Returns whether `owner` held it.
+    pub fn release(&mut self, owner: u16, button: u8) -> bool {
+        let mut found = false;
+        for s in self.slots.iter_mut().filter(|s| s.owner == owner && s.button == button) {
+            *s = PromptSlot::zeroed();
+            found = true;
+        }
+        found
+    }
+
+    /// Gives up every button `owner` holds (the mod is stopping).
+    pub fn release_owner(&mut self, owner: u16) {
+        for s in self.slots.iter_mut().filter(|s| s.owner == owner) {
+            *s = PromptSlot::zeroed();
+        }
+    }
+
+    /// The live claims, highest priority first (then by button).
+    pub fn live(&self, now: u64) -> Vec<PromptSlot> {
+        let mut v: Vec<PromptSlot> = self.slots.iter().filter(|s| s.owner != 0 && s.until_ms > now).copied().collect();
+        v.sort_by(|a, b| b.priority.cmp(&a.priority).then(a.button.cmp(&b.button)));
+        v
+    }
+}
+
+impl PromptSlot {
+    pub const fn zeroed() -> Self {
+        Self { owner: 0, button: 0, priority: 0, _pad: 0, until_ms: 0, label: [0; PROMPT_LABEL_LEN], key: [0; PROMPT_KEY_LEN] }
+    }
+
+    pub fn label(&self) -> &str {
+        name_of(&self.label)
+    }
+
+    pub fn key(&self) -> &str {
+        name_of(&self.key)
+    }
+}
+
+impl Bus {
+    /// Our owner id in the prompt table (our mod slot plus one), once registered.
+    pub fn owner_id(&self) -> Option<u16> {
+        self.me.map(|i| i as u16 + 1)
+    }
+
+    /// Runs `f` on the shared prompt table, under the bus lock. `None` if the table's memory holds
+    /// something else.
+    pub fn with_prompts<R>(&self, f: impl FnOnce(&mut PromptTable) -> R) -> Option<R> {
+        let _l = self.lock();
+        // SAFETY: the table lies inside the committed bus block (checked at compile time) and is
+        // only touched under the lock we hold.
+        let t = unsafe { &mut *((self.block as usize + PROMPT_TABLE_OFFSET) as *mut PromptTable) };
+        t.ready().then(|| f(t))
+    }
 }
 
 // --- Values ----------------------------------------------------------------------------------------
@@ -790,5 +1072,70 @@ mod tests {
         assert_eq!(ev.len(), EVENT_SLOTS);
         assert_eq!(ev[0].payload[1], 10, "the oldest left in the ring");
         assert_eq!(a.read(&mut seen).0.len(), 0);
+    }
+
+    #[test]
+    fn menu_block_and_raw_pad_packing() {
+        assert_eq!(unpack_raw_pad_state(0, 1000), None);
+        let packed = pack_raw_pad_state(0x1001, 5000);
+        assert_eq!(unpack_raw_pad_state(packed, 5000), Some(0x1001));
+        assert_eq!(unpack_raw_pad_state(packed, 5000 + RAW_PAD_STALE_MS), Some(0x1001));
+        assert_eq!(unpack_raw_pad_state(packed, 5000 + RAW_PAD_STALE_MS + 1), None);
+
+        // Exercise atomic menu_block_until_ms + raw_pad_state directly on a Bus header.
+        let mut mem: Vec<u64> = alloc::vec![0; SIZE / 8];
+        let b = mem.as_mut_ptr() as *mut Block;
+        unsafe {
+            let slot = AtomicU64::from_ptr(addr_of_mut!((*b).header.menu_block_until_ms));
+            slot.fetch_max(1200, Ordering::AcqRel);
+            slot.fetch_max(900, Ordering::AcqRel);
+            assert_eq!(slot.load(Ordering::Acquire), 1200);
+            slot.fetch_max(1500, Ordering::AcqRel);
+            assert_eq!(slot.load(Ordering::Acquire), 1500);
+        }
+    }
+
+    fn claim<'a>(owner: u16, button: u8, priority: u8, label: &'a str, key: &'a str, until_ms: u64) -> PromptClaim<'a> {
+        PromptClaim { owner, button, priority, label, key, until_ms }
+    }
+
+    #[test]
+    fn prompt_arbitration() {
+        let mut mem: Vec<u64> = alloc::vec![0; SIZE / 8];
+        let b = mem.as_mut_ptr() as *mut Block;
+        let bus = Bus { block: b, me: Some(2) };
+        assert_eq!(bus.owner_id(), Some(3));
+        let r = bus.with_prompts(|t| {
+            // Square for mod 1; mod 2 asks for Square at the same priority: the holder keeps it.
+            assert_eq!(t.claim(&claim(1, 7, 50, "Kidnap", "E", 1000), 0), ClaimResult::Held);
+            assert_eq!(t.claim(&claim(2, 7, 50, "Rob", "R", 1000), 0), ClaimResult::Taken { by: 1 });
+            // Another button, but the same keyboard key (any case): taken too.
+            assert_eq!(t.claim(&claim(2, 9, 50, "Stash", "e", 1000), 0), ClaimResult::Taken { by: 1 });
+            assert_eq!(t.claim(&claim(2, 9, 50, "Open Stash", "L", 1000), 0), ClaimResult::Held);
+            // Renewing replaces the label and keeps one slot per (mod, button).
+            assert_eq!(t.claim(&claim(1, 7, 50, "Kidnap driver", "E", 2000), 500), ClaimResult::Held);
+            let live = t.live(600);
+            assert_eq!(live.len(), 2);
+            assert_eq!(live.iter().find(|s| s.owner == 1).unwrap().label(), "Kidnap driver");
+            // A higher priority evicts the holder.
+            assert_eq!(t.claim(&claim(2, 7, 90, "Rob", "R", 2000), 600), ClaimResult::Held);
+            assert!(!t.holds(1, 7, 600) && t.holds(2, 7, 600));
+            assert_eq!(t.live(600)[0].label(), "Rob", "highest priority first");
+            // Claims lapse: mod 1 gets Square back once mod 2's claim has run out.
+            assert_eq!(t.claim(&claim(1, 7, 10, "Kidnap", "E", 3000), 2000), ClaimResult::Held);
+            assert!(t.release(1, 7) && !t.release(1, 7));
+            t.release_owner(2);
+            assert!(t.live(0).is_empty());
+            for i in 0..PROMPT_SLOTS as u8 {
+                assert_eq!(t.claim(&claim(1, i + 1, 1, "x", "", 9000), 0), ClaimResult::Held);
+            }
+            assert_eq!(t.claim(&claim(2, 99, 1, "y", "", 9000), 0), ClaimResult::Full);
+            // Empty keys never clash.
+            assert_eq!(t.live(0).len(), PROMPT_SLOTS);
+        });
+        assert!(r.is_some());
+        // Memory that holds something else is left alone.
+        unsafe { *((b as usize + PROMPT_TABLE_OFFSET) as *mut u64) = 0x1234 };
+        assert!(bus.with_prompts(|_| ()).is_none());
     }
 }

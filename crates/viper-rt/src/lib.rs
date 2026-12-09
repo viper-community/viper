@@ -36,6 +36,7 @@ pub mod keys;
 pub mod link;
 pub mod log;
 pub mod math;
+pub mod pad;
 pub mod script;
 pub mod sys;
 pub mod ui;

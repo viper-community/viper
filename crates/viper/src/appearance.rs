@@ -267,3 +267,71 @@ impl ModelOutfit {
         Ok(unsafe { raw::call(&cmd::PED_APPLY_OUTFIT_REQUEST, &a, 1) }.bool())
     }
 }
+
+/// A spawned ped waiting for its model's default outfit ([`crate::Game::spawn_ped`]).
+pub(crate) struct PendingDress {
+    pub ptr: usize,
+    pub slot: u32,
+    pub outfit: ModelOutfit,
+    pub started: u64,
+}
+
+/// How long a default outfit may take to stream in before the ped is left as it is.
+pub(crate) const DRESS_WAIT_MS: u64 = 15_000;
+
+/// What to do with a pending dress this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DressStep {
+    /// The ped is gone or it waited too long: forget it.
+    Drop,
+    /// Still streaming: ask again next frame.
+    Wait,
+    /// Loaded: put it on now.
+    Apply,
+}
+
+pub(crate) fn dress_step(alive: bool, loaded: bool, waited_ms: u64) -> DressStep {
+    if !alive {
+        DressStep::Drop
+    } else if loaded {
+        DressStep::Apply
+    } else if waited_ms > DRESS_WAIT_MS {
+        DressStep::Drop
+    } else {
+        DressStep::Wait
+    }
+}
+
+/// Puts the default outfit on spawned peds whose outfit has streamed in (runtime, every frame).
+pub(crate) fn service_dressing(list: &mut Vec<PendingDress>, now: u64) {
+    if list.is_empty() {
+        return;
+    }
+    list.retain(|d| {
+        let ped = Ped::from_ptr(d.ptr).filter(|p| p.slot == d.slot);
+        match dress_step(ped.is_some(), ped.is_some() && d.outfit.is_loaded(), now.saturating_sub(d.started)) {
+            DressStep::Wait => true,
+            DressStep::Drop => false,
+            DressStep::Apply => {
+                if let Some(p) = ped {
+                    let _ = d.outfit.apply_now(&p);
+                }
+                false
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod dress_tests {
+    use super::*;
+
+    #[test]
+    fn a_spawned_ped_is_dressed_once_its_outfit_is_in() {
+        // 2026-11-30 (BUG-13): a ped made from a model alone has no outfit and draws nothing.
+        assert_eq!(dress_step(true, false, 100), DressStep::Wait);
+        assert_eq!(dress_step(true, true, 100), DressStep::Apply);
+        assert_eq!(dress_step(false, true, 100), DressStep::Drop);
+        assert_eq!(dress_step(true, false, DRESS_WAIT_MS + 1), DressStep::Drop);
+    }
+}

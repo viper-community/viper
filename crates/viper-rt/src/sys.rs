@@ -230,6 +230,8 @@ const GENERIC_WRITE: u32 = 0x4000_0000;
 /// rotated or removed while the game runs, and a mod loaded again by a tool can reopen its log.
 const FILE_SHARE_ALL: u32 = 1 | 2 | 4;
 const CREATE_ALWAYS: u32 = 2;
+const OPEN_ALWAYS: u32 = 4;
+const FILE_APPEND_DATA: u32 = 0x0004;
 const OPEN_EXISTING: u32 = 3;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 
@@ -285,6 +287,12 @@ impl File {
     /// Creates (or truncates) a file for writing.
     pub fn create(path: &WidePath) -> Option<Self> {
         Self::open(path, GENERIC_WRITE, CREATE_ALWAYS)
+    }
+
+    /// Opens a file for appending, creating it if needed: every write goes to the end, also when
+    /// another handle (or process) appends to the same file.
+    pub fn append(path: &WidePath) -> Option<Self> {
+        Self::open(path, FILE_APPEND_DATA, OPEN_ALWAYS)
     }
 
     /// Writes all of `data`. Returns whether it worked.
@@ -506,24 +514,119 @@ pub fn file_stamp(path: &WidePath) -> Option<(u64, u64)> {
 
 // --- Loading DLLs ----------------------------------------------------------------------------------
 
-/// Loads the DLL at `path` with the game's own `LoadLibraryExW` (or, failing that and if `ansi` is
-/// given, `LoadLibraryExA` with that ANSI path), and returns its base address. The system loader
-/// maps it, applies its relocations and registers its unwind data; a VIper mod image has no imports
-/// and no entry point, so nothing of it runs. `None` if it couldn't be loaded, or the game imports
-/// neither function. Used by hot reload (`viper::hot`); there is no way to unload a DLL again.
-pub fn load_library(path: &WidePath, ansi: Option<&[u8]>) -> Option<usize> {
+/// Which loader mapped a DLL in [`load_library_ex`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryLoader {
+    /// The game's own `LoadLibraryExW` import.
+    GameW,
+    /// The game's own `LoadLibraryExA` import.
+    GameA,
+    /// The host's real `LoadLibraryExW` resolved from `kernelbase.dll` (else `kernel32.dll`)
+    /// via `PEB.Ldr`, used when a runtime's HLE `LoadLibraryEx*` refuses full paths (e.g. Darner).
+    HostW,
+}
+
+impl LibraryLoader {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GameW => "game LoadLibraryExW",
+            Self::GameA => "game LoadLibraryExA",
+            Self::HostW => "host LoadLibraryExW",
+        }
+    }
+}
+
+/// Details from a failed [`load_library_ex`] attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoadLibraryError {
+    /// Win32 `GetLastError()` immediately after the host `LoadLibraryExW` fallback returned 0,
+    /// or `None` if the host fallback could not be resolved.
+    pub host_last_error: Option<u32>,
+}
+
+fn host_load_library_ex_w() -> Option<unsafe extern "system" fn(*const u16, usize, u32) -> usize> {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static CACHE: AtomicUsize = AtomicUsize::new(0);
+    let mut f = CACHE.load(Ordering::Relaxed);
+    if f == 0 {
+        // SAFETY: walks PEB.Ldr on Windows x64; safe no-op stub on other targets.
+        let ptr = unsafe {
+            crate::win32::resolve_proc("kernelbase.dll", "LoadLibraryExW")
+                .or_else(|| crate::win32::resolve_proc("kernel32.dll", "LoadLibraryExW"))
+        };
+        f = ptr.map_or(1, |p| p as usize);
+        CACHE.store(f, Ordering::Relaxed);
+    }
+    if f <= 1 {
+        None
+    } else {
+        // SAFETY: resolved `LoadLibraryExW` export from `kernelbase.dll` or `kernel32.dll`.
+        Some(unsafe { core::mem::transmute::<usize, unsafe extern "system" fn(*const u16, usize, u32) -> usize>(f) })
+    }
+}
+
+fn host_get_last_error() -> Option<u32> {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static CACHE: AtomicUsize = AtomicUsize::new(0);
+    let mut f = CACHE.load(Ordering::Relaxed);
+    if f == 0 {
+        // SAFETY: pure memory reads over PEB.Ldr/PE headers; does not clobber TEB LastErrorValue.
+        let ptr = unsafe {
+            crate::win32::resolve_proc("kernelbase.dll", "GetLastError")
+                .or_else(|| crate::win32::resolve_proc("kernel32.dll", "GetLastError"))
+        };
+        f = ptr.map_or(1, |p| p as usize);
+        CACHE.store(f, Ordering::Relaxed);
+    }
+    if f <= 1 {
+        None
+    } else {
+        // SAFETY: resolved `GetLastError` export from `kernelbase.dll` or `kernel32.dll`.
+        let get_err = unsafe { core::mem::transmute::<usize, unsafe extern "system" fn() -> u32>(f) };
+        Some(unsafe { get_err() })
+    }
+}
+
+/// Loads the DLL at `path`, returning `(base, loader)` on success.
+///
+/// Tries the game's own `LoadLibraryExW` and `LoadLibraryExA` imports first (keeping VIctory
+/// behaviour unchanged). Only if both return 0 (for example under Darner, whose HLE
+/// `LoadLibraryEx*` only loads allow-listed DLLs from System32 and refuses full paths in
+/// `hotreload\`), falls back to the host's real `LoadLibraryExW` resolved from `kernelbase.dll`
+/// (else `kernel32.dll`) via [`crate::win32::resolve_proc`] with `flags = 0`.
+pub fn load_library_ex(path: &WidePath, ansi: Option<&[u8]>) -> Result<(usize, LibraryLoader), LoadLibraryError> {
     if let Some(f) = opt_imp!("LoadLibraryExW": fn(*const u16, usize, u32) -> usize) {
         let m = unsafe { f(path.0.as_ptr(), 0, 0) };
         if m != 0 {
-            return Some(m);
+            return Ok((m, LibraryLoader::GameW));
         }
     }
-    let a = ansi?;
-    let f = opt_imp!("LoadLibraryExA": fn(*const u8, usize, u32) -> usize)?;
-    let mut z = a.to_vec();
-    z.push(0);
-    let m = unsafe { f(z.as_ptr(), 0, 0) };
-    (m != 0).then_some(m)
+    if let (Some(a), Some(f)) = (ansi, opt_imp!("LoadLibraryExA": fn(*const u8, usize, u32) -> usize)) {
+        let mut z = a.to_vec();
+        z.push(0);
+        let m = unsafe { f(z.as_ptr(), 0, 0) };
+        if m != 0 {
+            return Ok((m, LibraryLoader::GameA));
+        }
+    }
+    if let Some(f) = host_load_library_ex_w() {
+        let m = unsafe { f(path.0.as_ptr(), 0, 0) };
+        if m != 0 {
+            return Ok((m, LibraryLoader::HostW));
+        }
+        return Err(LoadLibraryError {
+            host_last_error: host_get_last_error(),
+        });
+    }
+    Err(LoadLibraryError { host_last_error: None })
+}
+
+/// Loads the DLL at `path` via [`load_library_ex`] and returns its base address. The system loader
+/// maps it, applies its relocations and registers its unwind data; a VIper mod image has no imports
+/// and no entry point, so nothing of it runs. `None` if it couldn't be loaded. Used by hot reload
+/// (`viper::hot`); there is no way to unload a DLL again.
+pub fn load_library(path: &WidePath, ansi: Option<&[u8]>) -> Option<usize> {
+    load_library_ex(path, ansi).ok().map(|(m, _)| m)
 }
 
 // --- Process-wide memory ---------------------------------------------------------------------------
@@ -578,4 +681,27 @@ pub fn query(addr: usize) -> Option<Region> {
         committed: u32_at(32) == MEM_COMMIT,
         protect: u32_at(36),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_loader_labels_are_distinct() {
+        assert_eq!(LibraryLoader::GameW.as_str(), "game LoadLibraryExW");
+        assert_eq!(LibraryLoader::GameA.as_str(), "game LoadLibraryExA");
+        assert_eq!(LibraryLoader::HostW.as_str(), "host LoadLibraryExW");
+    }
+
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+    #[test]
+    fn load_library_ex_returns_unavailable_on_non_windows_host() {
+        let path = WidePath::join(&[], "nonexistent.dll");
+        assert_eq!(
+            load_library_ex(&path, Some(b"nonexistent.dll")),
+            Err(LoadLibraryError { host_last_error: None })
+        );
+        assert_eq!(load_library(&path, None), None);
+    }
 }

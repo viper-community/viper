@@ -18,10 +18,10 @@ use viper_rt::math::{self, Vec3};
 use crate::entity::{Entity, EntityKind};
 use crate::{Error, Model, Result, Weapon};
 
-/// How long a newly spawned vehicle waits for its physics instance before giving up.
-const VEHICLE_PHYSICS_WAIT_MS: u64 = 5000;
 /// How long a given weapon may take to appear in the inventory before the draw is abandoned.
 const ARM_TIMEOUT_MS: u64 = 6000;
+/// How long a newly spawned vehicle may take to finish setup before deferred seating is abandoned.
+const SEAT_TIMEOUT_MS: u64 = 3000;
 /// The time between the steps of unloading a movie (the game may still draw it for a frame or two).
 const MOVIE_RELEASE_STEP_MS: u64 = 1000;
 /// How often invincibility is checked and re-applied if the game changed it.
@@ -30,10 +30,11 @@ const NO_DAMAGE: [f32; damage::TYPES] = [0.0; damage::TYPES];
 
 /// Work that outlives one action: params the world still points at, weapons waiting to be drawn.
 #[derive(Default)]
-pub(crate) struct State {
-    vehicle_params: Vec<(Box<VehicleParams>, u64)>,
-    pending_vehicle_physics: Vec<PendingVehiclePhysics>,
+#[doc(hidden)]
+pub struct State {
+    vehicle_params: Vec<PendingVehicle>,
     arming: Vec<Arming>,
+    seating: Vec<PendingSeat>,
     invincible: Option<Invincible>,
     abilities: Abilities,
     world: World,
@@ -47,6 +48,11 @@ pub(crate) struct State {
     following: Vec<Follow>,
     /// Movies being unloaded, a step about every second (see `viper_rt::ui::Release`).
     pub(crate) releasing: Vec<(viper_rt::ui::Release, u64)>,
+    /// A hot-reload host is stopping this copy of the mod: movies are parked for the next copy,
+    /// not released (see `viper_rt::ui::Movie::park`).
+    pub(crate) unloading: bool,
+    /// Spawned peds waiting for their model's default outfit (see [`Game::spawn_ped`]).
+    pub(crate) dressing: Vec<crate::appearance::PendingDress>,
     /// Labels whose text a mod replaced, with the room the original text had.
     text_room: Vec<(u32, usize)>,
     /// Player model changes: the player's own ped, and the ped VIper made the player.
@@ -62,6 +68,13 @@ pub(crate) struct State {
     pub(crate) prompt_request: Option<crate::prompt::Request>,
     pub(crate) prompt_open: bool,
     pub(crate) prompt_cancel: bool,
+    /// A mod asked for its menu to be opened ([`Game::open_menu`]).
+    pub(crate) menu_request: bool,
+    /// When false (the default), the menu runtime disables conflicting game controls while the
+    /// menu is open so pressing Up doesn't open the phone.
+    pub(crate) menu_allow_game_input: bool,
+    /// Context button prompts ([`crate::button_prompt`]).
+    pub(crate) button_prompts: crate::button_prompt::Prompts,
 }
 
 /// A point blip kept on an entity: moved to it on every hook call.
@@ -105,6 +118,8 @@ struct Abilities {
     run: Option<f32>,
     /// Weapon carry limits lifted ([`Player::set_weapon_slot_limit`]`(false)`).
     carry_lifted: bool,
+    /// Ragdoll disabled ([`Player::set_can_ragdoll`]`(false)`).
+    no_ragdoll: bool,
     /// The ped they were last applied to, and when.
     ped: usize,
     slot: u32,
@@ -113,7 +128,7 @@ struct Abilities {
 
 impl Abilities {
     fn any(&self) -> bool {
-        self.infinite_ammo || self.infinite_stamina || self.run.is_some() || self.carry_lifted
+        self.infinite_ammo || self.infinite_stamina || self.run.is_some() || self.carry_lifted || self.no_ragdoll
     }
 
     /// Applies what is on to `ped` (live).
@@ -130,6 +145,9 @@ impl Abilities {
         if self.carry_lifted && engine::carry_limits_lifted(ped) == Some(false) {
             engine::set_carry_limits_lifted(ped, true);
             crate::log!("weapon slot limit lifted on the player ped");
+        }
+        if self.no_ragdoll {
+            engine::set_ragdoll_blocked(ped, true);
         }
     }
 }
@@ -166,12 +184,22 @@ struct Arming {
     since: u64,
 }
 
-/// A spawned vehicle waiting for the world entity manager to attach its physics instance so VIper
-/// can insert it into the world scene and wake its physics body.
-struct PendingVehiclePhysics {
+struct PendingSeat {
+    ped: usize,
+    ped_slot: u32,
+    veh: usize,
+    veh_slot: u32,
+    seat: u32,
+    since: u64,
+}
+
+struct PendingVehicle {
     veh: usize,
     slot: u32,
-    since: u64,
+    params: Box<VehicleParams>,
+    created: u64,
+    model: Option<Model>,
+    finalized: bool,
 }
 
 impl State {
@@ -182,7 +210,7 @@ impl State {
     }
 
     /// Advances pending work. Called by the runtime on every hook call.
-    pub(crate) fn service(&mut self, now: u64) {
+    pub fn service(&mut self, now: u64) {
         self.keep_invincible(now);
         self.keep_abilities(now);
         self.keep_world(now);
@@ -197,25 +225,51 @@ impl State {
             !r.step()
         });
         self.storage.service(now);
+        crate::appearance::service_dressing(&mut self.dressing, now);
+        for v in &mut self.vehicle_params {
+            if !v.finalized && Pool::Vehicles.slot_of(v.veh) == Some(v.slot) {
+                // SAFETY: slot check above proves the vehicle is still the same live CVehicle.
+                unsafe {
+                    if engine::vehicle_seat_ready(v.veh) {
+                        engine::finalize_vehicle(v.veh, &mut v.params);
+                        v.finalized = true;
+                    }
+                }
+            }
+        }
         while let Some(i) = self
             .vehicle_params
             .iter()
-            .position(|(_, t)| now.saturating_sub(*t) >= vehicle_params::KEEP_MS)
+            .position(|v| now.saturating_sub(v.created) >= vehicle_params::KEEP_MS)
         {
-            let (p, _) = self.vehicle_params.swap_remove(i);
-            p.cleanup();
+            let v = self.vehicle_params.swap_remove(i);
+            v.params.cleanup();
+            if let Some(m) = v.model {
+                self.models.release(m.hash(), true);
+            }
         }
-        self.pending_vehicle_physics.retain(|p| {
-            if Pool::Vehicles.slot_of(p.veh) != Some(p.slot) {
+        self.seating.retain(|s| {
+            if Pool::Peds.slot_of(s.ped) != Some(s.ped_slot) || Pool::Vehicles.slot_of(s.veh) != Some(s.veh_slot) {
                 return false;
             }
-            // SAFETY: the slot check above proves the vehicle is still the same live vehicle.
+            // SAFETY: both slot checks above prove the ped and vehicle are still the same live entities.
             unsafe {
-                if engine::add_entity_to_world_and_wake(p.veh) {
+                if !engine::vehicle_seat_ready(s.veh) {
+                    if now.saturating_sub(s.since) >= SEAT_TIMEOUT_MS {
+                        crate::log!("vehicle never finished setup for seating");
+                        return false;
+                    }
+                    return true;
+                }
+                if engine::seat_ped(s.ped, s.veh, s.seat) {
                     return false;
                 }
+                if now.saturating_sub(s.since) >= SEAT_TIMEOUT_MS {
+                    crate::log!("the player can't be seated");
+                    return false;
+                }
+                true
             }
-            now.saturating_sub(p.since) < VEHICLE_PHYSICS_WAIT_MS
         });
         self.arming.retain(|a| {
             if Pool::Peds.slot_of(a.ped) != Some(a.slot) {
@@ -369,6 +423,17 @@ impl<'r> Game<'r> {
     }
 
     /// Finishes unloading a movie over the next hook calls.
+    /// Dresses a ped this mod spawned in `model`'s default outfit once it has streamed in.
+    pub(crate) fn defer_dress(&self, ptr: usize, slot: u32, model: Model) {
+        if let Ok(o) = crate::appearance::ModelOutfit::default_for(self, model) {
+            self.state.borrow_mut().dressing.push(crate::appearance::PendingDress { ptr, slot, outfit: o, started: self.now });
+        }
+    }
+
+    pub(crate) fn unloading(&self) -> bool {
+        self.state.borrow().unloading
+    }
+
     pub(crate) fn defer_release(&self, r: viper_rt::ui::Release) {
         self.state.borrow_mut().releasing.push((r, self.now + MOVIE_RELEASE_STEP_MS));
     }
@@ -398,6 +463,17 @@ impl<'r> Game<'r> {
 
     pub(crate) fn state(&self) -> &'r RefCell<State> {
         self.state
+    }
+
+    /// Whether opening the mod's menu currently blocks conflicting game controls (such as opening
+    /// the phone with Up or moving/shooting while typing in a search field). Defaults to `true`.
+    pub fn menu_blocks_game_input(&self) -> bool {
+        !self.state.borrow().menu_allow_game_input
+    }
+
+    /// Enables or disables blocking conflicting game controls while the mod's menu is open.
+    pub fn set_menu_blocks_game_input(&self, block: bool) {
+        self.state.borrow_mut().menu_allow_game_input = !block;
     }
 
     /// Shows a short message on screen, the way the game shows its own hints; it stays up for a
@@ -534,17 +610,31 @@ impl<'r> Game<'r> {
         }
         self.ensure_loaded(model, info)?;
         let created = engine::create_vehicle(info.id, at, heading);
-        self.spawned(model);
-        let (ptr, params) = created.ok_or(Error::Refused("vehicle creation"))?;
+        let Some((ptr, params)) = created else {
+            self.spawned(model);
+            return Err(Error::Refused("vehicle creation"));
+        };
+        let Some(v) = Vehicle::from_ptr(ptr) else {
+            if let Some(p) = params {
+                p.cleanup();
+            }
+            self.spawned(model);
+            return Err(Error::Refused("vehicle creation"));
+        };
         if let Some(p) = params {
-            self.state.borrow_mut().vehicle_params.push((p, self.now));
+            // Keep params and any automatic model request alive while the world manager finishes
+            // setup, then finalize the vehicle into the render scene and physics world.
+            self.state.borrow_mut().vehicle_params.push(PendingVehicle {
+                veh: v.ptr,
+                slot: v.slot,
+                params: p,
+                created: self.now,
+                model: Some(model),
+                finalized: false,
+            });
+        } else {
+            self.spawned(model);
         }
-        let v = Vehicle::from_ptr(ptr).ok_or(Error::Refused("vehicle creation"))?;
-        self.state.borrow_mut().pending_vehicle_physics.push(PendingVehiclePhysics {
-            veh: ptr,
-            slot: v.slot(),
-            since: self.now,
-        });
         crate::log!("spawned {model} at ({:.1}, {:.1}, {:.1})", at.x, at.y, at.z);
         Ok(v)
     }
@@ -777,13 +867,32 @@ impl Player<'_> {
         Ok(())
     }
 
-    /// Puts the player in the driver's seat of `vehicle`, at once.
+    /// Puts the player in the driver's seat of `vehicle`.
+    ///
+    /// If `vehicle` was just spawned and the world manager has not finished setting up its seats
+    /// yet, seating is deferred until the vehicle is ready (usually within a frame or two).
     pub fn enter(&self, vehicle: &Vehicle<'_>) -> Result<()> {
         let (ped, veh) = (self.live()?, vehicle.live()?);
-        if unsafe { engine::seat_ped(ped, veh, SEAT_DRIVER) } {
-            Ok(())
-        } else {
-            Err(Error::Refused("the player can't be seated"))
+        // SAFETY: both checked live.
+        unsafe {
+            if !engine::vehicle_seat_ready(veh) {
+                let mut st = self.state.borrow_mut();
+                st.seating.retain(|s| s.ped != ped);
+                st.seating.push(PendingSeat {
+                    ped,
+                    ped_slot: self.slot,
+                    veh,
+                    veh_slot: vehicle.slot,
+                    seat: SEAT_DRIVER,
+                    since: self.now,
+                });
+                return Ok(());
+            }
+            if engine::seat_ped(ped, veh, SEAT_DRIVER) {
+                Ok(())
+            } else {
+                Err(Error::Refused("the player can't be seated"))
+            }
         }
     }
 
@@ -945,6 +1054,17 @@ impl Player<'_> {
         Ok(unsafe { engine::infinite_stamina(ped) })
     }
 
+    /// Lets the player ragdoll (`true`) or stops them from ragdolling (`false`).
+    ///
+    /// Kept on across deaths, character changes and game resets until switched back on.
+    pub fn set_can_ragdoll(&self, can: bool) -> Result<()> {
+        let ped = self.live()?;
+        // SAFETY: `live` checked the ped.
+        unsafe { engine::set_ragdoll_blocked(ped, !can) };
+        self.keep(|a| a.no_ragdoll = !can);
+        Ok(())
+    }
+
     /// Sets how fast the player sprints: 1.0 is normal, up to 2.0. Kept until set back to 1.0.
     pub fn set_run_speed(&self, multiplier: f32) -> Result<()> {
         if !(1.0..=2.0).contains(&multiplier) {
@@ -1020,13 +1140,32 @@ impl Player<'_> {
         }
     }
 
-    /// "Never wanted": on, it clears the wanted level, sets the highest wanted level to 0 and makes
-    /// the police ignore the player's crimes; off, it restores the maximum (6) and the police's
-    /// attention. A mission that sets its own wanted level or maximum overrides it; switch it on
-    /// again afterwards.
+    /// Whether AI perception & restricted-area detection currently ignore the player.
+    pub fn ignored_by_everyone(&self) -> Result<bool> {
+        let ped = self.live()?;
+        unsafe { engine::ignored_by_everyone(ped) }.ok_or(Error::Refused("the player has no wanted state"))
+    }
+
+    /// Makes all AI peds, gang-turf perception, and restricted-area detection ignore (or stop
+    /// ignoring) the player via `CWantedComp + 0x10` and `g_bEveryoneIgnoresPlayer`.
+    pub fn set_ignored_by_everyone(&self, ignored: bool) -> Result<()> {
+        let ped = self.live()?;
+        if unsafe { engine::set_ignored_by_everyone(ped, ignored) } {
+            Ok(())
+        } else {
+            Err(Error::Refused("the player has no wanted state"))
+        }
+    }
+
+    /// "Never wanted": on, installs reversible runtime patches on `Wanted_GetMaxPoints`,
+    /// `Wanted_GetMaxLevel`, and `Wanted_IgnoresCrimes`, clears any current wanted level/APB
+    /// state, sets the maximum wanted level to 0, and sets the police-ignore flag. Off, reverts
+    /// those runtime patches and restores normal wanted behavior (maximum 6, crimes no longer
+    /// ignored).
     pub fn never_wanted(&self, on: bool) -> Result<()> {
         let ped = self.live()?;
         unsafe {
+            engine::set_never_wanted_patch(on);
             if on {
                 engine::clear_wanted_level(ped);
             }

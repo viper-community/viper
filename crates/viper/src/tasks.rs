@@ -105,7 +105,7 @@ impl TaskKind {
     pub const GO_STRAIGHT_TO: Self = Self(248);
     pub const FOLLOW: Self = Self(79);
     pub const WANDER: Self = Self(251);
-    pub const STAND_STILL: Self = Self(41);
+    pub const STAND_STILL: Self = Self(180);
     pub const TURN_TO: Self = Self(2);
     pub const FACE: Self = Self(188);
     pub const FLEE: Self = Self(55);
@@ -300,6 +300,19 @@ impl Ped<'_> {
         a.handle(self.handle()?).handle(target.handle()?).u32(0).i32(0).i32(-1).i32(0);
         call(&g::TASK_COMBAT_PED, &a);
         self.task(TaskKind::FIGHT)
+    }
+
+    /// Makes the ped aim and fire its weapon at a world coordinate `at` for `duration` ms (`None`:
+    /// continuous), using `firing_pattern` (e.g. `0xC6EE6B4C` for full-auto, `0` for default).
+    pub fn shoot_at_coord(&self, at: Vec3, duration: Option<u32>, firing_pattern: u32, force: bool) -> Result<()> {
+        let mut a = Args::new();
+        a.handle(self.handle()?)
+            .vec3(finite(at)?)
+            .i32(ms(duration)?)
+            .u32(firing_pattern)
+            .bool(force);
+        call(&g::SET_PED_SHOOTS_AT_COORD, &a);
+        Ok(())
     }
 
     /// Fights whoever it is hostile to within `radius` metres of `center`.

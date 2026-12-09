@@ -40,6 +40,7 @@ extern crate alloc;
 pub mod appearance;
 pub mod audio;
 pub mod bone_rig;
+pub mod button_prompt;
 pub mod camera;
 pub mod catalog;
 pub mod commands;
@@ -118,14 +119,28 @@ pub use story::{CriminalStatus, RelationshipLevel};
 pub use vehicles::{Door, Seat};
 pub use viper_rt::hash;
 pub use viper_rt::hooks;
-pub use viper_rt::keys::{Chord, Key};
+pub use viper_rt::keys::{Binding, Chord, Key};
 pub use viper_rt::math::{Rotation, Vec3};
+pub use viper_rt::pad::{self, PadButton, PadState};
 pub use world::{weather, Date, WeatherState};
 
 /// Host Windows process primitives (PEB-resolved Win32 APIs and runtime mutex) for low-level mods.
 pub mod host {
     pub use viper_rt::sys::Mutex;
     pub use viper_rt::win32::*;
+
+    /// Returns `true` if any loaded VIper mod currently has an open menu (or close grace window)
+    /// blocking game input. Lock-free and safe to call from input hooks.
+    pub fn any_menu_blocking() -> bool {
+        viper_rt::bus::any_menu_blocking(viper_rt::sys::now_ms())
+    }
+
+    /// Publishes raw real-controller button bits (`viper::pad::BTN_*` / `XINPUT_GAMEPAD_*`) to the
+    /// shared VIper bus so open mod menus can read non-XInput (e.g. DualSense HID) controllers
+    /// while game input is suppressed.
+    pub fn publish_raw_pad_buttons(buttons: u16) {
+        viper_rt::bus::publish_raw_pad_buttons(buttons, viper_rt::sys::now_ms());
+    }
 }
 
 /// Debug switch for diagnostic logging and tools (off by default). A mod turns it on from its
@@ -151,17 +166,27 @@ macro_rules! dlog {
     ($($t:tt)*) => { if $crate::debug::enabled() { $crate::log!($($t)*) } };
 }
 
-/// Writes a line to `viper.log` (`format!` syntax).
+/// Writes a line to the mod's log file (`viper.log`, or `mods\<name>.log` when multiple mods are loaded).
 #[macro_export]
 macro_rules! log {
     ($($t:tt)*) => { $crate::__private::rt::log::write_fmt(::core::format_args!($($t)*)) };
 }
 
+/// Relative path of this mod's active log file (e.g. `"viper.log"` or `"mods\\viper-trainer.log"`).
+pub use runtime::log_file_name;
+
 /// Not public API: what `register!` expands to needs these.
 #[doc(hidden)]
 pub mod __private {
-    pub use crate::runtime::{dispatch, queue_action, unload};
+    pub use crate::game::State as GameState;
+    pub use crate::runtime::{dispatch, dispatch_early, queue_action, unload};
     pub use viper_rt as rt;
+
+    /// Lends a [`Game`](crate::Game) backed by `state` to `f`. For a hook other than the input
+    /// hook; the caller guarantees it runs inside that hook, on the game's thread.
+    pub fn with_game<R>(state: &core::cell::RefCell<GameState>, now: u64, f: impl FnOnce(&crate::Game<'_>) -> R) -> R {
+        f(&crate::Game::new(state, now))
+    }
 
     pub fn on_panic(info: &core::panic::PanicInfo) -> ! {
         rt::log::fatal(info);
@@ -180,7 +205,8 @@ pub mod __private {
 ///
 /// Besides the registration, this emits what makes the crate a VIper image: the link block the
 /// patcher fills, the hook entry, the allocator, the panic handler and the few C symbols a
-/// freestanding Windows image must define. Registration runs once, on the first hook call.
+/// freestanding Windows image must define. Registration runs once: early in boot when the patcher
+/// wires `viper_early_init`, else on the first hook call.
 #[macro_export]
 macro_rules! register {
     ($register:expr $(,)?) => {
@@ -248,6 +274,20 @@ macro_rules! register {
             link = sym VIPER_LINK,
             resume = const $crate::__private::rt::layout::link_offsets::HOOK_RESUME,
         );
+
+        /// Registers the mod and does nothing else. The patcher calls it from a site the game
+        /// reaches early in boot, before its first UI movie, so the mod's hooks are in before the
+        /// UI loads; actions still run from the input hook. See `viper::__private::dispatch_early`.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn viper_early_init() {
+            let register: fn(&mut $crate::Mod) = $register;
+            // SAFETY: called by the patcher's early stub, with our own link block and table slot.
+            unsafe {
+                let tbl = ::core::ptr::read_volatile(::core::ptr::addr_of!(VIPER_GAME_TABLE)) as usize as *const $crate::__private::rt::layout::GameTable;
+                $crate::__private::rt::link::install_game_table(tbl);
+                $crate::__private::dispatch_early(::core::ptr::addr_of!(VIPER_LINK), register, env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+            }
+        }
 
         /// Runs one of this mod's actions by name, as if its hotkey had been pressed: tools that
         /// drive a mod (a console, a test harness, a host that loads mods while the game runs)

@@ -26,6 +26,32 @@ pub const PAGE_READWRITE: u32 = 0x04;
 pub const PAGE_EXECUTE_READ: u32 = 0x20;
 pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 
+/// Windows `XINPUT_GAMEPAD` structure.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct XInputGamepad {
+    pub buttons: u16,
+    pub left_trigger: u8,
+    pub right_trigger: u8,
+    pub thumb_lx: i16,
+    pub thumb_ly: i16,
+    pub thumb_rx: i16,
+    pub thumb_ry: i16,
+}
+
+/// Windows `XINPUT_STATE` structure.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct XInputState {
+    pub packet_number: u32,
+    pub gamepad: XInputGamepad,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<XInputGamepad>() == 12);
+    assert!(core::mem::size_of::<XInputState>() == 16);
+};
+
 /// Resolved host Win32 function pointers.
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub struct Win32Api {
@@ -421,6 +447,83 @@ mod imp {
         };
         unsafe { (api.get_current_process_id)() }
     }
+
+    type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
+    type LoadLibraryWFn = unsafe extern "system" fn(*const u16) -> *const u8;
+
+    // 0 = uninit, 1 = initializing, 2 = ready, 3 = unavailable
+    static XINPUT_INIT: AtomicU8 = AtomicU8::new(0);
+    static XINPUT_FN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+    unsafe fn resolve_xinput() -> Option<XInputGetStateFn> {
+        const DLLS: [&str; 3] = ["xinput1_4.dll", "xinput9_1_0.dll", "xinput1_3.dll"];
+        for dll in DLLS {
+            if let Some(base) = find_module(dll) {
+                if let Some(f) = find_export(base, "XInputGetState") {
+                    return Some(core::mem::transmute(f));
+                }
+            }
+        }
+        // Not loaded yet in the process: load once via kernel32!LoadLibraryW.
+        let kernelbase = find_module("kernelbase.dll");
+        let kernel32 = find_module("kernel32.dll");
+        let load_lib: LoadLibraryWFn = core::mem::transmute(resolve_kernel(kernelbase, kernel32, "LoadLibraryW")?);
+        for dll in DLLS {
+            let mut wide: Vec<u16> = dll.encode_utf16().collect();
+            wide.push(0);
+            let base = load_lib(wide.as_ptr());
+            if !base.is_null() {
+                if let Some(f) = find_export(base, "XInputGetState") {
+                    return Some(core::mem::transmute(f));
+                }
+            }
+        }
+        None
+    }
+
+    fn xinput_fn() -> Option<XInputGetStateFn> {
+        loop {
+            match XINPUT_INIT.load(Ordering::Acquire) {
+                2 => {
+                    let addr = XINPUT_FN.load(Ordering::Relaxed);
+                    // SAFETY: initialized to a valid XInputGetState function pointer before state 2.
+                    return Some(unsafe { core::mem::transmute(addr) });
+                }
+                3 => return None,
+                0 => {
+                    if XINPUT_INIT
+                        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        match unsafe { resolve_xinput() } {
+                            Some(f) => {
+                                XINPUT_FN.store(f as usize, Ordering::Relaxed);
+                                XINPUT_INIT.store(2, Ordering::Release);
+                                return Some(f);
+                            }
+                            None => {
+                                XINPUT_INIT.store(3, Ordering::Release);
+                                return None;
+                            }
+                        }
+                    }
+                }
+                _ => core::hint::spin_loop(),
+            }
+        }
+    }
+
+    /// Queries XInput controller `user_index` (`0..4`). Returns `Some(state)` if connected.
+    pub fn xinput_get_state(user_index: u32) -> Option<XInputState> {
+        let f = xinput_fn()?;
+        let mut state = XInputState::default();
+        // SAFETY: `state` is a valid writable `XInputState`.
+        if unsafe { f(user_index, &mut state) } == 0 {
+            Some(state)
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
@@ -472,11 +575,15 @@ mod imp {
     pub fn current_process_id() -> u32 {
         0
     }
+
+    pub fn xinput_get_state(_user_index: u32) -> Option<XInputState> {
+        None
+    }
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub use imp::api;
 pub use imp::{
     async_key_down, call_window_proc, current_process_id, env_var, find_export, find_module,
-    focused_window, get_window_long_ptr, resolve_proc, set_window_long_ptr,
+    focused_window, get_window_long_ptr, resolve_proc, set_window_long_ptr, xinput_get_state,
 };

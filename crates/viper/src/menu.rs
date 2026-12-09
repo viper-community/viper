@@ -10,6 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use viper_rt::keys::Key;
+use viper_rt::pad::PadButton;
 
 use crate::{Game, Result};
 
@@ -21,6 +22,11 @@ pub trait MenuHandler {
     /// Reacts to what the player chose: run something, [`Menu::push`] a page, update rows after a
     /// search, or [`Menu::close`].
     fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()>;
+    /// The menu closed, however that happened (a text prompt taking its place included).
+    fn closed(&mut self, _: &Game<'_>) {}
+    /// Every frame while the menu is open (after the frame's key presses): keeps rows that show
+    /// live values (distances, timers) current with [`Page::set_rows`] on [`Menu::page_mut`].
+    fn tick(&mut self, _: &Game<'_>, _: &mut Menu) {}
 }
 
 /// What the player did in the menu.
@@ -30,6 +36,9 @@ pub enum Input {
     Down,
     PageUp,
     PageDown,
+    /// Left and right: for a page the mod draws itself ([`Page::drawn_by_mod`]).
+    Left,
+    Right,
     Select,
     /// Back one page (closes the menu on the first page).
     Back,
@@ -46,6 +55,8 @@ impl Input {
         Some(match key {
             Key::Up | Key::Numpad8 => Input::Up,
             Key::Down | Key::Numpad2 => Input::Down,
+            Key::Left | Key::Numpad4 => Input::Left,
+            Key::Right | Key::Numpad6 => Input::Right,
             Key::PageUp => Input::PageUp,
             Key::PageDown => Input::PageDown,
             Key::Enter | Key::Numpad5 => Input::Select,
@@ -64,6 +75,22 @@ impl Input {
                     _ => return None,
                 }
             }
+        })
+    }
+
+    /// The menu input for a controller button press (D-Pad / Left Stick navigate, A/Cross
+    /// selects, B/Circle goes back or closes, LB/L1 and RB/R1 page up/down).
+    pub fn from_pad(button: PadButton) -> Option<Input> {
+        Some(match button {
+            PadButton::Up => Input::Up,
+            PadButton::Down => Input::Down,
+            PadButton::Left => Input::Left,
+            PadButton::Right => Input::Right,
+            PadButton::Lb => Input::PageUp,
+            PadButton::Rb => Input::PageDown,
+            PadButton::A => Input::Select,
+            PadButton::B => Input::Back,
+            _ => return None,
         })
     }
 }
@@ -127,6 +154,8 @@ pub struct Page {
     pub rows: Vec<Row>,
     /// `Some` for a page with a search field (the text typed so far).
     pub search: Option<String>,
+    /// The mod shows this page with a movie of its own: the menu isn't drawn, and reports moves.
+    own_screen: bool,
     selected: usize,
     top: usize,
 }
@@ -138,6 +167,7 @@ impl Page {
             title: title.into(),
             rows,
             search: None,
+            own_screen: false,
             selected: 0,
             top: 0,
         }
@@ -169,6 +199,18 @@ impl Page {
     pub fn selected(&self) -> usize {
         self.selected
     }
+
+    /// Highlights a row.
+    pub fn select(&mut self, row: usize) {
+        self.selected = row.min(self.rows.len().saturating_sub(1));
+        self.fit();
+    }
+
+    /// The mod shows this page itself: see [`Event::Moved`], [`Event::Side`] and [`Event::Left`].
+    pub fn drawn_by_mod(mut self) -> Self {
+        self.own_screen = true;
+        self
+    }
 }
 
 /// What the player chose.
@@ -181,6 +223,12 @@ pub enum Event {
     Toggled { page: u32, row: usize, on: bool },
     /// The search text of a page changed; the owner updates its rows with [`Page::set_rows`].
     Search { page: u32, text: String },
+    /// Another row is highlighted (only for a page the mod draws).
+    Moved { page: u32, row: usize },
+    /// Left or right (only for a page the mod draws).
+    Side { page: u32, right: bool },
+    /// Went back from a page the mod draws.
+    Left { page: u32 },
     /// The menu was closed.
     Closed,
 }
@@ -266,19 +314,26 @@ impl Menu {
                 page.top = 0;
                 return Some(Event::Search { page: page.id, text: search.clone() });
             }
+            Input::Left | Input::Right if page.own_screen => {
+                return Some(Event::Side { page: page.id, right: input == Input::Right });
+            }
             Input::Back | Input::Erase => {
+                let left = page.own_screen.then_some(page.id);
                 self.pages.pop();
+                if let Some(page) = left.filter(|_| self.is_open()) {
+                    return Some(Event::Left { page });
+                }
                 return (!self.is_open()).then_some(Event::Closed);
             }
             _ => return None,
         }
         page.fit();
-        None
+        page.own_screen.then(|| Event::Moved { page: page.id, row: page.selected })
     }
 
     /// What to draw, or `None` while the menu is closed.
     pub fn view(&self) -> Option<View> {
-        let page = self.pages.last()?;
+        let page = self.pages.last().filter(|p| !p.own_screen)?;
         let end = (page.top + VISIBLE_ROWS).min(page.rows.len());
         let rows = page.rows[page.top..end].to_vec();
         Some(View {
@@ -329,6 +384,20 @@ mod tests {
         assert_eq!(Input::from_key(Key::B, true), Some(Input::Char('B')));
         assert_eq!(Input::from_key(Key::D9, false), Some(Input::Char('9')));
         assert_eq!(Input::from_key(Key::F5, false), None);
+    }
+
+    #[test]
+    fn pad_buttons_map_to_inputs() {
+        assert_eq!(Input::from_pad(PadButton::Up), Some(Input::Up));
+        assert_eq!(Input::from_pad(PadButton::Down), Some(Input::Down));
+        assert_eq!(Input::from_pad(PadButton::Left), Some(Input::Left));
+        assert_eq!(Input::from_pad(PadButton::Right), Some(Input::Right));
+        assert_eq!(Input::from_pad(PadButton::Lb), Some(Input::PageUp));
+        assert_eq!(Input::from_pad(PadButton::Rb), Some(Input::PageDown));
+        assert_eq!(Input::from_pad(PadButton::A), Some(Input::Select));
+        assert_eq!(Input::from_pad(PadButton::B), Some(Input::Back));
+        assert_eq!(Input::from_pad(PadButton::X), None);
+        assert_eq!(Input::from_pad(PadButton::Y), None);
     }
 
     #[test]

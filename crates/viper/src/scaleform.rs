@@ -56,6 +56,14 @@ impl Game<'_> {
             .map_err(Error::Refused)
     }
 
+    /// How many movie scenes this mod's slot has in the game now, its own and any a previous copy
+    /// left (diagnostics: a count that grows with every hot reload is a leak).
+    pub fn movie_scene_count(&self) -> u32 {
+        let (slot, _) = link::slot();
+        // SAFETY: inside the hook (we have a `Game`).
+        unsafe { ui::movie_scenes(slot) }
+    }
+
     /// Requests one of the game's own movies by its name in the game's data. The game streams it in;
     /// it starts hidden and is ready a few frames later ([`Movie::ready`]).
     pub fn request_movie(&self, name: &str) -> Result<Movie> {
@@ -149,14 +157,26 @@ impl Movie {
         self.inner.set(path, value).map_err(err)
     }
 
+    /// Whether [`Game::load_movie`] took this movie over from the previous copy of the mod (a hot
+    /// reload parks a mod's movies for the next copy instead of unloading them).
+    pub fn adopted(&self) -> bool {
+        self.inner.adopted()
+    }
+
     /// The movie's 32-bit name hash.
     pub fn name_hash(&self) -> u32 {
         self.inner.name_hash()
     }
 
     /// Takes the movie off the screen at once and unloads it over the next couple of seconds (the
-    /// game may still be drawing it for a frame).
+    /// game may still be drawing it for a frame). While a hot-reload host replaces the mod (in an
+    /// `on_unload` hook) the movie is parked instead: it stays loaded, hidden, and the new copy's
+    /// [`Game::load_movie`] of the same bytes takes it over.
     pub fn release(self, g: &Game<'_>) {
-        g.defer_release(self.inner.release());
+        if g.unloading() {
+            self.inner.park();
+        } else {
+            g.defer_release(self.inner.release());
+        }
     }
 }

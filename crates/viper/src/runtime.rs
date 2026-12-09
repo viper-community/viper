@@ -17,6 +17,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use viper_rt::config::{Config, Settings};
 use viper_rt::keys::{self, Hotkeys, Key, KeyPresses, KeyState};
+use viper_rt::pad::{self, PadPresses};
 use viper_rt::ui;
 use viper_rt::layout::Link;
 use viper_rt::{link, log, sys};
@@ -33,6 +34,17 @@ static MENU_MOVIE: &[u8] = include_bytes!("../menu/menu.gfx");
 const CONFIG_FILE: &str = "viper.toml";
 const LOG_FILE: &str = "viper.log";
 const MAX_CONFIG_FILE: usize = 64 * 1024;
+
+static LOG_FILE_LABEL: viper_rt::sys::Mutex<Option<String>> = viper_rt::sys::Mutex::new(None);
+
+/// Relative path of the active log file (e.g. `"viper.log"` or `"mods\\viper-trainer.log"`).
+pub fn log_file_name() -> String {
+    LOG_FILE_LABEL
+        .lock()
+        .as_ref()
+        .cloned()
+        .unwrap_or_else(|| String::from(LOG_FILE))
+}
 /// A press queued on another thread is dropped if the home thread doesn't come by within this.
 pub const QUEUED_PRESS_MAX_AGE_MS: u64 = 2000;
 /// How many home-thread moves get a log line.
@@ -129,7 +141,7 @@ struct Runtime {
     on_start: Vec<crate::registry::StartFn>,
     /// The mod's unload hooks (hot reload, see [`unload`]).
     on_unload: Vec<crate::registry::StartFn>,
-    menu: Option<MenuRuntime>,
+    menus: Vec<MenuRuntime>,
     images: ImageRuntime,
 }
 
@@ -323,7 +335,7 @@ pub unsafe fn dispatch(link: *const Link, register: fn(&mut Mod), name: &str, ve
     match phase {
         Phase::Uninit => {
             link::install(link);
-            *phase = init(register, name, version);
+            *phase = init(register, name, version, Some(sys::thread_id()));
         }
         Phase::Running(rt) => rt.step(sys::now_ms()),
         Phase::Off => {}
@@ -337,7 +349,28 @@ pub unsafe fn dispatch(link: *const Link, register: fn(&mut Mod), name: &str, ve
     }
 }
 
-fn init(register: fn(&mut Mod), name: &str, version: &str) -> Phase {
+/// The register-only entry (`viper_early_init`, [`crate::__private::rt::layout::EARLY_EXPORT`]):
+/// the patcher calls it from a site the game reaches early in boot, before its first UI movie, so a
+/// mod's hooks are in before the UI loads. Registers the mod if it hasn't yet; runs no actions. The
+/// first cheat-input call still becomes the home thread.
+///
+/// # Safety
+/// As [`dispatch`].
+pub unsafe fn dispatch_early(link: *const Link, register: fn(&mut Mod), name: &str, version: &str) {
+    if BUSY.swap(true, Ordering::Acquire) {
+        return;
+    }
+    let phase = &mut *PHASE.0.get();
+    if let Phase::Uninit = phase {
+        link::install(link);
+        *phase = init(register, name, version, None);
+    }
+    BUSY.store(false, Ordering::Release);
+}
+
+/// `home`: the thread actions run on, or `None` when registering early (the first cheat-input
+/// call then takes it).
+fn init(register: fn(&mut Mod), name: &str, version: &str, home: Option<u32>) -> Phase {
     if !link::is_linked() {
         // A mod image that was never patched in: stay out of the way.
         return Phase::Off;
@@ -356,12 +389,35 @@ fn init(register: fn(&mut Mod), name: &str, version: &str) -> Phase {
     problems.extend(bad);
     // One of several mods: each logs to its own file, `mods\<name>.log`.
     let (index, count) = link::slot();
-    let log_path = if count > 1 {
-        sys::WidePath::join(&[&dir], &alloc::format!("mods\\{name}.log"))
+    if settings.log_file {
+        if count > 1 {
+            let mods_dir = sys::WidePath::join(&[&dir], "mods");
+            let _ = sys::create_dir(&mods_dir);
+            let rel = alloc::format!("mods\\{name}.log");
+            let log_path = sys::WidePath::join(&[&dir], &rel);
+            log::init(Some(&log_path));
+            if log::has_file() {
+                *LOG_FILE_LABEL.lock() = Some(rel);
+            } else {
+                // Fall back to the game folder if `mods\` could not be created/opened.
+                let fallback_rel = if index == 0 {
+                    String::from(LOG_FILE)
+                } else {
+                    alloc::format!("viper-{name}.log")
+                };
+                let fallback_path = sys::WidePath::join(&[&dir], &fallback_rel);
+                log::init(Some(&fallback_path));
+                *LOG_FILE_LABEL.lock() = Some(fallback_rel);
+            }
+        } else {
+            let log_path = sys::WidePath::join(&[&dir], LOG_FILE);
+            log::init(Some(&log_path));
+            *LOG_FILE_LABEL.lock() = Some(String::from(LOG_FILE));
+        }
     } else {
-        sys::WidePath::join(&[&dir], LOG_FILE)
-    };
-    log::init(settings.log_file.then_some(&log_path));
+        log::init(None);
+        *LOG_FILE_LABEL.lock() = Some(String::from(LOG_FILE));
+    }
     crate::log!(
         "VIper {} running {name} {version} (mod {} of {count}); game timestamp {:#010x}",
         env!("CARGO_PKG_VERSION"),
@@ -405,15 +461,25 @@ fn init(register: fn(&mut Mod), name: &str, version: &str) -> Phase {
         crate::log!("config: {p}");
     }
     for (i, a) in m.actions.iter().enumerate() {
-        match hotkeys.binding(i) {
-            Some(c) => crate::log!("action `{}` on {c}", a.name),
-            None => crate::log!("action `{}` (unbound)", a.name),
+        let chords = hotkeys.bindings(i);
+        if chords.is_empty() {
+            crate::log!("action `{}` (unbound)", a.name);
+        } else {
+            crate::log!("action `{}` on {}", a.name, viper_rt::keys::format_bindings(chords));
         }
     }
-    let home = sys::thread_id();
-    crate::log!("running actions on thread {home} (the thread of the first cheat-input call)");
+    let home = match home {
+        Some(home) => {
+            crate::log!("running actions on thread {home} (the thread of the first cheat-input call)");
+            home
+        }
+        None => {
+            crate::log!("registered early, before the game's UI loads; actions run on the first cheat-input call's thread");
+            0
+        }
+    };
     let mut m = m;
-    let menu = m.menu.take();
+    let menus = core::mem::take(&mut m.menus);
     let mut state = State::with_model_wait(settings.model_wait_ms);
     state.info = m.info.clone();
     state.storage = crate::storage::Storage::new(name, merged, saved);
@@ -422,6 +488,7 @@ fn init(register: fn(&mut Mod), name: &str, version: &str) -> Phase {
     let on_start = core::mem::take(&mut m.on_start);
     let on_unload = core::mem::take(&mut m.on_unload);
     state.events.zones = core::mem::take(&mut m.zones);
+    state.button_prompts = crate::button_prompt::Prompts::new(core::mem::take(&mut m.prompts), &hotkeys);
     let handlers = core::mem::take(&mut m.handlers);
     let exports = core::mem::take(&mut m.exports);
     let listed: Vec<(u8, String, String)> = exports.iter().map(|e| (e.kind, e.name.clone(), e.help.clone())).collect();
@@ -457,7 +524,15 @@ fn init(register: fn(&mut Mod), name: &str, version: &str) -> Phase {
         retries: Vec::new(),
         on_start,
         on_unload,
-        menu: menu.map(|(index, handler)| MenuRuntime::new(index, handler)),
+        menus: menus
+            .into_iter()
+            .enumerate()
+            .map(|(nth, (index, handler))| {
+                let mut mr = MenuRuntime::new(index, handler);
+                mr.nth = nth as u16;
+                mr
+            })
+            .collect(),
         images: ImageRuntime::default(),
     }))
 }
@@ -466,13 +541,14 @@ impl Runtime {
     /// Stops the mod ([`unload`]): its unload hooks, then everything it shows on screen.
     fn unload(&mut self, now: u64) {
         crate::log!("unloading: a hot-reload host stops this copy of the mod");
+        self.state.borrow_mut().unloading = true;
         let game = Game::new(&self.state, now);
         for mut f in core::mem::take(&mut self.on_unload) {
             if let Err(e) = f(&game) {
                 crate::log!("unload hook failed: {e}");
             }
         }
-        if let Some(mr) = &mut self.menu {
+        for mr in &mut self.menus {
             if mr.prompt.take().is_some() {
                 self.state.borrow_mut().prompt_open = false;
             }
@@ -481,8 +557,15 @@ impl Runtime {
             mr.render();
         }
         self.images.render(String::new());
+        crate::button_prompt::unload(&self.state);
         if let Some(b) = &self.state.borrow().events.bus {
             b.set_exports(&[]);
+        }
+        if viper_rt::engine::is_never_wanted_patched() {
+            // SAFETY: running on the home thread inside a linked game image.
+            unsafe {
+                viper_rt::engine::set_never_wanted_patch(false);
+            }
         }
         crate::log!("unloaded");
     }
@@ -495,6 +578,9 @@ impl Runtime {
         // how often the handler runs per keyboard update.
         let table = keys::read_game_keyboard();
         let mut fired = self.hotkeys.poll_at(&table, now);
+        // Prompt actions run only while their prompt is shown (or by name, below); shown prompts
+        // answer their controller button.
+        crate::button_prompt::step(&self.state, &table, now, &mut fired);
         if NAMED_ANY.swap(false, Ordering::Acquire) {
             for name in core::mem::take(&mut *NAMED.lock()) {
                 match self.m.actions.iter().position(|a| a.name == name) {
@@ -504,14 +590,58 @@ impl Runtime {
                 }
             }
         }
-        if let Some(mr) = &mut self.menu {
-            if mr.menu.is_open() {
-                // The menu takes the keyboard: collect its presses (on any thread), and let only the
-                // menu's own key through as a hotkey.
+        let mut menu_block_until = 0u64;
+        let open = self.menus.iter().position(|mr| mr.menu.is_open());
+        for (k, mr) in self.menus.iter_mut().enumerate() {
+            if open == Some(k) {
+                // The menu takes the keyboard and controller: collect its inputs (on any thread),
+                // and let only the menu's own key through as a hotkey. When a search field or text
+                // prompt is active, don't let a plain printable letter/digit menu key (like `M`)
+                // close the menu so the player can still type that letter into the search box.
                 let shift = table.is_down(Key::Shift);
-                mr.queued.extend(mr.presses.poll(&table, now).into_iter().map(|k| (k, shift)));
-                fired.retain(|&i| i == mr.index);
+                mr.queued.extend(
+                    mr.presses
+                        .poll(&table, now)
+                        .into_iter()
+                        .filter_map(|k| Input::from_key(k, shift)),
+                );
+                let pad_state = pad::read_game_pad(now);
+                mr.queued.extend(
+                    mr.pad_presses
+                        .poll(&pad_state, now)
+                        .into_iter()
+                        .filter_map(Input::from_pad),
+                );
+                let typing_text = mr.prompt.is_some() || mr.menu.view().is_some_and(|v| v.search.is_some());
+                let allow_menu_toggle = if !typing_text {
+                    true
+                } else {
+                    self.hotkeys.bindings(mr.index).iter().any(|c| {
+                        c.is_held(&table)
+                            && (c.ctrl || c.alt || !matches!(Input::from_key(c.key, shift), Some(Input::Char(_))))
+                    })
+                };
+                if allow_menu_toggle {
+                    fired.retain(|&i| i == mr.index);
+                } else {
+                    fired.clear();
+                }
+                mr.block_until = now.saturating_add(MENU_CLOSE_BLOCK_GRACE_MS);
+                menu_block_until = menu_block_until.max(mr.block_until);
+            } else {
+                // Never retain or process queued menu inputs while the menu is closed.
+                mr.queued.clear();
+                if open.is_none() && now < mr.block_until {
+                    menu_block_until = menu_block_until.max(mr.block_until);
+                }
             }
+        }
+        // Block game keyboard & controller controls on EVERY hook tick (~30 Hz across worker
+        // threads), not just the home thread, and keep blocking briefly after closing so pressing
+        // Esc or B to close the menu never leaks through to the game.
+        if menu_block_until > now && !self.state.borrow().menu_allow_game_input {
+            bus::set_menu_blocking_until(menu_block_until);
+            block_menu_game_controls();
         }
         let thread = sys::thread_id();
         let moves = self.gate.moves;
@@ -553,18 +683,24 @@ impl Runtime {
         for (i, since) in retries {
             self.run(i, since, now);
         }
-        let menu_index = self.menu.as_ref().map(|mr| mr.index);
         for i in run {
-            if Some(i) == menu_index {
-                self.toggle_menu(now);
-            } else if self.menu.as_ref().is_some_and(|mr| mr.menu.is_open()) {
+            if let Some(k) = self.menus.iter().position(|mr| mr.index == i) {
+                self.toggle_menu(k, now);
+            } else if self.menus.iter().any(|mr| mr.menu.is_open()) {
                 // A press queued before the menu opened.
             } else if !self.retries.iter().any(|&(r, _)| r == i) {
                 self.run(i, now, now);
             }
         }
+        // A mod asked for its (first) menu to be opened ([`Game::open_menu`]).
+        if core::mem::take(&mut self.state.borrow_mut().menu_request)
+            && self.menus.first().is_some_and(|mr| !mr.menu.is_open())
+        {
+            self.toggle_menu(0, now);
+        }
         self.start_prompt(now);
         self.drive_menu(now);
+        crate::button_prompt::upkeep(&self.state, now);
         let spec = crate::textures::image_spec(&self.state.borrow());
         self.images.render(spec);
         let report = self.state.borrow_mut().profiler.due(now);
@@ -670,10 +806,26 @@ impl Runtime {
         self.state.borrow().profiler.actions
     }
 
-    fn toggle_menu(&mut self, now: u64) {
-        let Some(mr) = &mut self.menu else { return };
+    fn toggle_menu(&mut self, k: usize, now: u64) {
+        if self.menus.iter().enumerate().any(|(j, mr)| j != k && mr.menu.is_open()) {
+            return; // another menu has the keyboard
+        }
+        let Some(mr) = self.menus.get_mut(k) else { return };
         if mr.menu.is_open() {
             mr.menu.close();
+            mr.queued.clear();
+            mr.presses = KeyPresses::new();
+            mr.pad_presses = PadPresses::new();
+            mr.block_until = now.saturating_add(MENU_CLOSE_BLOCK_GRACE_MS);
+            if !self.state.borrow().menu_allow_game_input {
+                bus::set_menu_blocking_until(mr.block_until);
+            }
+            if mr.prompt.is_none() {
+                let game = Game::new(&self.state, now);
+                if let Err(e) = mr.handler.event(&game, &mut mr.menu, Event::Closed) {
+                    crate::log!("menu: {e}");
+                }
+            }
             return;
         }
         let game = Game::new(&self.state, now);
@@ -687,7 +839,13 @@ impl Runtime {
             Ok(page) => {
                 mr.menu.open(page);
                 mr.presses.sync(&keys::read_game_keyboard());
+                mr.pad_presses.sync(&pad::read_game_pad(now));
                 mr.queued.clear();
+                mr.block_until = now.saturating_add(MENU_CLOSE_BLOCK_GRACE_MS);
+                if !self.state.borrow().menu_allow_game_input {
+                    bus::set_menu_blocking_until(mr.block_until);
+                    block_menu_game_controls();
+                }
             }
             Err(e) => crate::log!("menu: can't open: {e}"),
         }
@@ -696,9 +854,13 @@ impl Runtime {
     /// Shows a text prompt a mod asked for ([`Game::ask_text`]).
     fn start_prompt(&mut self, now: u64) {
         let Some(req) = self.state.borrow_mut().prompt_request.take() else { return };
-        let mr = self.menu.get_or_insert_with(|| MenuRuntime::new(usize::MAX, Box::new(NoMenu)));
+        let any_open = self.menus.iter().any(|mr| mr.menu.is_open());
+        if self.menus.is_empty() {
+            self.menus.push(MenuRuntime::new(usize::MAX, Box::new(NoMenu)));
+        }
+        let mr = &mut self.menus[0];
         let game = Game::new(&self.state, now);
-        if mr.failed || mr.menu.is_open() {
+        if mr.failed || any_open {
             let why = if mr.failed { "the menu can't be shown" } else { "the mod's menu is open" };
             crate::log!("text prompt `{}`: not shown, {why}", req.title);
             if let Err(e) = (req.done)(&game, None) {
@@ -709,6 +871,7 @@ impl Runtime {
         let (p, page) = crate::prompt::Prompt::open(req);
         mr.menu.open(page);
         mr.presses.sync(&keys::read_game_keyboard());
+        mr.pad_presses.sync(&pad::read_game_pad(now));
         mr.queued.clear();
         mr.prompt = Some(p);
         self.state.borrow_mut().prompt_open = true;
@@ -716,33 +879,43 @@ impl Runtime {
 
     /// Applies the menu's queued key presses and shows the result.
     fn drive_menu(&mut self, now: u64) {
-        let Some(mr) = &mut self.menu else { return };
+        for k in 0..self.menus.len() {
+            self.drive_one_menu(k, now);
+        }
+    }
+
+    fn drive_one_menu(&mut self, k: usize, now: u64) {
+        let mr = &mut self.menus[k];
         let MenuRuntime { handler, menu, queued, prompt, .. } = mr;
         let mut answer: Option<Option<String>> = None;
         if core::mem::take(&mut self.state.borrow_mut().prompt_cancel) && prompt.is_some() {
             menu.close();
+            queued.clear();
             answer = Some(None);
         }
-        for (key, shift) in core::mem::take(queued) {
-            let Some(input) = Input::from_key(key, shift) else { continue };
-            match (menu.input(input), prompt.as_mut()) {
-                (Some(event), Some(p)) => {
-                    if let Some(a) = p.event(menu, event) {
-                        answer = Some(a);
+        if menu.is_open() {
+            for input in core::mem::take(queued) {
+                match (menu.input(input), prompt.as_mut()) {
+                    (Some(event), Some(p)) => {
+                        if let Some(a) = p.event(menu, event) {
+                            answer = Some(a);
+                        }
                     }
-                }
-                (None | Some(Event::Closed), None) => {}
-                (Some(event), None) => {
-                    let game = Game::new(&self.state, now);
-                    if let Err(e) = handler.event(&game, menu, event) {
-                        crate::log!("menu: {e}");
+                    (Some(event), None) => {
+                        let game = Game::new(&self.state, now);
+                        if let Err(e) = handler.event(&game, menu, event) {
+                            crate::log!("menu: {e}");
+                        }
                     }
+                    (None, _) => {}
                 }
-                (None, Some(_)) => {}
+                if !menu.is_open() {
+                    queued.clear();
+                    break;
+                }
             }
-            if !menu.is_open() {
-                break;
-            }
+        } else {
+            queued.clear();
         }
         if let Some(mut p) = prompt.take() {
             if answer.is_none() && menu.is_open() {
@@ -753,6 +926,20 @@ impl Runtime {
                 let game = Game::new(&self.state, now);
                 p.finish(&game, answer.flatten());
             }
+        }
+        let open = menu.is_open() && prompt.is_none();
+        if open {
+            handler.tick(&Game::new(&self.state, now), menu);
+        }
+        if core::mem::replace(&mut mr.was_open, open) && !open {
+            handler.closed(&Game::new(&self.state, now));
+        }
+        if menu.is_open() {
+            mr.block_until = now.saturating_add(MENU_CLOSE_BLOCK_GRACE_MS);
+        }
+        if (menu.is_open() || now < mr.block_until) && !self.state.borrow().menu_allow_game_input {
+            bus::set_menu_blocking_until(mr.block_until);
+            block_menu_game_controls();
         }
         mr.render();
     }
@@ -843,15 +1030,23 @@ struct MenuRuntime {
     handler: Box<dyn MenuHandler>,
     menu: Menu,
     presses: KeyPresses,
-    /// Presses seen while open, `(key, shift held)`, applied on the home thread.
-    queued: Vec<(Key, bool)>,
+    pad_presses: PadPresses,
+    /// Menu inputs seen while open (keyboard + controller), applied on the home thread.
+    queued: Vec<Input>,
     movie: Option<ui::Movie>,
     /// A text prompt on screen ([`Game::ask_text`]); it has the menu while it is open.
     prompt: Option<crate::prompt::Prompt>,
     /// The movie couldn't be created; the menu works but isn't shown.
     failed: bool,
+    /// Which of the mod's menus this is (0 = the first); later ones get their own movie and scene.
+    nth: u16,
     /// What the movie shows now (`None`: hidden).
     shown: Option<View>,
+    /// Keep blocking conflicting game controls until this timestamp (ms) so closing the menu
+    /// with Esc doesn't leak through and open the map/pause menu.
+    block_until: u64,
+    /// The mod's own menu was open after the last tick (to call [`MenuHandler::closed`]).
+    was_open: bool,
 }
 
 /// The menu of a mod that registered none, made when it first asks for text.
@@ -873,11 +1068,15 @@ impl MenuRuntime {
             handler,
             menu: Menu::new(),
             presses: KeyPresses::new(),
+            pad_presses: PadPresses::new(),
             queued: Vec::new(),
             movie: None,
             prompt: None,
             failed: false,
+            nth: 0,
             shown: None,
+            block_until: 0,
+            was_open: false,
         }
     }
 
@@ -890,9 +1089,15 @@ impl MenuRuntime {
         if view.is_some() && self.movie.is_none() {
             // SAFETY: on the home thread, inside the hook.
             // Each linked mod has its own scene and movie name.
+            // A mod's second, third, ... menu gets its own name and a scene id well apart from
+            // every slot's first one (and below the hot-reload generation stride).
             let (slot, count) = link::slot();
-            let name = if count > 1 { alloc::format!("viper_menu_{slot}") } else { "viper_menu".into() };
-            match unsafe { ui::Movie::create(MENU_MOVIE, &name, slot) } {
+            let mut name = if count > 1 { alloc::format!("viper_menu_{slot}") } else { "viper_menu".into() };
+            if self.nth > 0 {
+                name = alloc::format!("{name}_m{}", self.nth);
+            }
+            let scene = slot.wrapping_add(0x2000u16.wrapping_mul(self.nth.min(7)));
+            match unsafe { ui::Movie::create(MENU_MOVIE, &name, scene) } {
                 Ok(m) => {
                     crate::log!("menu: movie loaded");
                     self.movie = Some(m);
@@ -952,6 +1157,171 @@ impl MenuRuntime {
                 self.shown = view;
             }
         }
+    }
+}
+
+/// How long (ms) to keep blocking conflicting game controls after the menu closes, so pressing
+/// Esc to close the menu doesn't also trigger the game's pause/map screen while Esc is released.
+const MENU_CLOSE_BLOCK_GRACE_MS: u64 = 350;
+
+/// Controls disabled each tick while the menu is open (and briefly after closing) when
+/// `menu_blocks_game_input` is enabled, so neither keyboard nor controller inputs leak through
+/// into gameplay, vehicles, phone, map, or pause menus in the background.
+const MENU_BLOCKED_CONTROLS: &[crate::controls::Control] = &[
+    // Phone, map, pause, frontend & wheel menus
+    crate::controls::PHONE,
+    crate::controls::Control::named("INPUT_CELLPHONE_UP"),
+    crate::controls::Control::named("INPUT_CELLPHONE_DOWN"),
+    crate::controls::Control::named("INPUT_CELLPHONE_LEFT"),
+    crate::controls::Control::named("INPUT_CELLPHONE_RIGHT"),
+    crate::controls::Control::named("INPUT_CELLPHONE_SELECT"),
+    crate::controls::Control::named("INPUT_CELLPHONE_CANCEL"),
+    crate::controls::Control::named("INPUT_CELLPHONE_OPTION"),
+    crate::controls::Control::named("INPUT_CELLPHONE_EXTRA_OPTION"),
+    crate::controls::Control::named("INPUT_PHONE_UP"),
+    crate::controls::Control::named("INPUT_PHONE_DOWN"),
+    crate::controls::Control::named("INPUT_PHONE_LEFT"),
+    crate::controls::Control::named("INPUT_PHONE_RIGHT"),
+    crate::controls::Control::named("INPUT_PHONE_SELECT"),
+    crate::controls::Control::named("INPUT_PHONE_CANCEL"),
+    crate::controls::Control::named("INPUT_PHONE_OPTION"),
+    crate::controls::Control::named("INPUT_PHONE_EXTRA_OPTION"),
+    crate::controls::Control::named("INPUT_MAP"),
+    crate::controls::Control::named("INPUT_PAUSE_MENU"),
+    crate::controls::Control::named("INPUT_MAP_MENU_ACCEPT"),
+    crate::controls::Control::named("INPUT_MAP_MENU_LEFT"),
+    crate::controls::Control::named("INPUT_MAP_MENU_RIGHT"),
+    crate::controls::Control::named("INPUT_PLAYER_MENU"),
+    crate::controls::Control::named("INPUT_OPEN_WHEEL_MENU"),
+    crate::controls::Control::named("INPUT_VEH_OPEN_VEHICLE_MENU"),
+    crate::controls::Control::named("INPUT_OPEN_VEHICLE_TRUNK_MENU"),
+    crate::controls::Control::named("INPUT_GAME_MENU_UP"),
+    crate::controls::Control::named("INPUT_GAME_MENU_DOWN"),
+    crate::controls::Control::named("INPUT_GAME_MENU_LEFT"),
+    crate::controls::Control::named("INPUT_GAME_MENU_RIGHT"),
+    crate::controls::Control::named("INPUT_GAME_MENU_ACCEPT"),
+    crate::controls::Control::named("INPUT_GAME_MENU_CANCEL"),
+    crate::controls::Control::named("INPUT_GAME_MENU_OPTION"),
+    crate::controls::Control::named("INPUT_FRONTEND_UP"),
+    crate::controls::Control::named("INPUT_FRONTEND_DOWN"),
+    crate::controls::Control::named("INPUT_FRONTEND_LEFT"),
+    crate::controls::Control::named("INPUT_FRONTEND_RIGHT"),
+    crate::controls::FRONTEND_ACCEPT,
+    crate::controls::Control::named("INPUT_FRONTEND_CANCEL"),
+    crate::controls::FRONTEND_PAUSE,
+    crate::controls::Control::named("INPUT_FRONTEND_PAUSE_ALTERNATE"),
+    crate::controls::Control::named("INPUT_CHARACTER_WHEEL"),
+    crate::controls::Control::named("INPUT_HUD_SPECIAL"),
+    crate::controls::Control::named("INPUT_SELECT_WEAPON"),
+    // On-foot movement & camera
+    crate::controls::MOVE_LR,
+    crate::controls::MOVE_UD,
+    crate::controls::Control::named("INPUT_MOVE_UP_ONLY"),
+    crate::controls::Control::named("INPUT_MOVE_DOWN_ONLY"),
+    crate::controls::Control::named("INPUT_MOVE_LEFT_ONLY"),
+    crate::controls::Control::named("INPUT_MOVE_RIGHT_ONLY"),
+    crate::controls::LOOK_LR,
+    crate::controls::LOOK_UD,
+    crate::controls::Control::named("INPUT_LOOK_BEHIND"),
+    crate::controls::Control::named("INPUT_NEXT_CAMERA"),
+    crate::controls::Control::named("INPUT_AIM_SWITCH_SHOULDER"),
+    crate::controls::Control::named("INPUT_SWITCH_SHOULDER"),
+    // On-foot actions, combat & interactions
+    crate::controls::JUMP,
+    crate::controls::SPRINT,
+    crate::controls::DUCK,
+    crate::controls::COVER,
+    crate::controls::ENTER,
+    crate::controls::CONTEXT,
+    crate::controls::Control::named("INPUT_CONTEXT_SECONDARY"),
+    crate::controls::ATTACK,
+    crate::controls::Control::named("INPUT_ATTACK2"),
+    crate::controls::AIM,
+    crate::controls::Control::named("INPUT_ACCURATE_AIM"),
+    crate::controls::RELOAD,
+    crate::controls::Control::named("INPUT_MELEE_ATTACK"),
+    crate::controls::Control::named("INPUT_MELEE_ATTACK_LIGHT"),
+    crate::controls::Control::named("INPUT_MELEE_ATTACK_HEAVY"),
+    crate::controls::Control::named("INPUT_MELEE_ATTACK_ALTERNATE"),
+    crate::controls::Control::named("INPUT_MELEE_BLOCK"),
+    crate::controls::Control::named("INPUT_MELEE_GRAPPLE"),
+    crate::controls::Control::named("INPUT_DETONATE"),
+    crate::controls::Control::named("INPUT_DIVE"),
+    crate::controls::Control::named("INPUT_PICKUP"),
+    crate::controls::Control::named("INPUT_PICKUP_CARRIABLE"),
+    crate::controls::Control::named("INPUT_PICKUP_CARRIABLE2"),
+    crate::controls::Control::named("INPUT_PICKUP_CARRIABLE_FROM_PARENT"),
+    crate::controls::Control::named("INPUT_INTERACT_LOCKON"),
+    crate::controls::Control::named("INPUT_DROP_WEAPON"),
+    crate::controls::Control::named("INPUT_DROP_AMMO"),
+    crate::controls::Control::named("INPUT_NEXT_WEAPON"),
+    crate::controls::Control::named("INPUT_PREV_WEAPON"),
+    crate::controls::Control::named("INPUT_SELECT_NEXT_WEAPON"),
+    crate::controls::Control::named("INPUT_SELECT_PREV_WEAPON"),
+    crate::controls::Control::named("INPUT_QUICK_SWAP_WEAPON"),
+    crate::controls::Control::named("INPUT_SNIPER_ZOOM_IN"),
+    crate::controls::Control::named("INPUT_SNIPER_ZOOM_OUT"),
+    crate::controls::Control::named("INPUT_SPECIAL_ABILITY"),
+    crate::controls::Control::named("INPUT_SPECIAL_ABILITY_SECONDARY"),
+    crate::controls::Control::named("INPUT_TALK"),
+    crate::controls::Control::named("INPUT_MULTIPLAYER_INFO"),
+    crate::controls::Control::named("INPUT_PARACHUTE_DEPLOY"),
+    crate::controls::Control::named("INPUT_PARACHUTE_DETACH"),
+    crate::controls::Control::named("INPUT_PARACHUTE_BRAKE_LEFT"),
+    crate::controls::Control::named("INPUT_PARACHUTE_BRAKE_RIGHT"),
+    // Vehicle, bike & aircraft controls
+    crate::controls::VEH_ACCELERATE,
+    crate::controls::Control::named("INPUT_VEH_BRAKE"),
+    crate::controls::Control::named("INPUT_VEH_MOVE_LR"),
+    crate::controls::Control::named("INPUT_VEH_MOVE_UD"),
+    crate::controls::Control::named("INPUT_VEH_MOVE_UP_ONLY"),
+    crate::controls::Control::named("INPUT_VEH_MOVE_DOWN_ONLY"),
+    crate::controls::Control::named("INPUT_VEH_MOVE_LEFT_ONLY"),
+    crate::controls::Control::named("INPUT_VEH_MOVE_RIGHT_ONLY"),
+    crate::controls::Control::named("INPUT_VEH_HANDBRAKE"),
+    crate::controls::Control::named("INPUT_VEH_HORN"),
+    crate::controls::Control::named("INPUT_VEH_EXIT"),
+    crate::controls::Control::named("INPUT_VEH_HEADLIGHT"),
+    crate::controls::Control::named("INPUT_VEH_DUCK"),
+    crate::controls::Control::named("INPUT_VEH_AIM"),
+    crate::controls::Control::named("INPUT_VEH_ATTACK"),
+    crate::controls::Control::named("INPUT_VEH_ATTACK2"),
+    crate::controls::Control::named("INPUT_VEH_RADIO_WHEEL"),
+    crate::controls::Control::named("INPUT_VEH_NEXT_RADIO"),
+    crate::controls::Control::named("INPUT_VEH_PREV_RADIO"),
+    crate::controls::Control::named("INPUT_VEH_LOOK_BEHIND"),
+    crate::controls::Control::named("INPUT_VEH_CIN_CAM"),
+    crate::controls::Control::named("INPUT_VEH_INDICATOR_LEFT"),
+    crate::controls::Control::named("INPUT_VEH_INDICATOR_RIGHT"),
+    crate::controls::Control::named("INPUT_VEH_PUSHBIKE_SPRINT"),
+    crate::controls::Control::named("INPUT_VEH_PUSHBIKE_FRONT_BRAKE"),
+    crate::controls::Control::named("INPUT_VEH_FLY_THROTTLE_UP"),
+    crate::controls::Control::named("INPUT_VEH_FLY_THROTTLE_DOWN"),
+    crate::controls::Control::named("INPUT_VEH_FLY_YAW_LEFT"),
+    crate::controls::Control::named("INPUT_VEH_FLY_YAW_RIGHT"),
+    crate::controls::Control::named("INPUT_VEH_FLY_ROLL_LR"),
+    crate::controls::Control::named("INPUT_VEH_FLY_PITCH_UD"),
+    // Script pad inputs
+    crate::controls::Control::named("INPUT_SCRIPT_PAD_UP"),
+    crate::controls::Control::named("INPUT_SCRIPT_PAD_DOWN"),
+    crate::controls::Control::named("INPUT_SCRIPT_PAD_LEFT"),
+    crate::controls::Control::named("INPUT_SCRIPT_PAD_RIGHT"),
+    crate::controls::Control::named("INPUT_SCRIPT_RDOWN"),
+    crate::controls::Control::named("INPUT_SCRIPT_RRIGHT"),
+    crate::controls::Control::named("INPUT_SCRIPT_RLEFT"),
+    crate::controls::Control::named("INPUT_SCRIPT_RUP"),
+    crate::controls::Control::named("INPUT_SCRIPT_LB"),
+    crate::controls::Control::named("INPUT_SCRIPT_RB"),
+    crate::controls::Control::named("INPUT_SCRIPT_LT"),
+    crate::controls::Control::named("INPUT_SCRIPT_RT"),
+    crate::controls::Control::named("INPUT_SCRIPT_LS"),
+    crate::controls::Control::named("INPUT_SCRIPT_RS"),
+    crate::controls::Control::named("INPUT_SCRIPT_SELECT"),
+];
+
+fn block_menu_game_controls() {
+    for &ctrl in MENU_BLOCKED_CONTROLS {
+        crate::controls::disable_with_related_raw(ctrl);
     }
 }
 

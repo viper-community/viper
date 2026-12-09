@@ -133,6 +133,15 @@ pub(crate) fn disable_with_related_raw(control: Control) {
     unsafe { raw::call(&cmd::DISABLE_CONTROL_ACTION, &a, 0) };
 }
 
+/// [`disable`] without a [`Game`], for the runtime's per-hook-call blocking (the command takes its
+/// own engine locks; see [`disable_with_related_raw`]).
+pub(crate) fn disable_raw(control: Control) {
+    let mut a = Args::new();
+    a.i32(PAD).u32(control.0).bool(false);
+    // SAFETY: (i32 pad, u32 control, bool); verified lock-protected in the game.
+    unsafe { raw::call(&cmd::DISABLE_CONTROL_ACTION, &a, 0) };
+}
+
 /// Enables a disabled control action again.
 pub fn enable(_: &Game<'_>, control: Control) {
     let mut a = Args::new();

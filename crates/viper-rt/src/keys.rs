@@ -9,6 +9,7 @@
 //! [`KeyTable`]. Press detection is done here, against VIper's own previous state, never the game's
 //! previous buffer: the hook can run more than once per keyboard update.
 
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
 use core::str::FromStr;
@@ -96,9 +97,115 @@ keys! {
 }
 
 impl Key {
+    /// An unbound hotkey (no default key; bindable by the user in Key Bindings or `[keys]`).
+    #[allow(non_upper_case_globals)]
+    pub const None: Binding = Binding::unbound();
+
     /// Whether this is Ctrl, Shift or Alt.
     pub const fn is_modifier(self) -> bool {
         matches!(self, Key::Ctrl | Key::Shift | Key::Alt)
+    }
+}
+
+/// Zero, one, or more default hotkey chords for an action or menu.
+///
+/// Pass [`Key::None`] for an unbound action, a single [`Key`] or [`Chord`], or an array/slice of
+/// keys/chords such as `[Key::F4, Key::M]` for multi-key bindings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Binding(Vec<Chord>);
+
+impl Binding {
+    /// No default key binding (unbound until configured by the user).
+    pub const fn unbound() -> Self {
+        Self(Vec::new())
+    }
+
+    /// A single chord binding.
+    pub fn single(chord: Chord) -> Self {
+        Self(alloc::vec![chord])
+    }
+
+    /// Multiple chords that all trigger the same action (duplicates removed).
+    pub fn many(chords: impl IntoIterator<Item = Chord>) -> Self {
+        let mut out = Vec::new();
+        for c in chords {
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+        Self(out)
+    }
+
+    pub fn chords(&self) -> &[Chord] {
+        &self.0
+    }
+
+    pub fn into_chords(self) -> Vec<Chord> {
+        self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<Key> for Binding {
+    fn from(k: Key) -> Self {
+        Self::single(Chord::new(k))
+    }
+}
+
+impl From<Chord> for Binding {
+    fn from(c: Chord) -> Self {
+        Self::single(c)
+    }
+}
+
+impl From<Option<Key>> for Binding {
+    fn from(k: Option<Key>) -> Self {
+        match k {
+            Some(k) => Self::single(Chord::new(k)),
+            None => Self::unbound(),
+        }
+    }
+}
+
+impl From<Option<Chord>> for Binding {
+    fn from(c: Option<Chord>) -> Self {
+        match c {
+            Some(c) => Self::single(c),
+            None => Self::unbound(),
+        }
+    }
+}
+
+impl<const N: usize> From<[Key; N]> for Binding {
+    fn from(keys: [Key; N]) -> Self {
+        Self::many(keys.into_iter().map(Chord::new))
+    }
+}
+
+impl<const N: usize> From<[Chord; N]> for Binding {
+    fn from(chords: [Chord; N]) -> Self {
+        Self::many(chords)
+    }
+}
+
+impl From<&[Key]> for Binding {
+    fn from(keys: &[Key]) -> Self {
+        Self::many(keys.iter().copied().map(Chord::new))
+    }
+}
+
+impl From<&[Chord]> for Binding {
+    fn from(chords: &[Chord]) -> Self {
+        Self::many(chords.iter().copied())
+    }
+}
+
+impl From<Vec<Chord>> for Binding {
+    fn from(chords: Vec<Chord>) -> Self {
+        Self::many(chords)
     }
 }
 
@@ -249,6 +356,40 @@ pub fn parse_binding(s: &str) -> Result<Option<Chord>, ChordError> {
     s.parse().map(Some)
 }
 
+/// One or more comma-separated chords as written in config (e.g. `"F4, M"`), or `"none"` / `"unbound"`.
+pub fn parse_bindings(s: &str) -> Result<Vec<Chord>, ChordError> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err(ChordError::Empty);
+    }
+    if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("unbound") {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        let chord: Chord = part.trim().parse()?;
+        if !out.contains(&chord) {
+            out.push(chord);
+        }
+    }
+    Ok(out)
+}
+
+/// Formats zero or more chords back into config syntax (`"none"`, `"F5"`, `"F4, M"`).
+pub fn format_bindings(chords: &[Chord]) -> String {
+    if chords.is_empty() {
+        return "none".to_string();
+    }
+    let mut out = String::new();
+    for (i, c) in chords.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&c.to_string());
+    }
+    out
+}
+
 /// A source of key state.
 pub trait KeyState {
     /// Whether `key` is held down right now.
@@ -300,11 +441,66 @@ impl KeyState for KeyTable {
     }
 }
 
+/// Where [`read_game_keyboard`] read the keys from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum KeySource {
+    /// Windows' `GetAsyncKeyState` (the game's window has focus).
+    Async = 1,
+    /// The game's own double-buffered `KEYBOARD_STATE` (the foreground window is another
+    /// process's: an overlay, a launcher, a capture tool).
+    GameTable = 2,
+}
+
+impl KeySource {
+    pub fn name(self) -> &'static str {
+        match self {
+            KeySource::Async => "async",
+            KeySource::GameTable => "game_table",
+        }
+    }
+}
+
+static LAST_SOURCE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// The source chosen for a focus state: the async state when the foreground window is the
+/// game's own, else the game's table.
+pub fn pick_source(focused: bool) -> KeySource {
+    if focused {
+        KeySource::Async
+    } else {
+        KeySource::GameTable
+    }
+}
+
+/// The source the last [`read_game_keyboard`] used (`None` before the first read). Mods log it
+/// on change, so a PC where hotkeys do nothing says which source it reads (W1-REG-05).
+pub fn last_key_source() -> Option<KeySource> {
+    match LAST_SOURCE.load(core::sync::atomic::Ordering::Relaxed) {
+        1 => Some(KeySource::Async),
+        2 => Some(KeySource::GameTable),
+        _ => None,
+    }
+}
+
+/// A key table from a per-virtual-key "down" reader (the async source).
+pub fn async_table(down: impl Fn(u8) -> bool) -> KeyTable {
+    let mut table = KeyTable([0u8; 256]);
+    for vk in 0x08u8..=0xFEu8 {
+        if down(vk) {
+            table.0[vk as usize] = viper_layout::game::KEY_DOWN;
+        }
+    }
+    table
+}
+
 /// Copies the current keyboard state.
 ///
 /// When the game window has focus, reads physical Windows key state via `GetAsyncKeyState` alone
-/// (single zero-lag source of truth, avoiding double key presses from OR-merging with the game's
-/// delayed `KEYBOARD_STATE` buffer). Falls back to `KEYBOARD_STATE` only when unfocused.
+/// (single zero-lag source of truth). OR-merging `GetAsyncKeyState` with the game's internal
+/// double-buffered `KEYBOARD_STATE` caused double key-presses (two rows per arrow tap in menus)
+/// because `KEYBOARD_STATE` lags `GetAsyncKeyState` by ~60–120 ms, exceeding `RELEASE_DEBOUNCE_MS`.
+/// Falls back to the game's `KEYBOARD_STATE` buffer only when unfocused.
 ///
 /// Only meaningful inside a patched game.
 pub fn read_game_keyboard() -> KeyTable {
@@ -352,15 +548,11 @@ fn merge_injected(t: &mut KeyTable) {
 
 fn read_game_keyboard_raw() -> KeyTable {
     use crate::link::game_addr;
-    use viper_layout::game::{KEYBOARD_BUFFER, KEYBOARD_CURRENT, KEYBOARD_STATE, KEY_DOWN};
-    if crate::win32::focused_window().is_some() {
-        let mut table = KeyTable([0u8; KEYBOARD_BUFFER]);
-        for vk in 0x08u8..=0xFEu8 {
-            if crate::win32::async_key_down(i32::from(vk)) {
-                table.0[vk as usize] = KEY_DOWN;
-            }
-        }
-        return table;
+    use viper_layout::game::{KEYBOARD_BUFFER, KEYBOARD_CURRENT, KEYBOARD_STATE};
+    let source = pick_source(crate::win32::focused_window().is_some());
+    LAST_SOURCE.store(source as u8, core::sync::atomic::Ordering::Relaxed);
+    if source == KeySource::Async {
+        return async_table(|vk| crate::win32::async_key_down(i32::from(vk)));
     }
     // SAFETY: the patcher verified the instruction that references both globals; they are static
     // data of the game image.
@@ -429,9 +621,10 @@ impl KeyPresses {
 
 /// Press detection for a list of bindings: [`Hotkeys::poll`] returns the indices of bindings whose
 /// chord went from not held to held since the previous poll. Holding a key fires once.
+/// Each binding may have zero (unbound), one, or multiple chords (e.g. `F4, M`).
 #[derive(Clone, Debug, Default)]
 pub struct Hotkeys {
-    bindings: Vec<Option<Chord>>,
+    bindings: Vec<Vec<Chord>>,
     held: Vec<bool>,
     /// When each chord was last released ([`Hotkeys::poll_at`] only).
     released_at: Vec<Option<u64>>,
@@ -446,23 +639,39 @@ impl Hotkeys {
         Self::default()
     }
 
-    /// Adds a binding and returns its index.
+    /// Adds a single-chord (or unbound) binding and returns its index.
     pub fn add(&mut self, chord: Option<Chord>) -> usize {
-        self.bindings.push(chord);
+        self.add_many(chord)
+    }
+
+    /// Adds a binding with zero, one, or more chords and returns its index.
+    pub fn add_many(&mut self, chords: impl IntoIterator<Item = Chord>) -> usize {
+        self.bindings.push(Binding::many(chords).into_chords());
         self.held.push(false);
         self.released_at.push(None);
         self.bindings.len() - 1
     }
 
-    /// Changes a binding.
+    /// Changes a binding to a single chord or unbound.
     pub fn rebind(&mut self, index: usize, chord: Option<Chord>) {
-        self.bindings[index] = chord;
+        self.rebind_many(index, chord);
+    }
+
+    /// Changes a binding to zero, one, or more chords.
+    pub fn rebind_many(&mut self, index: usize, chords: impl IntoIterator<Item = Chord>) {
+        self.bindings[index] = Binding::many(chords).into_chords();
         self.held[index] = false;
         self.released_at[index] = None;
     }
 
+    /// The primary chord for `index`, if bound.
     pub fn binding(&self, index: usize) -> Option<Chord> {
-        self.bindings[index]
+        self.bindings[index].first().copied()
+    }
+
+    /// All chords bound to `index` (empty when unbound).
+    pub fn bindings(&self, index: usize) -> &[Chord] {
+        &self.bindings[index]
     }
 
     /// Indices (in binding order) of the chords pressed since the last poll.
@@ -479,7 +688,7 @@ impl Hotkeys {
     fn poll_inner(&mut self, ks: &dyn KeyState, now_ms: Option<u64>) -> Vec<usize> {
         let mut fired = Vec::new();
         for (i, b) in self.bindings.iter().enumerate() {
-            let down = b.is_some_and(|c| c.is_held(ks));
+            let down = b.iter().any(|c| c.is_held(ks));
             if down && !self.held[i] {
                 let settled = match (now_ms, self.released_at[i]) {
                     (Some(now), Some(at)) => now.saturating_sub(at) >= RELEASE_DEBOUNCE_MS,
@@ -496,12 +705,15 @@ impl Hotkeys {
         fired
     }
 
-    /// Bindings that share a chord: `(first index, second index)`.
+    /// Bindings that share at least one chord: `(first index, second index)`.
     pub fn conflicts(&self) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
         for (i, a) in self.bindings.iter().enumerate() {
+            if a.is_empty() {
+                continue;
+            }
             for (j, b) in self.bindings.iter().enumerate().skip(i + 1) {
-                if a.is_some() && a == b {
+                if a.iter().any(|ca| b.contains(ca)) {
                     out.push((i, j));
                 }
             }
@@ -639,6 +851,54 @@ mod tests {
     }
 
     #[test]
+    fn the_focused_window_reads_async_state() {
+        // F4 is down only in the async source, F5 only in the game's table.
+        let async_src = async_table(|vk| vk == Key::F4.vk());
+        let mut bufs = [0u8; 512];
+        bufs[Key::F5.vk() as usize] = 0x80;
+        let game = KeyTable::from_double_buffer(&bufs, 0);
+        let read = |focused: bool| if pick_source(focused) == KeySource::Async { async_src.clone() } else { game.clone() };
+        assert!(read(true).is_down(Key::F4) && !read(true).is_down(Key::F5), "focused: async only");
+        assert_eq!(pick_source(true).name(), "async");
+    }
+
+    #[test]
+    fn an_unfocused_window_reads_the_game_table() {
+        let async_src = async_table(|vk| vk == Key::F4.vk());
+        let mut bufs = [0u8; 512];
+        bufs[Key::F5.vk() as usize] = 0x80;
+        let game = KeyTable::from_double_buffer(&bufs, 0);
+        let t = if pick_source(false) == KeySource::Async { async_src } else { game };
+        assert!(t.is_down(Key::F5) && !t.is_down(Key::F4), "unfocused: the game's table only");
+        assert_eq!(pick_source(false).name(), "game_table");
+    }
+
+    /// Two mods' menus on F4 (trainer) and F5 (multiplayer), polled from one table: each opens
+    /// only its own, and Ctrl+F5 opens neither.
+    #[test]
+    fn two_mods_menus_on_f4_and_f5_both_open() {
+        let mut trainer = Hotkeys::new();
+        let t = trainer.add(Some(Chord::new(Key::F4)));
+        let mut mp = Hotkeys::new();
+        let m = mp.add(Some(Chord::new(Key::F5)));
+        let ks = Fake::default();
+        assert!(trainer.poll_at(&ks, 0).is_empty() && mp.poll_at(&ks, 0).is_empty());
+        ks.set(&[Key::F4]);
+        assert_eq!((trainer.poll_at(&ks, 100), mp.poll_at(&ks, 100)), (vec![t], vec![]));
+        ks.set(&[]);
+        trainer.poll_at(&ks, 200);
+        mp.poll_at(&ks, 200);
+        ks.set(&[Key::F5]);
+        assert_eq!((trainer.poll_at(&ks, 400), mp.poll_at(&ks, 400)), (vec![], vec![m]));
+        ks.set(&[]);
+        trainer.poll_at(&ks, 500);
+        mp.poll_at(&ks, 500);
+        ks.set(&[Key::Ctrl, Key::F5]);
+        assert!(trainer.poll_at(&ks, 700).is_empty());
+        assert!(mp.poll_at(&ks, 700).is_empty(), "Ctrl+F5 isn't F5");
+    }
+
+    #[test]
     fn every_key_press_once_with_debounce() {
         let mut p = KeyPresses::new();
         let ks = Fake::default();
@@ -656,5 +916,33 @@ mod tests {
         p.poll(&ks, 200);
         ks.set(&[Key::Down, Key::A]);
         assert_eq!(p.poll(&ks, 200 + RELEASE_DEBOUNCE_MS), vec![Key::Down, Key::A], "in Key::ALL order");
+    }
+
+    #[test]
+    fn multi_bindings_and_key_none() {
+        assert!(Key::None.is_empty());
+        assert_eq!(Binding::from([Key::F4, Key::M]).chords(), &[Chord::new(Key::F4), Chord::new(Key::M)]);
+        assert_eq!(parse_bindings("none"), Ok(vec![]));
+        assert_eq!(parse_bindings("unbound"), Ok(vec![]));
+        assert_eq!(parse_bindings("F4, M"), Ok(vec![Chord::new(Key::F4), Chord::new(Key::M)]));
+        assert_eq!(parse_bindings("F4, f4, M"), Ok(vec![Chord::new(Key::F4), Chord::new(Key::M)]));
+        assert_eq!(parse_bindings("F4, "), Err(ChordError::Empty));
+        assert_eq!(format_bindings(&[]), "none");
+        assert_eq!(format_bindings(&[Chord::new(Key::F4), Chord::new(Key::M)]), "F4, M");
+
+        let ks = Fake::default();
+        let mut h = Hotkeys::new();
+        let menu = h.add_many([Chord::new(Key::F4), Chord::new(Key::M)]);
+        let other = h.add(Some(Chord::new(Key::M)));
+        assert_eq!(h.conflicts(), vec![(menu, other)]);
+        h.rebind(other, None);
+        assert!(h.conflicts().is_empty());
+
+        ks.set(&[Key::F4]);
+        assert_eq!(h.poll_at(&ks, 100), vec![menu]);
+        ks.set(&[]);
+        h.poll_at(&ks, 120);
+        ks.set(&[Key::M]);
+        assert_eq!(h.poll_at(&ks, 200), vec![menu]);
     }
 }

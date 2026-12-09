@@ -248,4 +248,13 @@ impl Ped<'_> {
         unsafe { raw::call(&cmd::FILL_CLIP, &a, 1) };
         Ok(())
     }
+
+    /// Game clock timestamp (ms) of the last shot fired by this ped (`0` if never fired).
+    /// Backed by `PedWeaponMgr_OnWeaponFired` (`0x141FDB910`), so it detects every shot even with
+    /// infinite ammo or infinite clip enabled.
+    pub fn last_fired_ms(&self) -> Result<u32> {
+        let ptr = self.live()?;
+        // SAFETY: `live` verified the ped pointer.
+        Ok(unsafe { viper_rt::engine::ped_last_fired_ms(ptr) }.unwrap_or(0))
+    }
 }

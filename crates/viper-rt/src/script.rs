@@ -274,7 +274,7 @@ pub enum SkipMissionStatus {
     Mismatch,
 }
 
-/// In `MOD_CONTROLLER` (`0xB63F_E7D7`), `0x1FF30` is the mission controller's update routine
+/// In `MOD_CONTROLLER` (`0xB63F_E7D7`), `0x1FF30` is the mission controller's per-frame tick
 /// (returning `-2` / RUNNING). At `0x1FF47`, `JCC8_163 -> 0x1FF86` jumps over the cold fail-screen
 /// branch (`0x1FF4A..0x1FF85`) during normal gameplay. We write a 22-byte payload into the cold
 /// region `0x1FF4A` that invokes `ctl+0x20055(local0, 1, 0, 0xFD05B310)` (the game's own

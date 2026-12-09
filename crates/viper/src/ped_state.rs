@@ -292,9 +292,9 @@ impl Ped<'_> {
 
     /// Lets the ped ragdoll (go limp from hits, falls and impacts) or stops it from ragdolling.
     pub fn set_can_ragdoll(&self, can: bool) -> Result<()> {
-        let mut a = Args::new();
-        a.handle(self.h()?).bool(can);
-        call(&g::SET_PED_CAN_RAGDOLL, &a, 0);
+        let ped = self.live()?;
+        // SAFETY: `live` checked the ped.
+        unsafe { engine::set_ragdoll_blocked(ped, !can) };
         Ok(())
     }
 

@@ -29,8 +29,20 @@ const SCENE_GENERATIONS: u32 = 64;
 /// ([`movie_scene_id`]), so neither collides with a generation.
 const SCENE_GENERATION_STRIDE: u32 = 0x1_0000;
 
-/// The size the game's own movie views are asked for (its UI resolution): the first view with a
-/// non-zero size among the manager's scenes.
+/// The size the game's own movie views are asked for (its UI resolution): the largest view
+/// among the manager's scenes (some of the game's movies are only as big as a part of the screen).
+///
+/// # Safety
+/// Call only on VIper's home thread inside the hook; `mgr` is the game's UI scene manager.
+pub unsafe fn ui_size() -> Option<(f32, f32)> {
+    let mgr = rd::<usize>(game_addr(g::UI_SCENE_MGR));
+    if mgr == 0 {
+        return None;
+    }
+    ui_extent(mgr)
+}
+
+/// See [`ui_size`].
 ///
 /// # Safety
 /// Call only on VIper's home thread inside the hook; `mgr` is the game's UI scene manager.
@@ -40,7 +52,7 @@ unsafe fn ui_extent(mgr: usize) -> Option<(f32, f32)> {
     if array == 0 {
         return None;
     }
-    (0..count).find_map(|i| {
+    let sizes = (0..count).filter_map(|i| {
         let scene = rd::<usize>(array + i * 8);
         let view = if scene == 0 { 0 } else { rd::<usize>(scene + ui_scene::VIEW) };
         if view == 0 {
@@ -50,7 +62,8 @@ unsafe fn ui_extent(mgr: usize) -> Option<(f32, f32)> {
         // Finite and plausible, so a stray value can't make a huge or negative viewport.
         let ok = |v: f32| v.is_finite() && (1.0..=16384.0).contains(&v);
         (ok(w) && ok(h)).then_some((w, h))
-    })
+    });
+    sizes.reduce(|a, b| if b.0 * b.1 > a.0 * a.1 { b } else { a })
 }
 
 /// The view request for movie `hash` at `width` x `height`, filled as the game fills its own.
@@ -90,6 +103,8 @@ pub struct Movie {
     component: usize,
     /// Whether the component is in the game's draw list now.
     drawn: bool,
+    /// The mod movie's number ([`HELD`]), for a movie from [`Movie::load_bytes`].
+    held: Option<u32>,
 }
 
 // The movie is only touched on the home thread; the runtime keeps it in its own state.
@@ -280,6 +295,54 @@ fn movie_scene_id(slot: u16, n: u32) -> u32 {
 
 static NEXT_MOVIE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
+/// The movie numbers (`n` of [`movie_scene_id`]) this copy of the mod holds now, one bit each.
+/// Statics are per DLL image, so a hot-reloaded copy starts with none held: a scene of a number it
+/// doesn't hold belongs to a previous copy.
+static HELD: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn held(n: u32) -> bool {
+    HELD[(n as usize >> 6) & 3].load(core::sync::atomic::Ordering::Relaxed) & (1 << (n & 63)) != 0
+}
+
+fn set_held(n: u32, on: bool) {
+    let (word, bit) = (&HELD[(n as usize >> 6) & 3], 1u64 << (n & 63));
+    if on {
+        word.fetch_or(bit, core::sync::atomic::Ordering::Relaxed);
+    } else {
+        word.fetch_and(!bit, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// How many of mod slot `slot`'s movie scenes exist in the game now (this copy's and any earlier
+/// copy's): a hot-reload leak shows as a count that grows per reload.
+///
+/// # Safety
+/// Call only on VIper's home thread inside the hook.
+pub unsafe fn movie_scenes(slot: u16) -> u32 {
+    let mgr = rd::<usize>(game_addr(g::UI_SCENE_MGR));
+    if mgr == 0 {
+        return 0;
+    }
+    let find = call!(g::UI_SCENE_FIND, fn(usize, u32) -> usize);
+    ui_locked(mgr, || (0..0x100u32).filter(|&n| find(mgr, movie_scene_id(slot, n)) != mgr + ui_scene::MGR_NONE).count() as u32)
+}
+
+/// FNV-1a of a movie's bytes: part of its name, so a later copy of the mod knows a parked movie
+/// with the same name holds the same bytes.
+fn fingerprint(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0x811C_9DC5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193))
+}
+
+/// The store name of a mod movie: its slot, number and bytes' fingerprint.
+fn movie_name(slot: u16, n: u32, fp: u32) -> alloc::string::String {
+    alloc::format!("viper_movie_{slot}_{n}_{fp:08x}")
+}
+
+/// Whether the movie store's free-list head names a slot (the slot add stops the game otherwise).
+fn store_has_free_slot(free_head: u32) -> bool {
+    free_head != ss::FREE_HEAD_EMPTY
+}
+
 impl Movie {
     /// Loads `bytes` (an uncompressed AS3 SWF or GFX) as movie `name` for a mod's menu, in scene
     /// `slot` (one per mod linked into the game, so each mod's menu has its own; the movie name must
@@ -321,12 +384,73 @@ impl Movie {
     /// # Safety
     /// Call only on VIper's home thread inside the hook, once the game's UI is up.
     pub unsafe fn load_bytes(bytes: &'static [u8], slot: u16) -> Result<Movie, &'static str> {
-        let n = NEXT_MOVIE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        if n >= 0x100 {
-            return Err("too many movies");
+        // A hot-reloaded copy starts counting again while the previous copy's scenes may still be
+        // there (the game destroys scenes on its own UI update): take the next free id.
+        let mgr = rd::<usize>(game_addr(g::UI_SCENE_MGR));
+        if mgr == 0 {
+            return Err("the game's UI isn't up yet");
         }
-        let name = alloc::format!("viper_movie_{slot}_{n}");
-        Self::load(bytes, &name, movie_scene_id(slot, n))
+        let find = call!(g::UI_SCENE_FIND, fn(usize, u32) -> usize);
+        let fp = fingerprint(bytes);
+        if let Some(m) = Self::adopt(mgr, bytes, slot, fp) {
+            return Ok(m);
+        }
+        loop {
+            let n = NEXT_MOVIE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if n >= 0x100 {
+                return Err("too many movies");
+            }
+            if find(mgr, movie_scene_id(slot, n)) != mgr + ui_scene::MGR_NONE {
+                continue;
+            }
+            let mut m = Self::load(bytes, &movie_name(slot, n, fp), movie_scene_id(slot, n))?;
+            set_held(n, true);
+            m.held = Some(n);
+            return Ok(m);
+        }
+    }
+
+    /// Takes over a movie a previous copy of the mod parked ([`Movie::park`]) when it was
+    /// hot-reloaded: same slot, same bytes (by name), still on its scene. Nothing is loaded or
+    /// freed, so a hot reload costs no store slot. Releasing an adopted movie later leaves its store
+    /// slot taken (its id isn't known here); the usual end of a movie is a park again.
+    unsafe fn adopt(mgr: usize, bytes: &'static [u8], slot: u16, fp: u32) -> Option<Movie> {
+        let find = call!(g::UI_SCENE_FIND, fn(usize, u32) -> usize);
+        let hash32 = call!(g::HASH32_NS, fn(u32, *const c_char) -> u32);
+        ui_locked(mgr, || {
+            for n in 0..0x100u32 {
+                if held(n) {
+                    continue;
+                }
+                let id = movie_scene_id(slot, n);
+                let scene = find(mgr, id);
+                if scene == 0 || scene == mgr + ui_scene::MGR_NONE {
+                    continue;
+                }
+                let view = rd::<usize>(scene + ui_scene::VIEW);
+                let reference = if view == 0 { 0 } else { rd::<usize>(view + mv::REFERENCE) };
+                if reference == 0 {
+                    continue;
+                }
+                let Ok(name) = CString::new(movie_name(slot, n, fp)) else { continue };
+                if rd::<u32>(reference) != hash32(1, name.as_ptr()) {
+                    continue;
+                }
+                set_held(n, true);
+                return Some(Movie {
+                    _bytes: bytes,
+                    _reference: None,
+                    store_slot: None,
+                    scene_id: id,
+                    view,
+                    mgr,
+                    component: 0,
+                    drawn: false,
+                    held: Some(n),
+                });
+            }
+            None
+        })
     }
 
     /// Requests one of the game's own movies by the name it has in the game's data, hidden until
@@ -372,6 +496,16 @@ impl Movie {
         if mgr == 0 {
             return Err("the game's UI isn't up yet");
         }
+        // Every check that can refuse comes before the store slot is taken: a refused load used to
+        // keep its slot, and the store has only a handful free (2026-11-30: a debug tag retrying
+        // every 5 s after a hot reload filled it, then the next load stopped the game).
+        if call!(g::UI_SCENE_FIND, fn(usize, u32) -> usize)(mgr, scene_id) != mgr + ui_scene::MGR_NONE {
+            return Err("the movie's scene already exists");
+        }
+        if !store_has_free_slot(rd::<u32>(store + ss::FREE_HEAD)) {
+            return Err("the game's movie store is full");
+        }
+        let (width, height) = ui_extent(mgr).ok_or("the game has no movie view to take the UI size from yet")?;
 
         // 1. Load.
         let loader = rd::<usize>(store + ss::LOADER);
@@ -409,13 +543,14 @@ impl Movie {
 
         // 3. A reference that reads as loaded, and a view of it, as big as the game's own views
         //    (a view asked for at size 0 is advanced every frame but covers no pixels).
-        let (width, height) = ui_extent(mgr).ok_or("the game has no movie view to take the UI size from yet")?;
         let request = ss::REQUEST_LOADED | (rd::<u32>(store + ss::MODULE_BASE) + (slot & ss::SLOT_INDEX_MASK));
         let reference = Box::new([hash, request, mv::PARAMS_FLAGS]);
         let params = view_params(hash, width, height);
         let alloc = call!(g::GAME_ALLOC, fn(usize) -> usize);
         let view = alloc(mv::SIZE);
         if view == 0 {
+            let release: extern "C" fn(usize, u32) = core::mem::transmute(rd::<usize>(rd::<usize>(store) + g::VT_STORE_RELEASE_SLOT as usize));
+            release(store, slot);
             return Err("out of memory");
         }
         let pair: [usize; 2] = [&*reference as *const [u32; 3] as usize, 0];
@@ -459,6 +594,7 @@ impl Movie {
             mgr,
             component: 0,
             drawn: false,
+            held: None,
         })
     }
 
@@ -502,6 +638,11 @@ impl Movie {
             unsafe { call!(g::MOVIE_DRAW_UNREGISTER, fn(usize))(self.component) };
             self.drawn = false;
         }
+    }
+
+    /// Whether this movie was taken over from a previous copy of the mod ([`Movie::park`]).
+    pub fn adopted(&self) -> bool {
+        self.held.is_some() && self._reference.is_none()
     }
 
     /// Whether the movie is in the game's draw list.
@@ -583,6 +724,9 @@ impl Movie {
     /// says it is done.
     pub fn release(mut self) -> Release {
         self.hide();
+        if let Some(n) = self.held.take() {
+            set_held(n, false);
+        }
         // SAFETY: on the home thread inside the hook, under the UI scene manager's lock.
         unsafe {
             self.locked(|| {
@@ -596,6 +740,18 @@ impl Movie {
             movie: Some(self),
             stage: 0,
         }
+    }
+
+    /// Takes the movie off the screen and leaves it loaded on its scene for the next copy of the mod
+    /// to take over ([`Movie::load_bytes`] adopts a parked movie with the same bytes). For a mod
+    /// being hot-reloaded: its deferred release would die with it (a store slot lost per reload,
+    /// and the store has only a handful), and finishing the release at once, or from the host on
+    /// later frames, tripped the game's main-thread watchdog (2026-11-30).
+    pub fn park(mut self) {
+        self.hide();
+        // The view, its reference and the bytes stay: the old image stays mapped and its heap
+        // blocks are never freed.
+        core::mem::forget(self);
     }
 
     /// Runs `f` holding the UI scene manager's lock, which the game holds while it queues its
@@ -795,6 +951,31 @@ mod tests {
     }
     fn u32_at(p: &[u8], at: usize) -> u32 {
         u32::from_le_bytes(p[at..at + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn a_parked_movie_is_found_again_by_its_bytes() {
+        // A reloaded copy adopts its predecessor's movie only if the name (and so the bytes) match.
+        let (a, b) = (fingerprint(b"GFX movie one"), fingerprint(b"GFX movie two"));
+        assert_ne!(a, b);
+        assert_eq!(a, fingerprint(b"GFX movie one"));
+        assert_eq!(fingerprint(b""), 0x811C_9DC5);
+        assert_eq!(movie_name(3, 7, 0xAB), "viper_movie_3_7_000000ab");
+        assert_ne!(movie_name(3, 7, a), movie_name(3, 7, b));
+        // Numbers this copy holds are never adopted; a release lets go of the number.
+        assert!(!held(200));
+        set_held(200, true);
+        assert!(held(200) && !held(199) && !held(201));
+        set_held(200, false);
+        assert!(!held(200));
+    }
+
+    #[test]
+    fn a_full_movie_store_refuses_instead_of_adding() {
+        // 2026-11-30: the slot add of a full store hits a breakpoint in the game.
+        assert!(!store_has_free_slot(ss::FREE_HEAD_EMPTY));
+        assert!(store_has_free_slot(0x64));
+        assert!(store_has_free_slot(0));
     }
 
     #[test]

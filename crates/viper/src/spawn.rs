@@ -33,7 +33,9 @@ pub(crate) fn take_spawned(ptr: usize, slot: u32) -> bool {
 }
 
 impl Game<'_> {
-    /// Spawns a ped of a ped model at `at`, facing `heading` (radians), and returns it.
+    /// Spawns a ped of a ped model at `at`, facing `heading` (radians), and returns it. It is put
+    /// in the model's default outfit as soon as that has streamed in (usually within a few frames);
+    /// until then it has nothing to draw.
     ///
     /// If the model isn't in memory VIper requests it and returns [`Error::ModelStreaming`];
     /// returned from an action, that makes VIper retry the action until the model is in or
@@ -51,6 +53,9 @@ impl Game<'_> {
         self.spawned(model);
         let ped = Ped::from_ptr(ptr).ok_or(Error::Refused("ped creation"))?;
         mark_spawned(ptr, ped.slot);
+        // A ped made from the model alone has no outfit (nothing to draw): give it the model's
+        // default outfit once that has streamed in.
+        self.defer_dress(ptr, ped.slot, model);
         crate::log!("spawned ped {model} at ({:.1}, {:.1}, {:.1})", at.x, at.y, at.z);
         Ok(ped)
     }

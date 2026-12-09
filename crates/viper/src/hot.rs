@@ -305,7 +305,7 @@ impl Host {
         }
         let generation = self.mods[i].generation + 1;
         match self.load(i, &bytes, now, generation) {
-            Ok((entry, unload, from)) => {
+            Ok((entry, unload, from, loader)) => {
                 let why = match self.mods[i].loaded {
                     None => "loaded",
                     Some((old, _)) if old == hash => "settings changed",
@@ -318,8 +318,9 @@ impl Host {
                 m.generation = generation;
                 m.loaded = Some((hash, settings));
                 crate::log!(
-                    "hot reload: {file} generation {generation} live ({why}, {} KB, from {from}){}",
+                    "hot reload: {file} generation {generation} live ({why}, {} KB, via {}, from {from}){}",
                     bytes.len() / 1024,
+                    loader.as_str(),
                     if unload.is_none() {
                         "; it has no viper_unload (built with an older VIper), so it can't clean up when replaced"
                     } else {
@@ -338,9 +339,15 @@ impl Host {
         }
     }
 
-    /// Copies, loads and links one build. Returns its hook entry, its unload function and the
-    /// path it was loaded from.
-    fn load(&mut self, i: usize, bytes: &[u8], now: u64, generation: u32) -> Result<(usize, Option<UnloadFn>, String), String> {
+    /// Copies, loads and links one build. Returns its hook entry, its unload function, the
+    /// path it was loaded from, and which loader succeeded.
+    fn load(
+        &mut self,
+        i: usize,
+        bytes: &[u8],
+        now: u64,
+        generation: u32,
+    ) -> Result<(usize, Option<UnloadFn>, String, sys::LibraryLoader), String> {
         if !h::is_dll(bytes) {
             return Err(alloc::format!("not a 64-bit DLL ({} bytes)", bytes.len()));
         }
@@ -376,9 +383,19 @@ impl Host {
         } else {
             None
         };
-        let Some(base) = sys::load_library(&path, ansi.as_deref().map(str::as_bytes)) else {
-            sys::delete_file(&path);
-            return Err(alloc::format!("the game's loader refused {full}"));
+        let (base, loader) = match sys::load_library_ex(&path, ansi.as_deref().map(str::as_bytes)) {
+            Ok(v) => v,
+            Err(err) => {
+                sys::delete_file(&path);
+                return Err(match err.host_last_error {
+                    Some(code) => alloc::format!(
+                        "failed to load {full} (game and host LoadLibraryExW refused it; GetLastError={code})"
+                    ),
+                    None => alloc::format!(
+                        "failed to load {full} (game loader refused it and host LoadLibraryExW unavailable)"
+                    ),
+                });
+            }
         };
         // SAFETY: an image the system loader just mapped.
         let (link_block, entry, unload) = unsafe {
@@ -401,6 +418,6 @@ impl Host {
         }
         // SAFETY: the export `viper::register!` emits, `extern "C" fn() -> i32`.
         let unload = unload.map(|f| unsafe { core::mem::transmute::<usize, UnloadFn>(f) });
-        Ok((entry, unload, full))
+        Ok((entry, unload, full, loader))
     }
 }

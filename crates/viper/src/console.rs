@@ -179,7 +179,7 @@ impl MenuHandler for Console {
                     p.set_rows(rows);
                 }
             }
-            Event::Toggled { .. } | Event::Closed => {}
+            Event::Toggled { .. } | Event::Moved { .. } | Event::Side { .. } | Event::Left { .. } | Event::Closed => {}
         }
         Ok(())
     }
@@ -189,7 +189,7 @@ impl crate::Mod {
     /// Registers the console ([`Console`]) as this mod's menu, opened and closed with `key`
     /// (rebindable as `[keys] menu = "..."`). A mod has one menu, so a mod with its own menu can't
     /// also have the console; any mod's commands show in whichever mod's console is open.
-    pub fn console(&mut self, key: impl Into<viper_rt::keys::Chord>) -> &mut Self {
+    pub fn console(&mut self, key: impl Into<viper_rt::keys::Binding>) -> &mut Self {
         self.menu(key, Console::new())
     }
 }

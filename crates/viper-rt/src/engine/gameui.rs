@@ -29,8 +29,27 @@ pub fn show_text_for(text: &str, ms: u32) -> bool {
         return false;
     }
     let s = c_text(text, 250);
-    game_fn!(g::UI_SHOW_TEXT_TIMED, fn(usize, f32, *const u8))(queue, ms as f32, s.as_ptr());
+    game_fn!(g::UI_SHOW_TEXT_TIMED, fn(usize, f32, *const u8))(queue, help_secs(ms), s.as_ptr());
     true
+}
+
+/// The duration [`g::UI_SHOW_TEXT_TIMED`] takes: seconds (checked in game 2026-11-30: 3 stayed up
+/// about 3 s; 4000, passed as milliseconds before, kept the text up for over an hour and every
+/// later hint and message queued behind it).
+fn help_secs(ms: u32) -> f32 {
+    ms as f32 / 1000.0
+}
+
+#[cfg(test)]
+mod help_tests {
+    use super::help_secs;
+
+    #[test]
+    fn help_text_duration_is_passed_in_seconds() {
+        assert_eq!(help_secs(4000), 4.0);
+        assert_eq!(help_secs(500), 0.5);
+        assert_eq!(help_secs(3_600_000), 3600.0);
+    }
 }
 
 /// Takes down the hint text (every message shown through [`show_text_for`] or `show_text`).
@@ -132,8 +151,15 @@ pub fn show_subtitle(text: &str, ms: u32) -> Option<u32> {
         0,
         subtitle::STYLE,
     );
-    // The manager copies the record and frees the record's own string.
-    Some(game_fn!(g::SUBTITLE_ADD, fn(usize, *mut u8, u8) -> u32)(mgr, rec.ptr(), 0))
+    // No speaker entity: mode 1, the one the manager draws without live speaker handles.
+    rec.put(subtitle::MODE, subtitle::MODE_SHOWN);
+    // And flag it as a line without speakers (or the manager drops it before drawing) and
+    // without a position (or, with Subtitles "On", its audibility is taken from the camera's
+    // distance to the world origin and comes out 0: never drawn; BUG-16).
+    rec.put(subtitle::FLAGS, subtitle::FLAG_NO_SPEAKER | subtitle::FLAG_NO_POSITION);
+    // The manager copies the record and frees the record's own string. The game's dialogue
+    // passes `true` (clears the record's +0x5C flag first).
+    Some(game_fn!(g::SUBTITLE_ADD, fn(usize, *mut u8, u8) -> u32)(mgr, rec.ptr(), 1))
 }
 
 /// Takes a subtitle down before its time is up.

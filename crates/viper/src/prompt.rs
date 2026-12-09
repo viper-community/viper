@@ -63,7 +63,7 @@ impl Prompt {
                 Some((row == OK_ROW).then(|| self.text.clone()))
             }
             Event::Closed => Some(None),
-            Event::Toggled { .. } => None,
+            Event::Toggled { .. } | Event::Moved { .. } | Event::Side { .. } | Event::Left { .. } => None,
         }
     }
 
@@ -85,6 +85,11 @@ fn rows(text: &str) -> alloc::vec::Vec<Row> {
 }
 
 impl Game<'_> {
+    /// Opens the mod's menu, as its key does. Does nothing while it is open.
+    pub fn open_menu(&self) {
+        self.state.borrow_mut().menu_request = true;
+    }
+
     /// Asks the player for a line of text (at most 40 characters), shown as a menu page titled
     /// `title` with `initial` typed in. `done` gets the text (`None` if cancelled) on a later call.
     /// Fails with [`Error::Busy`] while another prompt of this mod is waiting or open.

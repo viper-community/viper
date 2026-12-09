@@ -1799,13 +1799,48 @@ site!(
     WANTED_SET_MAX_LEVEL, 0x0582_F080, [0x56 0x57 0x48 0x83 0xec 0x28 0x89 0x0d 0x40 0x16 0x7f 0x04 0x83 0xf9 0x06 0x7c 0x13 0x8b 0x0d 0x25 0x5c 0x61 0x04 0x89]);
 /// `g_WantedMaxLevel` (i32, default [`WANTED_MAX_LEVEL`]).
 pub const WANTED_MAX_LEVEL_GLOBAL: u32 = 0x0A02_06CC;
+/// `g_WantedMaxPoints` (i32): point ceiling matching [`WANTED_MAX_LEVEL_GLOBAL`].
+pub const WANTED_MAX_POINTS_GLOBAL: u32 = 0x0A02_06C8;
+site!(
+    /// `int Wanted_GetMaxPoints(void)`: `mov eax, [rip+X]; ret` (7 bytes, 16-aligned, `int3`
+    /// padded), X = [`WANTED_MAX_POINTS_GLOBAL`]. Called by `Wanted_SetPoints` (`0x01AB_E650`),
+    /// `Incident_SetPoints` (`0x0595_D3A0`), `Wanted_Update` (`0x009A_F380`), and
+    /// `Incident_Update` (`0x00F4_A270`) to clamp all wanted and APB/incident points.
+    WANTED_GET_MAX_POINTS, 0x009A_F480, [0x8b 0x05 0x42 0x12 0x67 0x09 0xc3 0xcc]);
+site!(
+    /// `int Wanted_GetMaxLevel(void)`: `mov eax, [rip+X]; ret` (7 bytes, 16-aligned, `int3`
+    /// padded), X = [`WANTED_MAX_LEVEL_GLOBAL`]. Called by `Wanted_IsEnabled` (`0x00E6_B190`),
+    /// `Wanted_SetLevelForPed`, and `GET_MAX_WANTED_LEVEL`.
+    WANTED_GET_MAX_LEVEL, 0x00E6_B1B0, [0x8b 0x05 0x16 0x55 0x1b 0x09 0xc3 0xcc]);
 site!(
     /// `Wanted_RecomputeLevel`: pins the points (+0x5F28) and level ([`WANTED_CURRENT_LEVEL`]) offsets.
     WANTED_LEVEL_READ, 0x009B_1440, [0x56 0x57 0x53 0x48 0x83 0xec 0x20 0x48 0x89 0xce 0x8b 0x89 0x28 0x5f 0x00 0x00 0x89 0xd7 0x8b 0x9e 0x2c 0x5f 0x00 0x00]);
 site!(
-    /// `Wanted_IgnoresCrimes`: pins [`WANTED_FLAGS`] bit [`WANTED_IGNORE_CRIMES`] (`mov eax, [rcx+0x14];
-    /// and eax, 0x20`).
+    /// `Wanted_IgnoresCrimes(CWantedComp*, int crimeFlags)`: pins [`WANTED_FLAGS`] bit
+    /// [`WANTED_IGNORE_CRIMES`] (`mov eax, [rcx+0x14]; and eax, 0x20`). Note that `edx != 0`
+    /// bypasses the flag at entry (`test edx, edx; jne return_0`), while `+0x21` (`0x000E_A561`)
+    /// is the `mov al, 1; jmp ret` epilogue.
     WANTED_IGNORE_READ, 0x000E_A540, [0x85 0xd2 0x75 0x19 0x8b 0x41 0x14 0x83 0xe0 0x20 0x0b 0x81 0x38 0x5f 0x00 0x00 0x75 0x0f 0x83 0xb9 0x40 0x5f 0x00 0x00]);
+site!(
+    /// `void SetEveryoneIgnoreGlobal(bool toggle)`: writes `g_bEveryoneIgnoresPlayer`
+    /// (`0x09E4_0A60`), OR'd into AI perception / target evaluation (`0x00D1_2CE6`, `0x0123_5CC5`).
+    SET_EVERYONE_IGNORE_GLOBAL, 0x0067_1020, [0x88 0x0d 0x3a 0xfa 0x7c 0x09 0xc3]);
+/// Persistent AI ignore flags (`u32`) in `CWantedComp + 0x10` (not cleared per-frame).
+pub const WANTED_PERSISTENT_FLAGS: usize = 0x10;
+/// Ignore non-hating peds (`relationship != Hate`) — also catches combat-attribute `0x24` guards.
+pub const WANTED_IGNORE_NON_HATING: u32 = 1 << 18;
+pub const WANTED_IGNORE_ALL_ALT: u32 = 1 << 19;
+/// `SET_EVERYONE_IGNORE_PLAYER` persistent bit (`0x0010_0000`).
+pub const WANTED_IGNORE_EVERYONE: u32 = 1 << 20;
+pub const WANTED_IGNORE_UNTARGETED: u32 = 1 << 21;
+/// Ignore ambient / non-mission peds (`0x0800_0000`).
+pub const WANTED_IGNORE_AMBIENT: u32 = 1 << 27;
+/// Combined persistent ignore-everyone bitmask (`0x083C_0000`).
+pub const WANTED_IGNORE_EVERYONE_MASK: u32 = WANTED_IGNORE_NON_HATING
+    | WANTED_IGNORE_ALL_ALT
+    | WANTED_IGNORE_EVERYONE
+    | WANTED_IGNORE_UNTARGETED
+    | WANTED_IGNORE_AMBIENT;
 /// Current wanted level (i32, 0..=[`WANTED_MAX_LEVEL`]) in the wanted component.
 pub const WANTED_CURRENT_LEVEL: usize = 0x5F2C;
 /// Wanted flags (u32). With [`WANTED_IGNORE_CRIMES`] set, crimes add no wanted points: police
@@ -3637,8 +3672,11 @@ pub const SUPPORTED: Build = Build {
         WANTED_CLEAR_FOR_PLAYER,
         WANTED_SET_LEVEL,
         WANTED_SET_MAX_LEVEL,
+        WANTED_GET_MAX_POINTS,
+        WANTED_GET_MAX_LEVEL,
         WANTED_LEVEL_READ,
         WANTED_IGNORE_READ,
+        SET_EVERYONE_IGNORE_GLOBAL,
         CHEAT_SPAWN_VEHICLE,
         ANIM_SCENE_MANAGER_READ,
         ANIM_SCENE_MANAGER_LOCK_READ,

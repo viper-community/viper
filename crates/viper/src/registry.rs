@@ -5,7 +5,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use viper_rt::config::{self, Config, SECTION_KEYS, SECTION_MOD};
-use viper_rt::keys::{parse_binding, Chord, Hotkeys};
+use viper_rt::keys::{parse_bindings, Binding, Chord, Hotkeys};
 
 use crate::menu::MenuHandler;
 use crate::{Game, Result};
@@ -14,7 +14,7 @@ pub(crate) type ActionFn = Box<dyn FnMut(&Game<'_>) -> Result<()>>;
 
 pub(crate) struct Action {
     pub(crate) name: String,
-    pub(crate) default: Option<Chord>,
+    pub(crate) default: Vec<Chord>,
     pub(crate) run: ActionFn,
 }
 
@@ -40,13 +40,15 @@ pub struct Mod {
     /// Run when this copy of the mod is stopped for a rebuilt one (hot reload).
     pub(crate) on_unload: Vec<StartFn>,
     pub(crate) actions: Vec<Action>,
-    /// The mod's menu: the index of its open/close action, and the handler.
-    pub(crate) menu: Option<(usize, Box<dyn MenuHandler>)>,
+    /// The mod's menus: the index of each one's open/close action, and its handler.
+    pub(crate) menus: Vec<(usize, Box<dyn MenuHandler>)>,
     config: Config,
     pub(crate) problems: Vec<String>,
     pub(crate) handlers: crate::events::Handlers,
     pub(crate) exports: Vec<crate::events::Export>,
     pub(crate) zones: Vec<(String, crate::events::Zone)>,
+    /// Context button prompts: `(action index, prompt)`.
+    pub(crate) prompts: Vec<(usize, crate::button_prompt::ButtonPrompt)>,
 }
 
 impl Mod {
@@ -56,12 +58,13 @@ impl Mod {
             on_start: Vec::new(),
             on_unload: Vec::new(),
             actions: Vec::new(),
-            menu: None,
+            menus: Vec::new(),
             config,
             problems: Vec::new(),
             handlers: Default::default(),
             exports: Vec::new(),
             zones: Vec::new(),
+            prompts: Vec::new(),
         }
     }
 
@@ -69,43 +72,87 @@ impl Mod {
     ///
     /// `name` identifies the action in the log and in the config file, where `[keys] name = "..."`
     /// rebinds it (or `"none"` unbinds it). Use lower-case letters, digits and `_`. `key` is the
-    /// default binding: a [`Key`](crate::Key) or a [`Chord`] such as `Chord::new(Key::F5).ctrl()`.
+    /// default binding: [`Key::None`](crate::Key::None) (recommended for simple/optional actions),
+    /// a [`Key`](crate::Key), a [`Chord`] such as `Chord::new(Key::F5).ctrl()`, or multiple keys
+    /// such as `[Key::F4, Key::M]`.
     ///
     /// An action returning an error has it logged; [`Error::ModelStreaming`](crate::Error) makes
     /// VIper run the action again shortly.
-    pub fn action<F>(&mut self, name: &str, key: impl Into<Chord>, run: F) -> &mut Self
+    pub fn action<F>(&mut self, name: &str, key: impl Into<Binding>, run: F) -> &mut Self
     where
         F: FnMut(&Game<'_>) -> Result<()> + 'static,
     {
-        self.add(name, Some(key.into()), Box::new(run))
+        self.add(name, key.into().into_chords(), Box::new(run))
+    }
+
+    /// Registers the mod's menu under the standardized `"menu"` action with **no** hardcoded
+    /// default hotkey.
+    ///
+    /// This is the recommended API for mod menus: do not hardcode an `F#` key in your mod.
+    /// The VIper Launcher automatically assigns the next free `F5`–`F12` key in the mod's config
+    /// and lets players view or rebind every mod's menu button in the **Key Bindings** tab
+    /// (`F4` / `M` is reserved for the Default Mod trainer).
+    pub fn mod_menu(&mut self, handler: impl MenuHandler + 'static) -> &mut Self {
+        let name = match self.menus.len() {
+            0 => "menu".to_string(),
+            n => alloc::format!("menu_{}", n + 1),
+        };
+        self.named_menu(&name, Binding::unbound(), handler)
     }
 
     /// Registers the mod's menu, opened and closed with `key` (rebindable as `[keys] menu = "..."`).
     /// While it is open, the player's key presses go to the menu (arrows or numpad to move, Enter
     /// to select, Backspace or Escape to go back, letters and digits to search) and no hotkey
-    /// action runs. One menu per mod.
-    pub fn menu(&mut self, key: impl Into<Chord>, handler: impl MenuHandler + 'static) -> &mut Self {
-        if self.menu.is_some() {
-            self.problems.push("a second menu was registered; keeping the first".to_string());
-            return self;
-        }
+    /// action runs. A mod (or a bundle of mods) may register several menus: the first one's action
+    /// is `menu`, later ones are `menu_2`, `menu_3`, ... (or name them with [`Mod::named_menu`]).
+    /// One menu is open at a time.
+    ///
+    /// For new mods, prefer [`Mod::mod_menu`] so the launcher assigns a non-conflicting `F#` key
+    /// automatically in **Key Bindings**.
+    pub fn menu(&mut self, key: impl Into<Binding>, handler: impl MenuHandler + 'static) -> &mut Self {
+        let name = match self.menus.len() {
+            0 => "menu".to_string(),
+            n => alloc::format!("menu_{}", n + 1),
+        };
+        self.named_menu(&name, key, handler)
+    }
+
+    /// Registers a menu whose open/close action is called `name` (rebindable as
+    /// `[keys] <name> = "..."`); otherwise as [`Mod::menu`].
+    pub fn named_menu(&mut self, name: &str, key: impl Into<Binding>, handler: impl MenuHandler + 'static) -> &mut Self {
         let before = self.actions.len();
-        self.add("menu", Some(key.into()), Box::new(|_| Ok(())));
+        self.add(name, key.into().into_chords(), Box::new(|_| Ok(())));
         if self.actions.len() > before {
-            self.menu = Some((before, Box::new(handler)));
+            self.menus.push((before, Box::new(handler)));
         }
         self
     }
 
-    /// Registers an action with no default hotkey; bind it in the config file.
+    /// Registers a context button prompt ([`crate::button_prompt`]): an action that runs when the
+    /// player presses the prompt's controller button or keyboard key while the mod shows the prompt
+    /// with [`Game::offer_prompt`](crate::Game::offer_prompt), and never otherwise. The keyboard key
+    /// is rebindable like any action's (`[keys] <name> = "..."`; `"none"` leaves only the button).
+    pub fn button_prompt<F>(&mut self, prompt: crate::button_prompt::ButtonPrompt, run: F) -> &mut Self
+    where
+        F: FnMut(&Game<'_>) -> Result<()> + 'static,
+    {
+        let before = self.actions.len();
+        self.add(&prompt.name.clone(), alloc::vec![Chord::new(prompt.key)], Box::new(run));
+        if self.actions.len() > before {
+            self.prompts.push((before, prompt));
+        }
+        self
+    }
+
+    /// Registers an action with no default hotkey; bind it in the config file or Key Bindings.
     pub fn unbound_action<F>(&mut self, name: &str, run: F) -> &mut Self
     where
         F: FnMut(&Game<'_>) -> Result<()> + 'static,
     {
-        self.add(name, None, Box::new(run))
+        self.add(name, Vec::new(), Box::new(run))
     }
 
-    fn add(&mut self, name: &str, default: Option<Chord>, run: ActionFn) -> &mut Self {
+    fn add(&mut self, name: &str, default: Vec<Chord>, run: ActionFn) -> &mut Self {
         let valid = !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
         if !valid {
             self.problems.push(alloc::format!(
@@ -208,17 +255,17 @@ impl Mod {
         let mut bad = Vec::new();
         let overrides = self.config.section(SECTION_KEYS);
         for a in &self.actions {
-            let chord = match overrides.iter().find(|(k, _)| *k == a.name) {
-                Some((_, v)) => match parse_binding(v) {
+            let chords = match overrides.iter().find(|(k, _)| *k == a.name) {
+                Some((_, v)) => match parse_bindings(v) {
                     Ok(c) => c,
                     Err(e) => {
                         bad.push(alloc::format!("`keys.{}` = {v}: {e}; keeping the default", a.name));
-                        a.default
+                        a.default.clone()
                     }
                 },
-                None => a.default,
+                None => a.default.clone(),
             };
-            hk.add(chord);
+            hk.add_many(chords);
         }
         for (k, _) in overrides.iter().filter(|_| strict) {
             if !self.actions.iter().any(|a| a.name == *k) {
@@ -312,6 +359,29 @@ mod tests {
         assert!(m.problems.is_empty());
     }
 
+    struct M;
+    impl MenuHandler for M {
+        fn open(&mut self, _: &Game<'_>) -> crate::Result<crate::menu::Page> {
+            Err(crate::Error::NotFound)
+        }
+        fn event(&mut self, _: &Game<'_>, _: &mut crate::menu::Menu, _: crate::menu::Event) -> crate::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn several_menus_coexist() {
+        let mut m = with_config("[keys]\nmenu_2 = F6\n");
+        m.menu(Key::F4, M).menu(Key::F5, M).named_menu("mp_menu", Key::F7, M).named_menu("menu", Key::F8, M);
+        assert_eq!(m.menus.len(), 3, "the duplicate name is refused");
+        assert_eq!(m.problems.len(), 1, "{:?}", m.problems);
+        let names: Vec<&str> = m.menus.iter().map(|(i, _)| m.actions[*i].name.as_str()).collect();
+        assert_eq!(names, ["menu", "menu_2", "mp_menu"]);
+        let (hk, bad) = m.bindings(true);
+        assert!(bad.is_empty(), "{bad:?}");
+        assert_eq!(hk.binding(1), Some(Key::F6.into()), "menu_2 rebound");
+    }
+
     #[test]
     fn mod_settings() {
         let mut m = with_config("[mod]\nvehicle = 0x10\nflag = yes\nbroken = zz\n");
@@ -321,5 +391,31 @@ mod tests {
         assert_eq!(m.setting_u64("broken"), None);
         assert_eq!(m.setting("missing"), None);
         assert_eq!(m.problems.len(), 1);
+    }
+
+    #[test]
+    fn mod_menu_key_none_and_multi_key_bindings() {
+        let mut m = with_config("");
+        m.mod_menu(M)
+            .action("quick", Key::None, |_| Ok(()));
+        let (hk, bad) = m.bindings(true);
+        assert!(bad.is_empty(), "{bad:?}");
+        assert_eq!(m.menus.len(), 1);
+        assert_eq!(m.actions[0].name, "menu");
+        assert!(hk.bindings(0).is_empty(), "mod_menu is unbound by default");
+        assert!(hk.bindings(1).is_empty(), "Key::None is unbound by default");
+
+        let mut m2 = with_config("[keys]\nmenu = \"F5\"\n");
+        m2.mod_menu(M);
+        let (hk2, bad2) = m2.bindings(true);
+        assert!(bad2.is_empty(), "{bad2:?}");
+        assert_eq!(hk2.bindings(0), &[Chord::new(Key::F5)]);
+
+        let mut trainer = with_config("");
+        trainer.menu([Key::F4, Key::M], M);
+        let (mut hk3, bad3) = trainer.bindings(true);
+        assert!(bad3.is_empty(), "{bad3:?}");
+        assert_eq!(hk3.bindings(0), &[Chord::new(Key::F4), Chord::new(Key::M)]);
+        assert_eq!(hk3.poll(&Down(&[Key::M])), vec![0]);
     }
 }

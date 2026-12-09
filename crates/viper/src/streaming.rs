@@ -100,7 +100,7 @@ impl Models {
     }
 
     /// Drops the request for `hash`, if VIper holds one. `only_auto` keeps a mod's own request.
-    fn release(&mut self, hash: u64, only_auto: bool) -> bool {
+    pub(crate) fn release(&mut self, hash: u64, only_auto: bool) -> bool {
         let Some(i) = self.holds.iter().position(|h| h.hash == hash && !(only_auto && h.explicit)) else {
             return false;
         };
@@ -255,7 +255,12 @@ impl Game<'_> {
     /// For spawns: `Ok(())` once the model of `info` is loaded; otherwise requests it (held until
     /// the spawn happens) and returns [`Error::ModelStreaming`], which makes VIper retry the action.
     pub(crate) fn ensure_loaded(&self, model: Model, info: engine::ModelInfo) -> Result<()> {
-        if engine::model_loaded(info.id) {
+        let held_word = self.state.borrow_mut().models.find(model.hash()).map(|h| h.word);
+        let ready = match held_word {
+            Some(word) => engine::model_request_loaded(word) && engine::model_loaded(info.id),
+            None => engine::model_loaded(info.id),
+        };
+        if ready {
             return Ok(());
         }
         self.state.borrow_mut().models.hold(model, info.id, false, self.now)?;
