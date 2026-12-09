@@ -7,7 +7,23 @@ KEY="${VIPER_SSH_KEY:-$HOME/.ssh/viper_flokinet}"
 RUN="cd ~/viper-hosting && ~/nodevenv/viper-hosting/24/bin/node --no-warnings kv-cli.mjs"
 q() { printf '%q' "$1"; }
 case "${1:-}" in
-  put) ssh -i "$KEY" -o BatchMode=yes "$HOST" "$RUN put $(q "$2")" < "$3" ;;
+  put)
+    key_norm="${2#/}"
+    case "$key_norm" in
+      mods.json|store-v1.toml|store-v1.toml.sig|releases/latest/store-v1.toml|releases/latest/store-v1.toml.sig)
+        if [ "${VIPER_SIGNED_PUBLISH:-0}" != "1" ]; then
+          cat >&2 <<EOF
+ERROR: direct 'hosting/kv.sh put $2' is blocked to prevent unsigned/drifted catalog writes.
+  - To publish or update a mod (official or community): ./scripts/publish-mod.sh --id <id> --version <ver> --dll <path> ...
+  - To regenerate & sign store-v1.toml (+ .sig):       ./scripts/publish-store-index.sh
+(Only those scripts may write '$key_norm' with VIPER_SIGNED_PUBLISH=1.)
+EOF
+          exit 1
+        fi
+        ;;
+    esac
+    ssh -i "$KEY" -o BatchMode=yes "$HOST" "$RUN put $(q "$2")" < "$3"
+    ;;
   get) if [ -n "${3:-}" ]; then ssh -i "$KEY" -o BatchMode=yes "$HOST" "$RUN get $(q "$2")" > "$3"; else ssh -i "$KEY" -o BatchMode=yes "$HOST" "$RUN get $(q "$2")"; fi ;;
   delete) ssh -i "$KEY" -o BatchMode=yes "$HOST" "$RUN delete $(q "$2")" ;;
   list) ssh -i "$KEY" -o BatchMode=yes "$HOST" "$RUN list $(q "${2:-}")" ;;
