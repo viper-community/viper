@@ -11,6 +11,10 @@
 //! viper-release verify <file>...                checks <file>.sig against the built-in public keys
 //! ```
 //!
+//! Update manifests take only the release keys (`keys/update.pub`). Store indexes also take the
+//! store-only keys (`keys/store.pub`, held by the marketplace server); `sign` refuses to sign an
+//! update manifest with a store-only key.
+//!
 //! The secret key is read only from the `VIPER_SIGNING_KEY` environment variable (64 hex digits;
 //! several, comma-separated, to sign with each while rotating keys), so it never has to sit in a
 //! file. Documents expire ([`DEFAULT_EXPIRY_DAYS`] unless `--expires-days` says otherwise) so an
@@ -19,7 +23,7 @@
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use serde::Deserialize;
 use viper_patch::signed::{
     self, hex, sha256_hex, unhex, FileEntry, StoreIndex, StoreMod, UpdateManifest, KIND_STORE, KIND_UPDATE, PLATFORM,
@@ -39,6 +43,8 @@ viper-release: sign VIper updates and the mod store index
   viper-release store-index --source FILE --tag TAG --out FILE [--expires-days N]
   viper-release renew [--expires-days N] FILE...  move a document's expiry to N days from now
   viper-release sign FILE...                    sign with the key(s) in $VIPER_SIGNING_KEY
+                                                (a store-only key from keys/store.pub signs only
+                                                store indexes)
   viper-release verify FILE...                  check FILE.sig with the built-in public keys
 ";
 
@@ -114,20 +120,54 @@ fn keygen(args: &[String]) {
     );
 }
 
+/// The `kind` a document names, if it is TOML with one.
+fn doc_kind(doc: &[u8]) -> Option<String> {
+    let v = toml::from_str::<toml::Value>(std::str::from_utf8(doc).ok()?).ok()?;
+    v.get("kind").and_then(|k| k.as_str()).map(str::to_string)
+}
+
+/// The public keys installed copies accept for a document of `kind`.
+fn trusted_keys(kind: Option<&str>) -> Vec<VerifyingKey> {
+    match kind {
+        Some(KIND_STORE) => signed::store_keys(),
+        _ => signed::release_keys(),
+    }
+}
+
+/// Checks that every key may sign a document of `kind`: release keys sign anything, store-only
+/// keys sign store indexes only.
+fn check_signing_keys(keys: &[SigningKey], kind: Option<&str>) -> Result<(), String> {
+    let release = signed::release_keys();
+    let store_only = signed::store_only_keys();
+    for k in keys {
+        let public = k.verifying_key();
+        if release.contains(&public) {
+            continue;
+        }
+        if store_only.contains(&public) {
+            if kind == Some(KIND_STORE) {
+                continue;
+            }
+            return Err("VIPER_SIGNING_KEY holds the store-only key (keys/store.pub): it signs store indexes only, \
+                        never an update manifest; use a release key"
+                .into());
+        }
+        return Err("VIPER_SIGNING_KEY holds a key that is in neither keys/update.pub nor keys/store.pub, \
+                    which installed copies trust"
+            .into());
+    }
+    Ok(())
+}
+
 fn signing_keys() -> Vec<SigningKey> {
     let text = std::env::var("VIPER_SIGNING_KEY").unwrap_or_else(|_| fail("VIPER_SIGNING_KEY is not set"));
-    let trusted = signed::release_keys();
     text.split(',')
         .map(|t| {
             let seed: [u8; 32] = unhex(t)
                 .ok()
                 .and_then(|b| b.try_into().ok())
                 .unwrap_or_else(|| fail("VIPER_SIGNING_KEY must be 64 hex digits (several: comma-separated)"));
-            let key = SigningKey::from_bytes(&seed);
-            if !trusted.contains(&key.verifying_key()) {
-                fail("VIPER_SIGNING_KEY holds a key that is not in keys/update.pub, which installed copies trust");
-            }
-            key
+            SigningKey::from_bytes(&seed)
         })
         .collect()
 }
@@ -174,6 +214,7 @@ fn sig_path(f: &Path) -> PathBuf {
 fn sign(f: &Path) {
     let keys = signing_keys();
     let doc = std::fs::read(f).unwrap_or_else(|e| fail(format!("cannot read {}: {e}", f.display())));
+    check_signing_keys(&keys, doc_kind(&doc).as_deref()).unwrap_or_else(|e| fail(format!("{}: {e}", f.display())));
     let sig: String = keys.iter().map(|k| format!("{}\n", hex(&k.sign(&doc).to_bytes()))).collect();
     // Check it the way viper-patch will, including the document's own rules.
     let parsed = match toml::from_str::<toml::Value>(std::str::from_utf8(&doc).unwrap_or("")) {
@@ -182,7 +223,7 @@ fn sign(f: &Path) {
     };
     let checked = match parsed.as_deref() {
         Some(KIND_UPDATE) => signed::parse_update(&doc, sig.as_bytes(), &signed::release_keys(), signed::now()).map(|_| ()),
-        Some(KIND_STORE) => signed::parse_store(&doc, sig.as_bytes(), &signed::release_keys(), signed::now()).map(|_| ()),
+        Some(KIND_STORE) => signed::parse_store(&doc, sig.as_bytes(), &signed::store_keys(), signed::now()).map(|_| ()),
         _ => Err(format!("{} is neither an update manifest nor a store index", f.display())),
     };
     checked.unwrap_or_else(|e| fail(format!("{}: {e}", f.display())));
@@ -193,7 +234,8 @@ fn sign(f: &Path) {
 fn verify(f: &Path) {
     let doc = std::fs::read(f).unwrap_or_else(|e| fail(format!("cannot read {}: {e}", f.display())));
     let sig = std::fs::read(sig_path(f)).unwrap_or_else(|e| fail(format!("cannot read the signature: {e}")));
-    signed::verify(&doc, &sig, &signed::release_keys()).unwrap_or_else(|e| fail(format!("{}: {e}", f.display())));
+    let keys = trusted_keys(doc_kind(&doc).as_deref());
+    signed::verify(&doc, &sig, &keys).unwrap_or_else(|e| fail(format!("{}: {e}", f.display())));
     println!("{}: good signature", f.display());
 }
 
@@ -421,4 +463,30 @@ fn write_toml<T: serde::Serialize>(out: &Path, v: &T) {
     let text = toml::to_string(v).unwrap_or_else(|e| fail(e));
     std::fs::write(out, text).unwrap_or_else(|e| fail(format!("cannot write {}: {e}", out.display())));
     eprintln!("wrote {}", out.display());
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    #[test]
+    fn store_only_keys_never_sign_update_manifests() {
+        // A key that is in neither list is refused for everything.
+        let stranger = SigningKey::from_bytes(&[3u8; 32]);
+        assert!(check_signing_keys(&[stranger.clone()], Some(KIND_STORE)).is_err());
+        assert!(check_signing_keys(&[stranger], Some(KIND_UPDATE)).is_err());
+        assert!(check_signing_keys(&[], Some(KIND_UPDATE)).is_ok());
+    }
+
+    #[test]
+    fn trusted_keys_by_kind() {
+        assert_eq!(trusted_keys(Some(KIND_UPDATE)), signed::release_keys());
+        assert_eq!(trusted_keys(None), signed::release_keys());
+        assert_eq!(trusted_keys(Some(KIND_STORE)), signed::store_keys());
+        for k in signed::store_only_keys() {
+            assert!(!trusted_keys(Some(KIND_UPDATE)).contains(&k));
+        }
+        assert_eq!(doc_kind(b"kind = \"viper-store\"\n").as_deref(), Some(KIND_STORE));
+        assert_eq!(doc_kind(b"not toml ["), None);
+    }
 }

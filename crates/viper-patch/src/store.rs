@@ -83,7 +83,7 @@ impl State {
 /// Downloads and checks the index, and records its serial.
 pub fn fetch_index(url: &str, state: &mut State, _log: fn(&str)) -> Result<StoreIndex, String> {
     let (doc, sig) = crate::fetch::get_signed(url, MAX_DOC, 1024)?;
-    accept_index(&doc, &sig, &signed::release_keys(), signed::now(), state)
+    accept_index(&doc, &sig, &signed::store_keys(), signed::now(), state)
 }
 
 /// Checks a downloaded index against `keys`, the time and the serial already seen.

@@ -5,6 +5,9 @@
 //! check them are built into `viper-patch` from `keys/update.pub` (one per line, so the key can be
 //! rotated: a release trusting both the old and the new key is signed with the old one, everything
 //! after it with the new one); the private keys never enter the repository (`docs/releasing.md`).
+//! The store index may also be signed with a store-only key (`keys/store.pub`), which the
+//! marketplace server holds so it can publish mod updates; that key is never accepted for an update
+//! manifest, so a stolen store key can't ship a launcher.
 //!
 //! Against the usual attacks on update systems:
 //! * **Forged or changed documents**: the signature is checked over the raw bytes before anything
@@ -32,6 +35,8 @@ use sha2::{Digest, Sha256};
 
 /// The trusted release public keys, hex, one per line (`#` comments allowed): `keys/update.pub`.
 pub const PUBLIC_KEYS_TEXT: &str = include_str!("../../../keys/update.pub");
+/// The store-only public keys (same format): `keys/store.pub`. Trusted for `store-v1.toml` only.
+pub const STORE_KEYS_TEXT: &str = include_str!("../../../keys/store.pub");
 /// The document format this program reads. A format change is published under a new file name
 /// (`update-v2.toml`), while the old name keeps describing a release whose updater reads the new
 /// one, so every installed copy can still update itself.
@@ -87,9 +92,22 @@ pub fn parse_keys(text: &str) -> Result<Vec<VerifyingKey>, String> {
     Ok(keys)
 }
 
-/// The built-in trusted keys.
+/// The built-in trusted release keys: the only keys accepted for update manifests.
 pub fn release_keys() -> Vec<VerifyingKey> {
     parse_keys(PUBLIC_KEYS_TEXT).expect("keys/update.pub holds valid keys")
+}
+
+/// The store-only keys (`keys/store.pub`), without the release keys.
+pub fn store_only_keys() -> Vec<VerifyingKey> {
+    parse_keys(STORE_KEYS_TEXT).expect("keys/store.pub holds valid keys")
+}
+
+/// The keys accepted for a store index (and nothing else): the store-only keys plus the release
+/// keys, so indexes signed either way are good.
+pub fn store_keys() -> Vec<VerifyingKey> {
+    let mut keys = store_only_keys();
+    keys.extend(release_keys());
+    keys
 }
 
 /// Checks `sig_text` (a `.sig` file: hex signatures, one per line) over `doc`: at least one must be
@@ -514,6 +532,26 @@ size = 3
         assert!(parse_update(MANIFEST.as_bytes(), sigs.as_bytes(), &keys(), NOW).is_ok());
         assert!(parse_keys("# rotated 2026\n\n").is_err());
         assert_eq!(parse_keys(PUBLIC_KEYS_TEXT).unwrap().len(), release_keys().len());
+    }
+
+    #[test]
+    fn the_store_key_signs_store_indexes_only() {
+        let store = store_only_keys();
+        assert!(!store.is_empty());
+        for k in &store {
+            assert!(!release_keys().contains(k), "a store-only key must not be a release key");
+            assert!(store_keys().contains(k));
+        }
+        for k in release_keys() {
+            assert!(store_keys().contains(&k), "release keys still sign store indexes");
+        }
+        // With a store key standing in for the built-in one: good for the index, not for a manifest.
+        let store_only = vec![key().verifying_key()];
+        let release = vec![SigningKey::from_bytes(&[9u8; 32]).verifying_key()];
+        let mut for_store = store_only.clone();
+        for_store.extend(release.iter().copied());
+        assert!(parse_store(STORE.as_bytes(), sign(STORE).as_bytes(), &for_store, NOW).is_ok());
+        assert!(parse_update(MANIFEST.as_bytes(), sign(MANIFEST).as_bytes(), &release, NOW).is_err());
     }
 
     #[test]

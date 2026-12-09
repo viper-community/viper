@@ -177,3 +177,16 @@ with the old updater get to the new one through it.
 
 If a private key is ever exposed, do this at once and say so in the release notes: until a player
 has a release without the exposed key, whoever has it can sign updates for that player.
+
+## The store-only key
+
+`keys/store.pub` holds a second kind of key that signs **only** `store-v1.toml`. The marketplace
+server holds its private half so it can publish mod releases built and attested by GitHub Actions
+(see `docs/mod-repos.md`) without the release key. `viper-patch` accepts store-only keys for store
+indexes and never for an update manifest, and `viper-release sign` refuses to sign an update
+manifest with one. A leaked store key can therefore list mods (each still checked against its
+SHA-256), but never ship a launcher; rotate it like the release key, with a launcher release.
+
+A `.sig` file may hold several lines, and a document passes when any line is good. While older
+launchers (built before `keys/store.pub` existed) are still around, each store index carries a
+store-key line and a release-key line, the second added on the maintainer's machine.
