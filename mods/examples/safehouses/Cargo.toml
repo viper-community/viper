@@ -1,7 +1,7 @@
 [package]
 name = "viper-safehouses"
-description = "Use any safehouse, motel or enterable house as your own: claim it, sleep and save there, keep a car on the driveway."
-version = "0.1.0"
+description = "Use any safehouse, motel, enterable house, or Ch.4 Hotel Suite 701 as your own: sleep & save, wardrobe, heal/refill, NPC clearing, elevator/door warps, and driveway cars."
+version = "0.2.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false

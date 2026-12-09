@@ -1,0 +1,27 @@
+[package]
+name = "viper-vehicle-tracker-remover"
+description = "1-click strip anti-theft trackers, immobilizers, alarms, locks, and stolen flags, register any vehicle as your protagonist's Personal Vehicle, with Auto-Strip on Enter and an F10 menu."
+version = "0.2.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[lib]
+name = "viper_vehicle_tracker_remover"
+crate-type = ["cdylib"]
+
+[dependencies]
+viper = { path = "../../../crates/viper" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = false
+strip = true

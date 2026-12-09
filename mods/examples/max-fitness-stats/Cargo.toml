@@ -1,0 +1,28 @@
+[package]
+name = "viper-max-fitness-stats"
+description = "Max Fitness Stats: 1-click max all physical stats, individual Strength/Cardio/Agility/Lung/Shooting/Stealth/Flying/Driving sliders, and Infinite Focus / Special Ability lock."
+version = "0.2.2"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[lib]
+name = "viper_max_fitness_stats"
+crate-type = ["cdylib"]
+
+[dependencies]
+viper = { path = "../../../crates/viper" }
+viper-rt = { path = "../../../crates/viper-rt" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = false
+strip = true
