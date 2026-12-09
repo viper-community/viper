@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 use viper_rt::command::{self as raw, Args};
 use viper_rt::layout::game as cmd;
 
-use crate::{Error, Game, Ped, Result, ScriptHandle};
+use crate::{Error, Game, Model, Ped, Result, ScriptHandle};
 
 /// How long [`Outfit::apply`] waits for the game to stream the items in.
 pub const APPLY_TIMEOUT_MS: u64 = 10_000;
@@ -219,5 +219,51 @@ impl Ped<'_> {
         // SAFETY: (Handle ped, u32 hash).
         unsafe { raw::call(&cmd::PED_STRIP_ITEM, &a, 0) };
         Ok(())
+    }
+}
+
+/// A streamed per-model outfit request (either a ped model's default outfit or one of its
+/// per-model dictionary assets). Unlike [`Outfit`], this does not consume a slot in the script
+/// outfit pool and can be applied to any number of peds once loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ModelOutfit {
+    id: [u64; 2],
+}
+
+impl ModelOutfit {
+    /// Starts streaming `model`'s default outfit.
+    pub fn default_for(_: &Game<'_>, model: Model) -> Result<Self> {
+        // SAFETY: inside the hook.
+        let id = unsafe { viper_rt::engine::stream_ped_model_outfit(model.hash(), None) }
+            .ok_or(Error::Refused("model has no default outfit asset"))?;
+        Ok(Self { id })
+    }
+
+    /// Starts streaming one of `model`'s per-model dictionary outfit assets by 32-bit asset hash.
+    pub fn asset_for(_: &Game<'_>, model: Model, asset_hash: u32) -> Result<Self> {
+        // SAFETY: inside the hook.
+        let id = unsafe { viper_rt::engine::stream_ped_model_outfit(model.hash(), Some(asset_hash)) }
+            .ok_or(Error::Refused("model has no such outfit asset"))?;
+        Ok(Self { id })
+    }
+
+    /// Whether the outfit's assets have finished streaming in.
+    pub fn is_loaded(self) -> bool {
+        let mut a = Args::new();
+        a.u64(self.id[0]).u64(self.id[1]);
+        // SAFETY: (12-byte request id in two slots) -> bool.
+        unsafe { raw::call(&cmd::OUTFIT_REQUEST_IS_LOADED, &a, 1) }.bool()
+    }
+
+    /// Applies this loaded outfit immediately to `ped`. Returns `false` if the outfit is not
+    /// loaded yet or the game declined.
+    pub fn apply_now(self, ped: &Ped<'_>) -> Result<bool> {
+        if !self.is_loaded() {
+            return Ok(false);
+        }
+        let mut a = Args::new();
+        a.handle(ped_handle(ped)?).u64(self.id[0]).u64(self.id[1]).bool(false);
+        // SAFETY: (Handle ped, 12-byte request id in two slots, bool) -> bool.
+        Ok(unsafe { raw::call(&cmd::PED_APPLY_OUTFIT_REQUEST, &a, 1) }.bool())
     }
 }

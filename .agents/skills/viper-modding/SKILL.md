@@ -55,7 +55,7 @@ viper::register!(|m: &mut viper::Mod| {
 ```
 This outputs `dist/viper_my_mod.dll` and automatically strips local machine paths (`--remap-path-prefix`) and verifies none leaked.
 
-3. **Reference examples**: Browse `mods/examples/` (`trainer`, `character-swap`, `waypoint`, `photo-mode`, `bodyguard`, `world-editor`, `outfit-editor`, `spotify-radio`, `loadouts`, `billboard`, `console`, `teleports`, `filters`, `cutscene-skip`) and `docs/writing-a-mod.md`.
+3. **Reference examples**: Browse `mods/examples/` (`trainer`, `model-replacement`, `waypoint`, `photo-mode`, `bodyguard`, `world-editor`, `outfit-editor`, `spotify-radio`, `loadouts`, `billboard`, `console`, `teleports`, `filters`, `cutscene-skip`) and `docs/writing-a-mod.md`.
 
 ---
 
@@ -115,7 +115,7 @@ Every mod can define its own HTML configuration page that renders inside the VIp
   - `window.viperMod.save(tomlString)` — writes raw TOML directly to `mods/<stem>.toml`.
   - `window.viperMod.saveParsed(obj)` — serializes `{ section: { key: value } }` to TOML and saves to `mods/<stem>.toml`.
   - `window.viperMod.onConfig(callback)` — called whenever the config loads or updates.
-- **Styling**: Use a transparent background (`background: transparent; color: #f4f6fb;`) so the page blends seamlessly into the dark VIper launcher. See `mods/examples/character-swap/viper_character_swap.ui.html` and `mods/examples/trainer/viper_trainer.ui.html` for reference.
+- **Styling**: Use a transparent background (`background: transparent; color: #f4f6fb;`) so the page blends seamlessly into the dark VIper launcher. See `mods/examples/model-replacement/viper_model_replacement.ui.html` and `mods/examples/trainer/viper_trainer.ui.html` for reference.
 
 ---
 

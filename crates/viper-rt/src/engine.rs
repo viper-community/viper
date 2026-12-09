@@ -1068,6 +1068,55 @@ pub fn lookup_model(hash: u64) -> Option<ModelInfo> {
     Some(ModelInfo { id, kind })
 }
 
+/// The archetype (model info) pointer of a 64-bit model hash, or 0.
+pub fn archetype_ptr(hash: u64) -> usize {
+    let f = game_fn!(g::GET_ARCHETYPE_FROM_HASH, fn(u64, *mut u32, u8) -> usize);
+    let mut id = archetype::INVALID_MODEL_ID;
+    f(hash, &mut id, 0)
+}
+
+/// Finds the `u32` model-id slot for `hash` in the archetype map.
+///
+/// # Safety
+/// Must be called inside the hook on the game process.
+unsafe fn archetype_value_slot(hash: u64) -> Option<*mut u32> {
+    use g::archetype_map as am;
+    if hash == 0 {
+        return None;
+    }
+    let map = game_addr(g::ARCHETYPE_MAP);
+    let buckets = rd::<u32>(map + am::BUCKETS) as usize;
+    if buckets == 0 || buckets > 1 << 20 {
+        return None;
+    }
+    let b = (hash % buckets as u64) as usize;
+    let bucket = map + am::FIRST + am::BUCKET_SIZE * b;
+    let n = rd::<u32>(bucket + am::KEY_COUNT) as usize;
+    let keys = rd::<usize>(bucket + am::KEYS);
+    let values = rd::<usize>(bucket + am::VALUES);
+    if n == 0 || n > 1 << 16 || !plausible(keys) || !plausible(values) {
+        return None;
+    }
+    for k in 0..n {
+        if rd::<u64>(keys + 8 * k) == hash {
+            return Some((values + 4 * k) as *mut u32);
+        }
+    }
+    None
+}
+
+/// Writes `model_id` into `hash`'s slot in the archetype map, returning the previous model id.
+/// Every subsequent lookup of `hash` resolves to `model_id`.
+pub fn set_archetype_model_id(hash: u64, model_id: u32) -> Option<u32> {
+    // SAFETY: pointers and bounds are validated in `archetype_value_slot`.
+    unsafe {
+        let slot = archetype_value_slot(hash)?;
+        let prev = core::ptr::read_volatile(slot);
+        core::ptr::write_volatile(slot, model_id);
+        Some(prev)
+    }
+}
+
 /// Every model the game defines, as `(hash, kind)` (kind: [`archetype::MODEL_TYPE_MASK`] bits; ped
 /// and vehicle values are in [`archetype`]), whether or not it is loaded. Read from the game's own
 /// archetype map; each hash is checked through the game's lookup.
@@ -2191,6 +2240,47 @@ pub unsafe fn outfit_request(h: u32) -> bool {
     f(h, g::outfit::OWNER_SCRIPT, done.as_ptr(), failed.as_ptr())
 }
 
+/// Builds a per-model outfit reference (default outfit when `asset_hash` is `None`, or a specific
+/// per-model dictionary asset when `Some`) and starts streaming it. Returns the 12-byte outfit
+/// request handle packed into two `u64` script slots, or `None` if the model has no such outfit.
+///
+/// # Safety
+/// Inside the hook, in a verified game.
+pub unsafe fn stream_ped_model_outfit(model_hash: u64, asset_hash: Option<u32>) -> Option<[u64; 2]> {
+    let mut ref12 = [0u8; 16];
+    match asset_hash {
+        None => {
+            let f: extern "C" fn(*mut u8, u64, usize) =
+                core::mem::transmute(game_addr(g::PED_DEFAULT_OUTFIT_REF.rva));
+            f(ref12.as_mut_ptr(), model_hash, 0);
+        }
+        Some(h) => {
+            let f: extern "C" fn(*mut u8, u64, u32) =
+                core::mem::transmute(game_addr(g::PED_ASSET_OUTFIT_REF.rva));
+            f(ref12.as_mut_ptr(), model_hash, h);
+        }
+    }
+    let resolved_hash = u32::from_le_bytes([ref12[0], ref12[1], ref12[2], ref12[3]]);
+    if resolved_hash == 0 {
+        return None;
+    }
+
+    let mut req12 = [0u8; 16];
+    let z16 = [0u8; 16];
+    let z32a = [0u8; 32];
+    let z32b = [0u8; 32];
+    let stream: extern "C" fn(*mut u8, *const u8, u8, *const u8, *const u8, *const u8) =
+        core::mem::transmute(game_addr(g::OUTFIT_REF_STREAM.rva));
+    stream(req12.as_mut_ptr(), ref12.as_ptr(), 0x1d, z16.as_ptr(), z32a.as_ptr(), z32b.as_ptr());
+
+    let lo = u64::from_le_bytes(req12[0..8].try_into().unwrap());
+    let hi = u32::from_le_bytes(req12[8..12].try_into().unwrap()) as u64;
+    if lo == 0 && hi == 0 {
+        return None;
+    }
+    Some([lo, hi])
+}
+
 // --- Cutscenes (animated scenes) -----------------------------------------------------------------------
 
 /// One animated scene, as the scene manager holds it.
@@ -2478,6 +2568,17 @@ pub unsafe fn txd_set(dict: usize, index: usize, texture: usize) -> usize {
 pub fn txd_hold(slot: u32, hold: bool) {
     // SAFETY: the store's module id; the game's ref calls ignore bad slots.
     let module = unsafe { rd::<u32>(txd_store() + ts::MODULE) };
+    if hold {
+        game_fn!(g::STORE_ADD_REF, fn(u32, u32, u32))(module, slot, 2);
+    } else {
+        game_fn!(g::STORE_REMOVE_REF, fn(u32, u32, u32))(module, slot, 2);
+    }
+}
+
+/// Keeps a drawable-dictionary store slot loaded (`true`) or lets it go again.
+pub fn dwd_hold(slot: u32, hold: bool) {
+    // SAFETY: the store's module id (same store layout as the texture store).
+    let module = unsafe { rd::<u32>(game_addr(g::DWD_STORE) + ts::MODULE) };
     if hold {
         game_fn!(g::STORE_ADD_REF, fn(u32, u32, u32))(module, slot, 2);
     } else {

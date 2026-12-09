@@ -88,6 +88,9 @@ build_mod mods/examples/photo-mode
 build_mod mods/examples/outfit-editor
 # The runtime textures example.
 build_mod mods/examples/billboard
+# Model replacement and character swaps (in-game model swaps, forced outfits, Appearance Menu
+# presets, external .glb / .vrm meshes).
+build_mod mods/examples/model-replacement
 # The Spotify in-game radio mod.
 build_mod mods/examples/spotify-radio
 # First-person camera toggle, criminal profile selector, unlimited weapons, unlock map, native K&M.

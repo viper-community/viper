@@ -544,6 +544,32 @@ impl<'r> Game<'r> {
         let package = self.state.borrow().storage.package.clone();
         Ok(list(&package, &rel))
     }
+
+    /// Reads a text file from another mod's folder (`mods\<package>\<path>`), read only: for a mod
+    /// that uses what another one saved (e.g. its presets). `package` is that mod's package name
+    /// (one folder name, as in its `Cargo.toml`).
+    pub fn read_other_mod_text(&self, package: &str, path: &str) -> Result<String> {
+        let package = other_package(package)?;
+        let rel = clean_path(path)?;
+        read(&package, &rel).map(|b| String::from_utf8_lossy(&b).into_owned()).ok_or(Error::NotFound)
+    }
+
+    /// The files and folders in a folder of another mod's folder (`""` for the folder itself), read
+    /// only. Empty if it doesn't exist.
+    pub fn other_mod_files(&self, package: &str, dir: &str) -> Result<Vec<viper_rt::sys::DirEntry>> {
+        let package = other_package(package)?;
+        let rel = if dir.is_empty() { String::new() } else { clean_path(dir)? };
+        Ok(list(&package, &rel))
+    }
+}
+
+/// Another mod's package name: one plain folder name.
+fn other_package(package: &str) -> Result<String> {
+    let p = clean_path(package)?;
+    if p.contains('\\') {
+        return Err(Error::InvalidArgument("a mod's package name (one folder name)"));
+    }
+    Ok(p)
 }
 
 #[cfg(test)]

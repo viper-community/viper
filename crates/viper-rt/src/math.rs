@@ -128,6 +128,19 @@ pub fn look_direction(r: Rotation) -> Vec3 {
     Vec3::new(-libm::sinf(r.yaw) * c, libm::cosf(r.yaw) * c, libm::sinf(r.pitch))
 }
 
+/// Orthonormal `[right, forward, up]` rows for a [`Rotation`] (inverse of [`rotation_of`]).
+pub fn basis_of(r: Rotation) -> [Vec3; 3] {
+    let (sp, cp) = (libm::sinf(r.pitch), libm::cosf(r.pitch));
+    let (sy, cy) = (libm::sinf(r.yaw), libm::cosf(r.yaw));
+    let (sr, cr) = (libm::sinf(r.roll), libm::cosf(r.roll));
+    let fwd = Vec3::new(-sy * cp, cy * cp, sp);
+    let right0 = Vec3::new(cy, sy, 0.0);
+    let up0 = Vec3::new(sy * sp, -cy * sp, cp);
+    let right = right0 * cr - up0 * sr;
+    let up = right0 * sr + up0 * cr;
+    [right, fwd, up]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

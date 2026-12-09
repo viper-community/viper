@@ -39,6 +39,7 @@ extern crate alloc;
 
 pub mod appearance;
 pub mod audio;
+pub mod bone_rig;
 pub mod camera;
 pub mod catalog;
 pub mod commands;
@@ -48,9 +49,11 @@ mod cutscene;
 mod entity;
 mod error;
 pub mod events;
+pub mod facial;
 pub mod files;
 pub mod fire;
 mod game;
+pub mod glb;
 mod groups;
 pub mod hot;
 mod hud;
@@ -58,6 +61,9 @@ mod ids;
 pub mod interior;
 pub mod items;
 pub mod menu;
+pub mod native_mesh;
+pub mod native_vehicle;
+pub mod outfit_drawables;
 pub mod ped_state;
 mod player_ped;
 pub mod query;
@@ -65,9 +71,11 @@ pub mod profile;
 mod particles;
 mod prompt;
 mod registry;
+pub mod replace;
 mod runtime;
 pub mod scaleform;
 pub mod schedule;
+pub mod scene3d;
 pub mod scripts;
 pub mod stats;
 pub mod storage;
@@ -118,6 +126,29 @@ pub use world::{weather, Date, WeatherState};
 pub mod host {
     pub use viper_rt::sys::Mutex;
     pub use viper_rt::win32::*;
+}
+
+/// Debug switch for diagnostic logging and tools (off by default). A mod turns it on from its
+/// config (e.g. `debug = true`); `dlog!` lines and debug-only bookkeeping cost one relaxed load
+/// when it is off.
+pub mod debug {
+    use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    /// Whether debug logging/tools are on.
+    #[inline(always)]
+    pub fn enabled() -> bool {
+        ENABLED.load(Relaxed)
+    }
+    /// Turns debug logging/tools on or off.
+    pub fn set(on: bool) {
+        ENABLED.store(on, Relaxed);
+    }
+}
+
+/// Like [`log!`], but only when [`debug::enabled`] (the arguments are not evaluated otherwise).
+#[macro_export]
+macro_rules! dlog {
+    ($($t:tt)*) => { if $crate::debug::enabled() { $crate::log!($($t)*) } };
 }
 
 /// Writes a line to `viper.log` (`format!` syntax).

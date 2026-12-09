@@ -33,6 +33,8 @@ pub(crate) struct Models {
     assets: Vec<u32>,
     /// A streaming focus a mod set: until when, the state VIper wrote, and the state before.
     focus: Option<Focus>,
+    /// Redirected model hashes: `(from_hash, original_model_id)`.
+    redirects: Vec<(u64, u32)>,
 }
 
 struct Focus {
@@ -158,6 +160,96 @@ impl Game<'_> {
     /// uses it. `false` if VIper held no request for it.
     pub fn release_model(&self, model: Model) -> bool {
         self.state.borrow_mut().models.release(model.hash(), false)
+    }
+
+    /// Redirects lookups of `from` in the game's archetype map so they resolve to `to` instead.
+    ///
+    /// Both models must exist and have the same kind (for example, two ped models). After this
+    /// call, every future lookup, stream request, spawn, or scene that asks for `from` receives
+    /// `to`. Use [`Game::restore_model`] to undo the redirect.
+    pub fn redirect_model(&self, from: Model, to: Model) -> Result<()> {
+        if from == to {
+            return Ok(());
+        }
+        let from_info = self.model_id(from)?;
+        let to_info = self.model_id(to)?;
+        if from_info.kind != to_info.kind {
+            return Err(Error::InvalidArgument("models must have the same kind"));
+        }
+        let prev = engine::set_archetype_model_id(from.hash(), to_info.id)
+            .ok_or(Error::UnknownModel)?;
+        let mut st = self.state.borrow_mut();
+        if !st.models.redirects.iter().any(|&(h, _)| h == from.hash()) {
+            st.models.redirects.push((from.hash(), prev));
+        }
+        crate::log!("model redirect: {from} -> {to} (id {prev:#x} -> {:#x})", to_info.id);
+        Ok(())
+    }
+
+    /// Undoes a [`Game::redirect_model`] on `model`, restoring its original archetype entry.
+    /// Returns `false` if `model` was not redirected by this mod.
+    pub fn restore_model(&self, model: Model) -> bool {
+        let orig = {
+            let mut st = self.state.borrow_mut();
+            let Some(i) = st.models.redirects.iter().position(|&(h, _)| h == model.hash()) else {
+                return false;
+            };
+            st.models.redirects.swap_remove(i).1
+        };
+        let ok = engine::set_archetype_model_id(model.hash(), orig).is_some();
+        if ok {
+            crate::log!("model redirect restored: {model} (id {orig:#x})");
+        }
+        ok
+    }
+
+    /// Redirects every ped model in the game (except `to` and any model in `exclude`) to `to`.
+    /// Returns how many models were redirected. Use [`Game::restore_all_models`] to undo.
+    pub fn redirect_all_peds(&self, to: Model, exclude: &[Model]) -> Result<usize> {
+        let to_info = self.model_id(to)?;
+        if to_info.kind != viper_rt::layout::game::archetype::TYPE_PED {
+            return Err(Error::WrongModelKind);
+        }
+        let peds = self.ped_models();
+        let mut count = 0usize;
+        let mut st = self.state.borrow_mut();
+        for m in peds {
+            if m == to || exclude.contains(&m) {
+                continue;
+            }
+            if let Some(prev) = engine::set_archetype_model_id(m.hash(), to_info.id) {
+                if !st.models.redirects.iter().any(|&(h, _)| h == m.hash()) {
+                    st.models.redirects.push((m.hash(), prev));
+                }
+                count += 1;
+            }
+        }
+        crate::log!("model redirect: {count} ped models -> {to} (id {:#x}, excluded {})", to_info.id, exclude.len());
+        Ok(count)
+    }
+
+    /// Undoes every [`Game::redirect_model`] / [`Game::redirect_all_peds`] made by this mod.
+    /// Returns how many models were restored.
+    pub fn restore_all_models(&self) -> usize {
+        let saved: Vec<(u64, u32)> = {
+            let mut st = self.state.borrow_mut();
+            core::mem::take(&mut st.models.redirects)
+        };
+        let mut count = 0usize;
+        for (h, orig) in saved {
+            if engine::set_archetype_model_id(h, orig).is_some() {
+                count += 1;
+            }
+        }
+        if count > 0 {
+            crate::log!("model redirects restored: {count} model(s)");
+        }
+        count
+    }
+
+    /// Whether `model` is currently redirected by this mod.
+    pub fn is_model_redirected(&self, model: Model) -> bool {
+        self.state.borrow().models.redirects.iter().any(|&(h, _)| h == model.hash())
     }
 
     /// For spawns: `Ok(())` once the model of `info` is loaded; otherwise requests it (held until
