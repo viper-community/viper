@@ -1,0 +1,28 @@
+[package]
+name = "viper-better-snapmatic"
+description = "Better Snapmatic — Snap photos & record short Reels in GTA VI, post to Jason (@jason_duval) and Lucia (@lucia_caminos) profiles, send posts to contacts for delayed heart reactions, browse profiles in-game, and view a live dark-mode HTML gallery."
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[lib]
+name = "viper_better_snapmatic"
+crate-type = ["cdylib"]
+
+[dependencies]
+viper = { path = "../../../crates/viper" }
+viper-rt = { path = "../../../crates/viper-rt" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+codegen-units = 1
+debug = false
+strip = true

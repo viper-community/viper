@@ -1,0 +1,400 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Screenshot Mod Settings</title>
+<style>
+  :root {
+    --surface: rgba(255, 255, 255, 0.04);
+    --surface-hi: rgba(255, 255, 255, 0.08);
+    --border: rgba(255, 255, 255, 0.09);
+    --border-hi: rgba(255, 255, 255, 0.18);
+    --text: #f4f6fb;
+    --text-dim: #9aa4bf;
+    --text-muted: #687391;
+    --pink: #ff3e8a;
+    --amber: #ff9a44;
+    --cyan: #22d3ee;
+    --green: #34d399;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: transparent;
+    color: var(--text);
+    font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+    padding: 2px;
+  }
+  .stack { display: flex; flex-direction: column; gap: 12px; }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 13px 14px;
+  }
+  .section-title {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--cyan);
+    margin-bottom: 10px;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field.full { grid-column: 1 / -1; }
+  .field label {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-dim);
+  }
+  .hint {
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-top: 2px;
+  }
+  input[type="text"], select {
+    width: 100%;
+    background: rgba(10, 12, 19, 0.85);
+    border: 1px solid var(--border-hi);
+    border-radius: 8px;
+    color: var(--text);
+    padding: 7px 9px;
+    font-size: 12.5px;
+    font-family: inherit;
+    outline: none;
+    transition: border-color 0.15s ease;
+  }
+  input:focus, select:focus { border-color: var(--pink); }
+  .mono { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; }
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 4px;
+  }
+  .chip {
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    color: var(--text-dim);
+    padding: 3px 9px;
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  }
+  .chip:hover {
+    background: var(--surface-hi);
+    border-color: var(--border-hi);
+    color: var(--text);
+  }
+  .preview {
+    margin-top: 10px;
+    padding: 9px 11px;
+    border-radius: 9px;
+    background: rgba(34, 211, 238, 0.08);
+    border: 1px solid rgba(34, 211, 238, 0.22);
+    font-size: 11.5px;
+    color: var(--text-dim);
+    overflow-wrap: anywhere;
+  }
+  .preview strong {
+    display: block;
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--cyan);
+    margin-bottom: 3px;
+  }
+  .preview code {
+    color: var(--text);
+    font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+    font-size: 12px;
+  }
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding-top: 2px;
+  }
+  .toggle-row + .toggle-row { margin-top: 11px; }
+  .toggle-copy strong { display: block; font-size: 12.5px; font-weight: 600; }
+  .toggle-copy span { font-size: 11.5px; color: var(--text-dim); }
+  .switch { position: relative; display: inline-flex; align-items: center; cursor: pointer; flex-shrink: 0; }
+  .switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+  .track {
+    width: 38px; height: 21px; border-radius: 999px;
+    background: rgba(255, 255, 255, 0.14);
+    border: 1px solid var(--border-hi);
+    position: relative;
+    transition: background 0.18s ease;
+  }
+  .thumb {
+    position: absolute; top: 2px; left: 2px;
+    width: 15px; height: 15px; border-radius: 50%;
+    background: #fff;
+    transition: transform 0.18s ease;
+  }
+  .switch input:checked + .track {
+    background: linear-gradient(135deg, var(--pink), var(--amber));
+    border-color: transparent;
+  }
+  .switch input:checked + .track .thumb { transform: translateX(17px); }
+  details {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 10px 14px;
+  }
+  summary {
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-dim);
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  summary::-webkit-details-marker { display: none; }
+  summary::after { content: "+"; color: var(--cyan); font-size: 15px; }
+  details[open] summary::after { content: "−"; }
+  details[open] summary { margin-bottom: 10px; color: var(--text); }
+  .footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-top: 2px;
+  }
+  .status { font-size: 12px; color: var(--text-muted); }
+  .status.ok { color: var(--green); }
+  .status.bad { color: var(--pink); }
+  .actions { display: flex; gap: 8px; }
+  button {
+    border: none;
+    border-radius: 8px;
+    padding: 7px 14px;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    font-family: inherit;
+    transition: opacity 0.15s ease, transform 0.1s ease;
+  }
+  button:active { transform: translateY(1px); }
+  .btn-primary {
+    background: linear-gradient(135deg, var(--pink), var(--amber));
+    color: #fff;
+  }
+  .btn-ghost {
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid var(--border-hi);
+    color: var(--text-dim);
+  }
+  .btn-ghost:hover { color: var(--text); background: rgba(255, 255, 255, 0.1); }
+</style>
+</head>
+<body>
+  <div class="stack">
+    <div class="card">
+      <div class="section-title">Destination &amp; Output</div>
+      <div class="grid">
+        <div class="field full">
+          <label for="output_dir">Destination Folder</label>
+          <input id="output_dir" type="text" class="mono" placeholder="%USERPROFILE%\Pictures\GTA_Screenshots" />
+          <div class="hint">Supports Windows environment variables (%USERPROFILE%, %LOCALAPPDATA%) or any absolute path. Missing folders are created automatically.</div>
+          <div class="chips">
+            <button type="button" class="chip" data-dir="%USERPROFILE%\Pictures\GTA_Screenshots">Pictures\GTA_Screenshots</button>
+            <button type="button" class="chip" data-dir="%USERPROFILE%\Desktop\GTA_Screenshots">Desktop\GTA_Screenshots</button>
+            <button type="button" class="chip" data-dir="%USERPROFILE%\Documents\GTA_Screenshots">Documents\GTA_Screenshots</button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="format">Image Format</label>
+          <select id="format">
+            <option value="png">PNG (Lossless — Recommended)</option>
+            <option value="bmp">BMP (24-bit Uncompressed)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="prefix">Filename Prefix</label>
+          <input id="prefix" type="text" class="mono" maxlength="32" placeholder="GTA6_" />
+        </div>
+      </div>
+      <div class="preview">
+        <strong>Saved File Preview</strong>
+        <code id="previewPath">%USERPROFILE%\Pictures\GTA_Screenshots\GTA6_20261208_221500_001.png</code>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-title">Capture Feedback</div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Shutter Sound</strong>
+          <span>Play an in-game camera shutter confirmation sound on capture</span>
+        </div>
+        <label class="switch">
+          <input id="shutter_sound" type="checkbox" checked />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Saved Toast Notification</strong>
+          <span>Show an on-screen notification with the saved filename and resolution</span>
+        </div>
+        <label class="switch">
+          <input id="toast_notifications" type="checkbox" checked />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
+    </div>
+
+    <details>
+      <summary>Hotkeys (Also Editable in Key Bindings Tab)</summary>
+      <div class="grid">
+        <div class="field">
+          <label for="take_screenshot">Take Screenshot</label>
+          <input id="take_screenshot" type="text" class="mono" placeholder="F12" />
+        </div>
+        <div class="field">
+          <label for="menu">In-Game Mod Menu</label>
+          <input id="menu" type="text" class="mono" placeholder="Auto-assigned by launcher" />
+        </div>
+      </div>
+      <div class="hint" style="margin-top: 8px;">Examples: F12, PrintScreen, Alt+F12, Ctrl+Shift+S, none. F1 is reserved by the emulator.</div>
+    </details>
+
+    <div class="footer">
+      <span id="status" class="status"></span>
+      <div class="actions">
+        <button type="button" class="btn-ghost" id="resetBtn">Reset Defaults</button>
+        <button type="button" class="btn-primary" id="saveBtn">Save</button>
+      </div>
+    </div>
+  </div>
+
+<script>
+  const DEFAULTS = {
+    output_dir: "%USERPROFILE%\\Pictures\\GTA_Screenshots",
+    format: "png",
+    prefix: "GTA6_",
+    shutter_sound: true,
+    toast_notifications: true,
+    take_screenshot: "F12",
+  };
+  const IDLE = "Changes apply the next time you launch GTA VI";
+  const $ = (id) => document.getElementById(id);
+  let other = {};
+
+  function setStatus(text, cls) {
+    $("status").textContent = text;
+    $("status").className = "status " + (cls || "");
+  }
+
+  function sanitizePrefix(raw) {
+    const cleaned = String(raw || "").trim().replace(/[<>:"/\\|?*\x00-\x1f]/g, "").slice(0, 32);
+    return cleaned || DEFAULTS.prefix;
+  }
+
+  function updatePreview() {
+    const dir = ($("output_dir").value.trim() || DEFAULTS.output_dir).replace(/\//g, "\\").replace(/\\+$/, "");
+    const prefix = sanitizePrefix($("prefix").value);
+    const ext = $("format").value === "bmp" ? "bmp" : "png";
+    $("previewPath").textContent = dir + "\\" + prefix + "20261208_221500_001." + ext;
+  }
+
+  function parseBool(v, fallback) {
+    if (v === undefined || v === null) return fallback;
+    if (typeof v === "boolean") return v;
+    const s = String(v).trim().toLowerCase();
+    if (s === "true" || s === "1" || s === "yes" || s === "on") return true;
+    if (s === "false" || s === "0" || s === "no" || s === "off") return false;
+    return fallback;
+  }
+
+  function applyConfig(parsed) {
+    other = parsed || {};
+    const keys = other.keys || {};
+    const mod = other.mod || other.settings || {};
+
+    $("output_dir").value = mod.output_dir || DEFAULTS.output_dir;
+    $("format").value = String(mod.format || DEFAULTS.format).toLowerCase() === "bmp" ? "bmp" : "png";
+    $("prefix").value = mod.prefix || DEFAULTS.prefix;
+    $("shutter_sound").checked = parseBool(mod.shutter_sound, DEFAULTS.shutter_sound);
+    $("toast_notifications").checked = parseBool(mod.toast_notifications, DEFAULTS.toast_notifications);
+    $("take_screenshot").value = keys.take_screenshot || DEFAULTS.take_screenshot;
+    $("menu").value = keys.menu || "";
+    updatePreview();
+  }
+
+  function collectConfig() {
+    const keys = { ...(other.keys || {}) };
+    const mod = { ...(other.mod || {}) };
+
+    keys.take_screenshot = $("take_screenshot").value.trim() || DEFAULTS.take_screenshot;
+    const menuKey = $("menu").value.trim();
+    if (menuKey) keys.menu = menuKey;
+    else delete keys.menu;
+
+    mod.output_dir = $("output_dir").value.trim() || DEFAULTS.output_dir;
+    mod.format = $("format").value === "bmp" ? "bmp" : "png";
+    mod.prefix = sanitizePrefix($("prefix").value);
+    mod.shutter_sound = $("shutter_sound").checked;
+    mod.toast_notifications = $("toast_notifications").checked;
+
+    return { ...other, keys, mod };
+  }
+
+  document.querySelectorAll(".chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      $("output_dir").value = chip.dataset.dir;
+      updatePreview();
+      setStatus("Folder updated — press Save to apply");
+    });
+  });
+
+  $("output_dir").addEventListener("input", updatePreview);
+  $("format").addEventListener("change", updatePreview);
+  $("prefix").addEventListener("input", updatePreview);
+
+  $("saveBtn").addEventListener("click", () => {
+    const cfg = collectConfig();
+    for (const k of ["take_screenshot", "menu"]) {
+      if (cfg.keys[k] && /(^|\+)\s*F1$/i.test(cfg.keys[k])) {
+        return setStatus("F1 is reserved by the emulator; pick another key", "bad");
+      }
+    }
+    if (window.viperMod && typeof window.viperMod.saveParsed === "function") {
+      window.viperMod.saveParsed(cfg);
+    }
+    other = cfg;
+    setStatus("Saved!", "ok");
+    setTimeout(() => setStatus(IDLE), 2500);
+  });
+
+  $("resetBtn").addEventListener("click", () => {
+    applyConfig({ keys: other.keys ? { menu: other.keys.menu } : {}, mod: {} });
+    setStatus("Defaults restored — press Save to confirm");
+  });
+
+  applyConfig({});
+  setStatus(IDLE);
+
+  if (window.viperMod && typeof window.viperMod.onConfig === "function") {
+    window.viperMod.onConfig((_raw, parsed) => {
+      applyConfig(parsed || {});
+    });
+  }
+</script>
+</body>
+</html>

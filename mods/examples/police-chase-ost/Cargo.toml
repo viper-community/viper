@@ -1,0 +1,27 @@
+[package]
+name = "viper-police-chase-ost"
+description = "Automatically plays your own local MP3/WAV chase music whenever you have a wanted level, with smooth fade-out when you escape, optional heat-tier subfolders, and an in-game menu."
+version = "0.1.2"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[lib]
+name = "viper_police_chase_ost"
+crate-type = ["cdylib"]
+
+[dependencies]
+viper = { path = "../../../crates/viper" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = false
+strip = true

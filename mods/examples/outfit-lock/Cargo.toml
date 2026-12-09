@@ -1,0 +1,28 @@
+[package]
+name = "viper-outfit-lock"
+description = "Prevents forced clothing changes (leaving the house, starting workouts, activities) by locking and auto-restoring your current outfit."
+version = "0.4.5"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[lib]
+name = "viper_outfit_lock"
+crate-type = ["cdylib"]
+
+[dependencies]
+viper = { path = "../../../crates/viper" }
+viper-rt = { path = "../../../crates/viper-rt" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = false
+strip = true

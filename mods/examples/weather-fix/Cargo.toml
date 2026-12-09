@@ -1,0 +1,27 @@
+[package]
+name = "viper-weather-fix"
+description = "Native dynamic weather fix for GTA VI 1.0.2.1: breaks the stuck-sunny weather bug with smooth Leonida/Vice City Markov weather cycling while respecting story missions and cutscenes."
+version = "0.1.1"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[lib]
+name = "viper_weather_fix"
+crate-type = ["cdylib"]
+
+[dependencies]
+viper = { path = "../../../crates/viper" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+codegen-units = 1
+debug = false
+strip = true

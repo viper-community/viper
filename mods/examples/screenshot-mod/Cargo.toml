@@ -1,0 +1,28 @@
+[package]
+name = "viper-screenshot-mod"
+description = "Screenshot Mod — One-tap F12 (rebindable) full-resolution PNG/BMP screenshots for GTA VI with a pre-launch VIper Launcher setup page for destination folder, format, filename prefix, shutter sound, and toast notifications."
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[lib]
+name = "viper_screenshot_mod"
+crate-type = ["cdylib"]
+
+[dependencies]
+viper = { path = "../../../crates/viper" }
+viper-rt = { path = "../../../crates/viper-rt" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+codegen-units = 1
+debug = false
+strip = true
