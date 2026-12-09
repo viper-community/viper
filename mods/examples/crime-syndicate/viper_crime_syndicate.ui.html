@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Crime Syndicate Settings</title>
+<style>
+  :root {
+    --surface: rgba(255, 255, 255, 0.04);
+    --border: rgba(255, 255, 255, 0.09);
+    --border-hi: rgba(255, 255, 255, 0.18);
+    --text: #f4f6fb;
+    --text-dim: #9aa4bf;
+    --text-muted: #687391;
+    --pink: #ff3e8a;
+    --amber: #ff9a44;
+    --cyan: #22d3ee;
+    --green: #34d399;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: transparent;
+    color: var(--text);
+    font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+    padding: 2px;
+  }
+  .stack { display: flex; flex-direction: column; gap: 12px; }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 13px 14px;
+  }
+  .section-title {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--cyan);
+    margin-bottom: 10px;
+  }
+  .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  @media (max-width: 560px) { .grid { grid-template-columns: 1fr; } }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field label { font-size: 11.5px; font-weight: 500; color: var(--text-dim); }
+  .label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .val { font-size: 11.5px; font-weight: 600; font-family: ui-monospace, "Cascadia Code", Consolas, monospace; }
+  input[type="text"] {
+    width: 100%;
+    background: rgba(10, 12, 19, 0.85);
+    border: 1px solid var(--border-hi);
+    border-radius: 8px;
+    color: var(--text);
+    padding: 7px 9px;
+    font-size: 12.5px;
+    font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+    outline: none;
+  }
+  input[type="text"]:focus { border-color: var(--pink); }
+  input[type="range"] { width: 100%; accent-color: var(--pink); cursor: pointer; }
+  input[type="checkbox"] { accent-color: var(--pink); width: 16px; height: 16px; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 0; }
+  .hint { font-size: 11px; color: var(--text-muted); }
+  ul { padding-left: 18px; color: var(--text-dim); font-size: 12px; }
+  li { margin: 3px 0; }
+  li strong { color: var(--text); }
+  .cut { color: var(--amber); }
+  .status { font-size: 12px; color: var(--text-muted); }
+  .status.ok { color: var(--green); }
+</style>
+</head>
+<body>
+<div class="stack">
+  <div class="card">
+    <div class="section-title">Hotkeys</div>
+    <div class="grid">
+      <div class="field">
+        <label for="scanKey">Scan / recruit NPC</label>
+        <input id="scanKey" type="text" placeholder="Alt+O" />
+        <span class="hint">Press twice on the same NPC to recruit.</span>
+      </div>
+      <div class="field">
+        <label for="backupKey">Call backup</label>
+        <input id="backupKey" type="text" placeholder="Alt+I" />
+        <span class="hint">Up to 3 soldiers follow you.</span>
+      </div>
+      <div class="field">
+        <label for="dismissKey">Send backup home</label>
+        <input id="dismissKey" type="text" placeholder="Alt+U" />
+        <span class="hint">"none" disables a key.</span>
+      </div>
+    </div>
+    <div class="hint" style="margin-top:8px">The crew menu uses the mod menu key the launcher assigned (Key Bindings tab).</div>
+  </div>
+
+  <div class="card">
+    <div class="section-title">Crew</div>
+    <div class="field">
+      <div class="label-row">
+        <label for="maxBackup">Followers at once</label>
+        <span id="maxBackupVal" class="val">3</span>
+      </div>
+      <input id="maxBackup" type="range" min="1" max="3" step="1" value="3" />
+      <span class="hint">3 at most, so you and your partner still fit in a 5-seat car.</span>
+    </div>
+    <label class="row">
+      <div><strong>Start in Hang Out stance</strong><div class="hint">Followers only tag along and don't jump into fights (switch in the menu any time).</div></div>
+      <input id="hangOut" type="checkbox" />
+    </label>
+    <div class="field" style="margin-top:6px">
+      <div class="label-row">
+        <label for="missionTime">Off-screen job length</label>
+        <span id="missionTimeVal" class="val">100%</span>
+      </div>
+      <input id="missionTime" type="range" min="25" max="400" step="25" value="100" />
+      <span class="hint">100% = 25 to 38 seconds per job. Crew settings apply the next time the game starts.</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-title">How it works</div>
+    <ul>
+      <li><strong>Recruit:</strong> scan people within 12 m. Willing soldiers join at once, elite soldiers need 150 Rep, operations managers 250 Rep. The NPC you recruit starts following you.</li>
+      <li><strong>Backup:</strong> called soldiers are real armed peds in your gang. They follow you, fight when you get hurt and try to ride in your car.</li>
+      <li><strong>Each soldier:</strong> open their page in the roster to call just them, send them home, pay their bail or cut them loose.</li>
+      <li><strong>Jobs:</strong> send 1 to 5 soldiers on raids, heists, convoy hits or ransom jobs. These are timed off-screen jobs: success pays cash and Rep, failure means jail or death.</li>
+      <li><strong>Managers</strong> run one job type on their own with your idle soldiers.</li>
+      <li><strong>Lethality and kidnapping</strong> push your alignment toward Ruthless, non-lethal toward Professional.</li>
+      <li class="cut"><strong>Not yet:</strong> gang territories and occupying raided bases, and texting crew from the in-game phone.</li>
+    </ul>
+  </div>
+
+  <span id="status" class="status">Saved to <code>mods/viper_crime_syndicate.toml</code></span>
+</div>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const DEF = { scan: "Alt+O", backup: "Alt+I", dismiss: "Alt+U", max: 3, time: 100 };
+  let cfg = { keys: {}, mod: {} };
+
+  function num(v, d) { const n = Number(v); return Number.isFinite(n) ? n : d; }
+  function readouts() {
+    $("maxBackupVal").textContent = $("maxBackup").value;
+    $("missionTimeVal").textContent = $("missionTime").value + "%";
+  }
+  function render(parsed) {
+    cfg = { ...(parsed || {}), keys: { ...((parsed && parsed.keys) || {}) }, mod: { ...((parsed && parsed.mod) || {}) } };
+    $("scanKey").value = cfg.keys.syndicate_scan ?? DEF.scan;
+    $("backupKey").value = cfg.keys.syndicate_backup ?? DEF.backup;
+    $("dismissKey").value = cfg.keys.syndicate_dismiss ?? DEF.dismiss;
+    $("maxBackup").value = String(Math.min(3, Math.max(1, num(cfg.mod.max_backup, DEF.max))));
+    $("missionTime").value = String(Math.min(400, Math.max(25, num(cfg.mod.mission_time_pct, DEF.time))));
+    $("hangOut").checked = String(cfg.mod.hang_out ?? "false").toLowerCase() === "true";
+    readouts();
+  }
+  async function save() {
+    cfg.keys.syndicate_scan = $("scanKey").value.trim() || DEF.scan;
+    cfg.keys.syndicate_backup = $("backupKey").value.trim() || DEF.backup;
+    cfg.keys.syndicate_dismiss = $("dismissKey").value.trim() || DEF.dismiss;
+    cfg.mod.max_backup = num($("maxBackup").value, DEF.max);
+    cfg.mod.mission_time_pct = num($("missionTime").value, DEF.time);
+    cfg.mod.hang_out = $("hangOut").checked;
+    if (window.viperMod && window.viperMod.saveParsed) {
+      await window.viperMod.saveParsed(cfg);
+      const st = $("status");
+      st.textContent = "Saved.";
+      st.className = "status ok";
+      setTimeout(() => {
+        st.innerHTML = "Saved to <code>mods/viper_crime_syndicate.toml</code>";
+        st.className = "status";
+      }, 1800);
+    }
+  }
+  for (const id of ["maxBackup", "missionTime"]) $(id).addEventListener("input", readouts);
+  for (const id of ["scanKey", "backupKey", "dismissKey", "maxBackup", "missionTime", "hangOut"]) {
+    $(id).addEventListener("change", save);
+  }
+  readouts();
+  if (window.viperMod) {
+    if (window.viperMod.getParsed) window.viperMod.getParsed().then(render);
+    if (window.viperMod.onConfig) window.viperMod.onConfig((_raw, parsed) => parsed ? render(parsed) : window.viperMod.getParsed().then(render));
+  }
+</script>
+</body>
+</html>

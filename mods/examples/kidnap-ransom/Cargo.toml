@@ -1,0 +1,25 @@
+[package]
+name = "viper-kidnap-ransom"
+description = "Threaten and kidnap GTA VI NPCs, pull off backseat carjacking ambushes, hold captives at your safehouse for growing ransoms with rising police heat, and run dynamic ransom handoffs with jewelry/drug bag bonuses and bodyguard/cartel ambushes."
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[lib]
+name = "viper_kidnap_ransom"
+crate-type = ["cdylib"]
+
+[dependencies]
+viper = { path = "../../../crates/viper" }
+viper-rt = { path = "../../../crates/viper-rt" }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = false
+strip = true

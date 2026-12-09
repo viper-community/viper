@@ -1,0 +1,28 @@
+[package]
+name = "viper-collectibles-highlighter"
+description = "Scans nearby pickups, collectibles, and loot objects within a configurable radius and classifies them by the game's item data (weapons, collectibles, consumables, magazines & books, valuables, junk), and highlights each category with its own color of 3D world markers, minimap blips, and an in-game locator menu."
+version = "0.2.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[lib]
+name = "viper_collectibles_highlighter"
+crate-type = ["cdylib"]
+
+[dependencies]
+viper = { path = "../../../crates/viper" }
+viper-rt = { path = "../../../crates/viper-rt" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = false
+strip = true

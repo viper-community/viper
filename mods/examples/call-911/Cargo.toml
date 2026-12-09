@@ -1,0 +1,28 @@
+[package]
+name = "viper-call-911"
+description = "Dial 911 to dispatch police cruisers and armed officers to your location or map waypoint — engage real criminals, lure cops away as a distraction, or risk a 1-star false report penalty."
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[lib]
+name = "viper_call_911"
+crate-type = ["cdylib"]
+
+[dependencies]
+viper = { path = "../../../crates/viper" }
+viper-rt = { path = "../../../crates/viper-rt" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+codegen-units = 1
+debug = false
+strip = true

@@ -1,0 +1,25 @@
+[package]
+name = "viper-crime-syndicate"
+description = "Crime Syndicate: recruit NPCs into your crew, call up to 3 as armed followers, send squads on timed off-screen jobs, managers, lethality and alignment."
+version = "0.1.1"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[lib]
+name = "viper_crime_syndicate"
+crate-type = ["cdylib"]
+
+[dependencies]
+viper = { path = "../../../crates/viper" }
+viper-rt = { path = "../../../crates/viper-rt" }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = false
+strip = true

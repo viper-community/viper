@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Paired Anim Player Settings</title>
+<style>
+  :root { color-scheme: dark; }
+  body {
+    margin: 0; padding: 16px;
+    font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    background: #0d1016; color: #e8ecf4;
+  }
+  h2 { margin: 0 0 6px; font-size: 16px; }
+  p.sub { margin: 0 0 14px; font-size: 12px; color: #9aa5b8; }
+  .card {
+    background: #151a24; border: 1px solid #262f40; border-radius: 10px;
+    padding: 14px; margin-bottom: 12px;
+  }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: #b7c2d6; }
+  input[type="text"], input[type="number"] {
+    background: #0b0e14; color: #f0f4fc; border: 1px solid #2d384d;
+    border-radius: 6px; padding: 7px 9px; font-size: 13px; font-family: ui-monospace, monospace;
+  }
+  .checks { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 8px; }
+  .checks label { flex-direction: row; align-items: center; gap: 6px; cursor: pointer; }
+  .bar { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+  button {
+    background: #2f6feb; color: #fff; border: 0; border-radius: 7px;
+    padding: 8px 14px; font-size: 13px; font-weight: 600; cursor: pointer;
+  }
+  button:hover { background: #3b7bff; }
+  #status { font-size: 12px; color: #7ee787; }
+</style>
+</head>
+<body>
+  <h2>Paired Anim Player</h2>
+  <p class="sub">Enter anim dictionary &amp; clip names (or raw <code>0x...</code> JOAAT hashes). Open the in-game menu with <strong>F11</strong> (rebindable in Key Bindings).</p>
+
+  <div class="card">
+    <div class="grid">
+      <label>Ped A (Player) Anim Dict
+        <input id="dict_a" type="text" placeholder="e.g. amb@world_human_cheering@male_a or 0x..." />
+      </label>
+      <label>Ped A (Player) Clip Name
+        <input id="clip_a" type="text" placeholder="e.g. base or 0x..." />
+      </label>
+      <label>Ped B (Partner) Anim Dict
+        <input id="dict_b" type="text" placeholder="Leave blank to use Ped A dict" />
+      </label>
+      <label>Ped B (Partner) Clip Name
+        <input id="clip_b" type="text" placeholder="Leave blank to use Ped A clip" />
+      </label>
+      <label>Facial Anim Dict (optional)
+        <input id="facial_dict" type="text" placeholder="Optional facial dict or 0x..." />
+      </label>
+      <label>Facial Anim Clip (optional)
+        <input id="facial_clip" type="text" placeholder="Optional facial clip or 0x..." />
+      </label>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="grid">
+      <label>Partner Forward Offset (meters)
+        <input id="offset_fwd" type="number" step="0.1" value="0.8" />
+      </label>
+      <label>Partner Side Offset (meters)
+        <input id="offset_side" type="number" step="0.1" value="0.0" />
+      </label>
+      <label>Partner Heading Offset (deg: 180 = face-to-face)
+        <input id="heading_offset" type="number" step="15" value="180" />
+      </label>
+      <label>Playback Rate (1.0 = normal)
+        <input id="rate" type="number" step="0.1" value="1.0" />
+      </label>
+    </div>
+    <div class="checks">
+      <label><input id="loop_anim" type="checkbox" checked /> Loop Animation</label>
+      <label><input id="freeze_peds" type="checkbox" checked /> Freeze Both Peds</label>
+      <label><input id="disable_collision" type="checkbox" checked /> Disable Collision</label>
+      <label><input id="align_partner" type="checkbox" checked /> Align Partner Before Play</label>
+    </div>
+  </div>
+
+  <div class="bar">
+    <button id="save">Save Settings</button>
+    <span id="status"></span>
+  </div>
+
+<script>
+const fields = [
+  "dict_a", "clip_a", "dict_b", "clip_b", "facial_dict", "facial_clip",
+  "offset_fwd", "offset_side", "heading_offset", "rate"
+];
+const checks = ["loop_anim", "freeze_peds", "disable_collision", "align_partner"];
+
+function loadConfig(cfg) {
+  const mod = (cfg && cfg.mod) || {};
+  for (const k of fields) {
+    if (mod[k] !== undefined) document.getElementById(k).value = String(mod[k]);
+  }
+  for (const k of checks) {
+    if (mod[k] !== undefined) {
+      document.getElementById(k).checked = String(mod[k]) === "true";
+    }
+  }
+}
+
+function collectConfig() {
+  const mod = {};
+  for (const k of fields) mod[k] = document.getElementById(k).value.trim();
+  for (const k of checks) mod[k] = document.getElementById(k).checked ? "true" : "false";
+  return { mod };
+}
+
+document.getElementById("save").addEventListener("click", async () => {
+  const st = document.getElementById("status");
+  try {
+    if (window.viperModConfig && window.viperModConfig.save) {
+      await window.viperModConfig.save(collectConfig());
+      st.textContent = "Saved! Use 'Reload Config' in-game (F11) or restart.";
+    } else {
+      st.textContent = "Preview mode (open inside VIper Launcher to save).";
+    }
+  } catch (e) {
+    st.textContent = "Save failed: " + e;
+  }
+});
+
+(async () => {
+  if (window.viperModConfig && window.viperModConfig.load) {
+    try { loadConfig(await window.viperModConfig.load()); } catch (_) {}
+  }
+})();
+</script>
+</body>
+</html>
