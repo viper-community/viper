@@ -123,6 +123,17 @@ const SHIPPED_BUILT_INS: &[&str] = &[
     "650b495e4c38edadceee2767d529505efdf77b6ba817f7015ccece103ac4a512", // 0.2.0 (Marketplace Default Mod)
 ];
 
+/// SHA-256 of built-in copies a VIper release shipped by mistake. Whatever version their record
+/// claims, [`seed`] always replaces them with the bundled copy.
+const BAD_BUILT_INS: &[&str] = &[
+    // 0.2.25-beta.3 bundled a cut-down trainer (the stale committed source) as "0.2.42".
+    "d7a3953e04040d8286b702a6cac78574485657708e1cef46d2ed3767b8436678",
+];
+
+fn is_bad_built_in(hash: &str) -> bool {
+    BAD_BUILT_INS.iter().any(|h| h.eq_ignore_ascii_case(hash))
+}
+
 /// Removes stale `*.download` temp files left behind in `mods/` by interrupted or failed installs.
 fn cleanup_stale_downloads(mods_dir: &Path) {
     let Ok(entries) = std::fs::read_dir(mods_dir) else { return };
@@ -199,6 +210,8 @@ struct BuiltInSpec<'a> {
     bundled_ui: Option<&'a str>,
     always_sync_ui: bool,
     shipped_hashes: &'a [&'a str],
+    /// Copies shipped by mistake ([`BAD_BUILT_INS`]): always replaced with the bundled one.
+    bad_hashes: &'a [&'a str],
 }
 
 fn seed_built_in(game_dir: &Path, spec: &BuiltInSpec<'_>) -> Result<bool, String> {
@@ -236,6 +249,9 @@ fn seed_built_in(game_dir: &Path, spec: &BuiltInSpec<'_>) -> Result<bool, String
         return write();
     }
     let have = sha256_hex(&bytes);
+    if have != now && spec.bad_hashes.iter().any(|h| h.eq_ignore_ascii_case(&have)) {
+        return write();
+    }
     if have == now {
         if let Some(ui) = spec.bundled_ui {
             let need_ui = if spec.always_sync_ui {
@@ -267,12 +283,14 @@ fn seed_built_in(game_dir: &Path, spec: &BuiltInSpec<'_>) -> Result<bool, String
         }
         return Ok(false);
     }
-    // Previously seeded by VIper (`.built-in*.sha256`): upgrade if legacy (unversioned) or
-    // if the bundled version is strictly newer; never downgrade a newer seeded copy.
+    // Previously seeded by VIper (`.built-in*.sha256`): upgrade if legacy (unversioned), if the
+    // bundled version is strictly newer, or if it is the same version with other bytes (the record
+    // says VIper put that copy there, so it can't be the player's build); never downgrade a newer
+    // seeded copy.
     if let Ok(state_text) = std::fs::read_to_string(&state) {
         if let Some((recorded_hash, recorded_ver)) = parse_built_in_state(&state_text) {
             if recorded_hash.eq_ignore_ascii_case(&have) {
-                if recorded_ver.is_none_or(|v| is_newer(spec.bundled_version, v)) {
+                if recorded_ver.is_none_or(|v| !is_newer(v, spec.bundled_version)) {
                     return write();
                 }
                 return Ok(false);
@@ -300,6 +318,7 @@ fn seed_trainer(game_dir: &Path) -> Result<bool, String> {
             bundled_ui: easy::default_trainer_ui(),
             always_sync_ui: false,
             shipped_hashes: SHIPPED_BUILT_INS,
+            bad_hashes: BAD_BUILT_INS,
         },
     )
 }
@@ -318,6 +337,7 @@ fn seed_kbm(game_dir: &Path) -> Result<bool, String> {
             bundled_ui: easy::default_kbm_ui(),
             always_sync_ui: true,
             shipped_hashes: &[],
+            bad_hashes: &[],
         },
     )
 }
@@ -391,6 +411,11 @@ fn managed_built_in_version(
             return Some(v.to_string());
         }
     }
+    // Copies [`seed`] replaces with the bundled one on the next Play show the bundled version.
+    let replaced_by_seed = || bundled_version.clone().or_else(|| Some("0.0.0".into()));
+    if is_bad_built_in(&have) {
+        return replaced_by_seed();
+    }
     if let Some(v) = marketplace_version_for_hash(&d, &have) {
         return Some(v);
     }
@@ -400,12 +425,17 @@ fn managed_built_in_version(
     if let Ok(text) = std::fs::read_to_string(d.join(state_file)) {
         if let Some((hash, v)) = parse_built_in_state(&text) {
             if hash.eq_ignore_ascii_case(&have) {
-                return Some(v.unwrap_or("0.0.0").to_string());
+                return match (v, bundled.map(|(_, b)| b)) {
+                    // Legacy (unversioned) or not newer than the bundled copy: seeding replaces it.
+                    (None, Some(_)) => replaced_by_seed(),
+                    (Some(v), Some(b)) if !crate::signed::is_newer(v, b) => replaced_by_seed(),
+                    (v, _) => Some(v.unwrap_or("0.0.0").to_string()),
+                };
             }
         }
     }
     if shipped_hashes.iter().any(|h| h.eq_ignore_ascii_case(&have)) {
-        return Some("0.0.0".into());
+        return replaced_by_seed();
     }
     None
 }
@@ -650,6 +680,7 @@ mod tests {
             bundled_ui: Some("<html>trainer</html>"),
             always_sync_ui: false,
             shipped_hashes: SHIPPED_BUILT_INS,
+            bad_hashes: BAD_BUILT_INS,
         }
     }
 
@@ -681,6 +712,68 @@ mod tests {
         assert!(seed_built_in(&d, &spec).unwrap());
         assert_eq!(std::fs::read(&file).unwrap(), bundled);
 
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// beta.3 shipped a cut-down trainer as "0.2.42": a copy on the bad list is replaced even when
+    /// its record claims a newer version than the bundled one.
+    #[test]
+    fn seed_replaces_a_known_bad_copy_whatever_its_record_says() {
+        let d = tmp("bad-built-in");
+        let m = dir(&d);
+        let file = m.join(BUILT_IN_FILE);
+        let bad = fake_pe(b"trainer-cut-down");
+        let good = fake_pe(b"trainer-0.2.43-full");
+        let bad_hash = crate::signed::sha256_hex(&bad);
+        std::fs::create_dir_all(&m).unwrap();
+        std::fs::write(&file, &bad).unwrap();
+        std::fs::write(m.join(BUILT_IN_STATE), format!("{bad_hash} 9.9.9")).unwrap();
+        let bad_list = [bad_hash.as_str()];
+        let mut spec = trainer_spec(&good, "0.2.43");
+        // Without the bad list, the "newer" record protects it ...
+        assert!(!seed_built_in(&d, &spec).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), bad);
+        // ... with it, it is replaced.
+        spec.bad_hashes = &bad_list;
+        assert!(seed_built_in(&d, &spec).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), good);
+        assert!(super::BAD_BUILT_INS.contains(&"d7a3953e04040d8286b702a6cac78574485657708e1cef46d2ed3767b8436678"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// VIper's own seeded copy (its hash is in the record) at the bundled version but with other
+    /// bytes is replaced; a newer seeded copy is still kept.
+    #[test]
+    fn seed_replaces_its_own_copy_at_the_same_version_with_other_bytes() {
+        let d = tmp("same-version-seed");
+        let m = dir(&d);
+        let file = m.join(BUILT_IN_FILE);
+        let old = fake_pe(b"trainer-0.2.42-a");
+        let new = fake_pe(b"trainer-0.2.42-b");
+        assert!(seed_built_in(&d, &trainer_spec(&old, "0.2.42")).unwrap());
+        assert!(seed_built_in(&d, &trainer_spec(&new, "0.2.42")).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), new);
+        // Seeded 0.2.44 is not replaced by a launcher bundling 0.2.42.
+        let newer = fake_pe(b"trainer-0.2.44");
+        assert!(seed_built_in(&d, &trainer_spec(&newer, "0.2.44")).unwrap());
+        assert!(!seed_built_in(&d, &trainer_spec(&new, "0.2.42")).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), newer);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// An unversioned copy an older VIper seeded shows the bundled version (seeding replaces it on
+    /// the next Play), not "v0.0.0".
+    #[test]
+    fn legacy_seeded_trainer_shows_the_bundled_version() {
+        let d = tmp("legacy-display");
+        let m = dir(&d);
+        std::fs::create_dir_all(&m).unwrap();
+        let legacy = fake_pe(b"trainer-from-0.2.24");
+        let bundled = fake_pe(b"trainer-0.2.43");
+        std::fs::write(m.join(BUILT_IN_FILE), &legacy).unwrap();
+        std::fs::write(m.join(BUILT_IN_STATE), crate::signed::sha256_hex(&legacy)).unwrap();
+        let v = managed_built_in_version(&d, BUILT_IN_FILE, BUILT_IN_STATE, Some((&bundled, "0.2.43")), SHIPPED_BUILT_INS);
+        assert_eq!(v.as_deref(), Some("0.2.43"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -866,6 +959,7 @@ mod tests {
             bundled_ui: Some("<html>kbm</html>"),
             always_sync_ui: true,
             shipped_hashes: &[],
+            bad_hashes: &[],
         };
         assert!(!seed_built_in(&d, &kbm_spec).unwrap());
         assert_eq!(std::fs::read(&kbm_file).unwrap(), kbm_new);
