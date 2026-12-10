@@ -2,9 +2,12 @@
 
 All notable changes to VIper are documented here.
 
-## v0.2.25-beta.1 - 2026-12-09
-> Updating the F4 Trainer (Default Mod) from the Mod Marketplace now sticks: VIper no longer puts its bundled copy back on every Play. The launcher fetches a newer store Trainer on its own and shows the version you really have.
+## v0.2.25-beta.2 - 2026-12-10
+> Mods that were merged into another mod are swapped for it automatically, keeping your settings, hotkeys and on/off state. Store updates of the F4 Trainer now stick and the launcher fetches newer ones on its own. Uploading a mod now asks for its GitHub source repo and a private Discord username.
 
+- **Merged mods are swapped automatically**: when the signed store index lists a mod as replaced (`[[replaced]]`), the launcher installs the mod that took it over, carries over its on/off state, settings and hotkeys (renamed actions included), removes the old store copy and tells you once ("X is now part of Y"). A copy a launcher of 0.2.24 or older moved to `mods/.disabled/` is swapped too. Your own builds are never touched.
+- **Migrate to the replacement**: an installed mod the catalog replaced shows "Replaced by ..." with a **Migrate** button, and **Update all** migrates it too. Replaced mods are no longer offered in the Mod Marketplace.
+- **Upload form**: a GitHub source repo and a Discord username (seen only by moderators) are required, and a new mod needs a thumbnail. Author GitHub is filled in from the repo's owner; the Discord/X/website link fields are gone. My Mods asks for a GitHub source when you edit a mod that has none.
 - **Store updates of built-in mods are kept**: 0.2.24 treated any `viper_trainer.dll` whose SHA-256 appeared in `mods/.viper-marketplace.json` as its own bundled copy and replaced it with the bundled Trainer 0.2.38 on every Play, so updating to the store's 0.2.40 never stuck ("v0.2.40-old (v0.2.40 available)"). A copy installed from the Marketplace or the signed store is now replaced only when the bundled version is strictly newer than the recorded one, and the built-in state file records the bundled version.
 - **Automatic Trainer update**: when the Marketplace catalog loads, a store version of the F4 Trainer (Default Mod) that is strictly newer than VIper's own copy is downloaded and installed (once per version per session). A player's own build or a disabled copy is never touched, and the built-in Keyboard & Mouse mod is never replaced automatically.
 - **Correct installed version**: the Mods tab shows the version of VIper's bundled built-in copy (for example `v0.2.38 (v0.2.40 available)`) instead of `v0.2.40-old`.
