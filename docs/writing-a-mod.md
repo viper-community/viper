@@ -140,9 +140,13 @@ m.action("panic_button", Chord::new(Key::K).ctrl().shift(), |g| { ... });
   (L3 + R3) opens the menus: one mod menu opens at once; with several, a "VIper Mods" list shows
   them and the chosen mod opens its own. The same chord closes an open menu. In a menu the D-pad or
   left stick moves, A / Cross selects, B / Circle goes back (and closes on the first page), and
-  LB / RB (L1 / R1) page. The pad is read through GameInput (Xbox pads and a DualSense the runtime
-  presents as a pad) and XInput, below the game's controls, so the pad's game actions stay blocked
-  while the menu is open. Design menus for it: changing a value is selecting its row (cycle through
+  LB / RB (L1 / R1) page. The pad is read below the game's controls (the game's own pad devices,
+  GameInput, XInput and the bus), so it works with any runtime's pad, a native DualSense under LARP
+  included, and the pad's game actions stay blocked while the menu is open. Keys and buttons that
+  worked the menu (arrows, Enter, Esc, Backspace, the menu's hotkey, D-pad, A, B) keep the game's
+  controls blocked until they are let go, so backing out never reaches the game as a punch or the
+  pause menu. Each menu open logs a `pad sources:` line (what each source reads) to the mod's log.
+  Design menus for it: changing a value is selecting its row (cycle through
   values on Select, as left / right only reach pages the mod draws itself). The chord reaches
   mods built on this version or later; `viper.pad_menu = false` turns it off.
 * **Menu text fits itself.** A page title (40 px bold) that doesn't fit shrinks to 28 px and a row

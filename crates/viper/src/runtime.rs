@@ -612,6 +612,7 @@ impl Runtime {
             }
         }
         let mut menu_block_until = 0u64;
+        let mut held_pad: Option<viper_rt::pad::PadState> = None;
         let open = self.menus.iter().position(|mr| mr.menu.is_open());
         for (k, mr) in self.menus.iter_mut().enumerate() {
             if open == Some(k) {
@@ -653,6 +654,15 @@ impl Runtime {
                 // Never retain or process queued menu inputs while the menu is closed.
                 mr.queued.clear();
                 if open.is_none() && now < mr.block_until {
+                    // A key or button that worked the menu is still held (Backspace / Esc / B
+                    // that closed it): the game would take it as a fresh press (a punch, the
+                    // pause menu) the moment its controls come back, so hold them until it's let go.
+                    let bound: Vec<u8> =
+                        self.hotkeys.bindings_or_none(mr.index).iter().filter_map(|c| c.vks().first().copied()).collect();
+                    let pad_state = held_pad.get_or_insert_with(|| crate::pad_menu::menu_pad(&table, now));
+                    if crate::pad_menu::menu_input_held(&table, &bound, pad_state) {
+                        mr.block_until = now.saturating_add(MENU_CLOSE_BLOCK_GRACE_MS);
+                    }
                     menu_block_until = menu_block_until.max(mr.block_until);
                 }
             }
@@ -872,7 +882,9 @@ impl Runtime {
                 mr.menu.open(page);
                 let table = keys::read_game_keyboard();
                 mr.presses.sync(&table);
-                mr.pad_presses.sync(&crate::pad_menu::menu_pad(&table, now));
+                let sources = crate::pad_menu::Sources::read(&table, now);
+                crate::log!("menu opened; {}", sources.describe(viper_rt::pad::gameinput_status()));
+                mr.pad_presses.sync(&sources.pad());
                 mr.queued.clear();
                 mr.block_until = now.saturating_add(MENU_CLOSE_BLOCK_GRACE_MS);
                 if !self.state.borrow().menu_allow_game_input {

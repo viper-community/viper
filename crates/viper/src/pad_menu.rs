@@ -8,11 +8,18 @@
 //!   the first page), LB / RB (L1 / R1) page.
 //!
 //! The pad is read below the game's controls, so an open menu can keep the pad's game actions
-//! disabled and still see every press: GameInput (where the game takes its pad from: Xbox pads,
-//! a DualSense the runtime presents as a pad), XInput, and the raw state input mods publish on the
-//! bus. They all describe the same physical pad, so they are combined, never counted twice.
-//! GameInput presses are ignored while a key or mouse button is down, so a runtime that turns keys
-//! into pad buttons never steers a menu through them.
+//! disabled and still see every press. The sources below all describe the same physical pad, so
+//! they are combined, never counted twice.
+//! GameInput and game-device presses are ignored while a key or mouse button is down, so a runtime
+//! that turns keys into pad buttons never steers a menu through them twice.
+//!
+//! Sources, any of which may be missing on a PC: XInput (Xbox pads), the bus (input mods),
+//! GameInput (the game's pad API, whatever the runtime puts behind it), and the game's own pad
+//! devices (what the game took from the platform, before its controls: LARP's native DualSense
+//! shows up here whatever path it takes). A menu logs one `pad sources:` line when it opens.
+//!
+//! Keys and buttons that work a menu keep the game's controls disabled until they are let go,
+//! so closing a menu with a held Backspace / Esc / B never reaches the game as a punch or pause.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -33,16 +40,100 @@ fn keyboard_busy(table: &KeyTable) -> bool {
     (1u8..=0xFE).any(|vk| table.vk_down(vk))
 }
 
-/// The player's pad for the menus: XInput, the bus, and GameInput combined.
+/// One tick's readings of the player's pad, from every source the menus know.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Sources {
+    /// XInput pads, the raw buttons input mods publish on the bus, test injections.
+    pub xinput_bus: PadState,
+    /// GameInput's current gamepad reading (`None`: no GameInput or no reading).
+    pub gameinput: Option<PadState>,
+    /// The game's own pad devices (`None`: not this game build, or no pad connected).
+    pub device: Option<PadState>,
+    /// A key or mouse button is down: the runtime may be turning keys into pad buttons.
+    pub keyboard_busy: bool,
+}
+
+impl Sources {
+    /// Reads every source now.
+    pub(crate) fn read(table: &KeyTable, now: u64) -> Self {
+        Sources {
+            xinput_bus: pad::read_game_pad(now),
+            gameinput: pad::read_gameinput().map(|g| g.to_pad_state()),
+            device: pad::read_game_devices(),
+            keyboard_busy: keyboard_busy(table),
+        }
+    }
+
+    /// The pad the menus act on. XInput and the bus always count. GameInput and the game's
+    /// devices are where a runtime's keyboard stand-in pad shows up too (LARP turns Enter,
+    /// Backspace, Esc and the arrows into A, B, Menu and the D-pad), so they are left out while a
+    /// key is down: the keyboard already drives the menu as keys.
+    pub(crate) fn pad(&self) -> PadState {
+        let mut s = self.xinput_bus;
+        if !self.keyboard_busy {
+            for p in [self.gameinput, self.device].into_iter().flatten() {
+                s = combine(s, p);
+            }
+        }
+        s
+    }
+
+    /// One log line naming every source and what it reads, e.g. `pad sources: xinput/bus none,
+    /// gameinput reading 0x0000, game pad 0x1000, keyboard idle`.
+    pub(crate) fn describe(&self, gameinput_status: &str) -> String {
+        use core::fmt::Write;
+        let mut out = String::from("pad sources: xinput/bus ");
+        let x = self.xinput_bus;
+        if x.connected {
+            let _ = write!(out, "{:#06x}", x.buttons);
+        } else {
+            out.push_str("none");
+        }
+        out.push_str(", gameinput ");
+        match self.gameinput {
+            Some(g) => {
+                let _ = write!(out, "{:#06x}", g.buttons);
+            }
+            None => out.push_str(gameinput_status),
+        }
+        out.push_str(", game pad ");
+        match self.device {
+            Some(d) => {
+                let _ = write!(out, "{:#06x}", d.buttons);
+            }
+            None => out.push_str("none"),
+        }
+        out.push_str(if self.keyboard_busy { ", keyboard busy" } else { ", keyboard idle" });
+        out
+    }
+}
+
+/// The player's pad for the menus: every source combined ([`Sources::pad`]).
 pub(crate) fn menu_pad(table: &KeyTable, now: u64) -> PadState {
-    let s = pad::read_game_pad(now);
-    if keyboard_busy(table) {
-        return s;
-    }
-    match pad::read_gameinput() {
-        Some(gi) => combine(s, gi.to_pad_state()),
-        None => s,
-    }
+    Sources::read(table, now).pad()
+}
+
+/// Virtual keys a menu reads as navigation (arrows, Enter, Esc, Backspace, Page Up/Down, the
+/// numpad's 0/2/4/5/6/8). Runtimes and input mods turn some of them into game actions too
+/// (LARP: Backspace = B, a punch on foot), so the menu holds the game's controls back until they
+/// are let go.
+pub(crate) const MENU_VKS: [u8; 15] = [0x25, 0x26, 0x27, 0x28, 0x0D, 0x1B, 0x08, 0x21, 0x22, 0x60, 0x62, 0x64, 0x65, 0x66, 0x68];
+
+/// Pad buttons a menu reads (D-pad, A, B, LB, RB, both sticks in).
+pub(crate) const MENU_BUTTONS: u16 = pad::BTN_DPAD_UP
+    | pad::BTN_DPAD_DOWN
+    | pad::BTN_DPAD_LEFT
+    | pad::BTN_DPAD_RIGHT
+    | pad::BTN_A
+    | pad::BTN_B
+    | pad::BTN_LB
+    | pad::BTN_RB
+    | CHORD;
+
+/// Whether a key or button that worked the menu is still held: a menu key, one of `bound` (the
+/// menu's own hotkeys), or a menu button on the pad.
+pub(crate) fn menu_input_held(table: &KeyTable, bound: &[u8], pad: &PadState) -> bool {
+    MENU_VKS.iter().chain(bound).any(|&vk| table.vk_down(vk)) || pad.buttons & MENU_BUTTONS != 0
 }
 
 /// Both readings of the same pad: buttons held in either, the stronger stick and trigger.
@@ -181,6 +272,70 @@ mod tests {
         assert!(!c.pressed(true), "held: once");
         assert!(!c.pressed(false));
         assert!(c.pressed(true), "pressed again");
+    }
+
+    fn table(vks: &[u8]) -> KeyTable {
+        let mut t = KeyTable([0u8; 256]);
+        for &vk in vks {
+            t.0[vk as usize] = 0x80; // down
+        }
+        t
+    }
+
+    #[test]
+    fn a_dualsense_seen_only_by_the_game_still_drives_the_menu() {
+        // LARP + native DualSense: no XInput pad, nothing on the bus, GameInput may be missing; the
+        // game's own pad device has L3 + R3.
+        let dev = PadState { buttons: CHORD, connected: true, ..Default::default() };
+        let s = Sources { device: Some(dev), ..Default::default() };
+        assert_eq!(s.pad().buttons & CHORD, CHORD);
+        let s = Sources { gameinput: Some(PadState { buttons: pad::BTN_A, connected: true, ..Default::default() }), ..s };
+        assert_eq!(s.pad().buttons, CHORD | pad::BTN_A, "both read, one pad");
+    }
+
+    #[test]
+    fn keyboard_stand_in_pad_is_ignored_while_a_key_is_down() {
+        // Backspace held: LARP's stand-in pad shows B on GameInput and on the game's device.
+        let b = PadState { buttons: pad::BTN_B, connected: true, ..Default::default() };
+        let s = Sources { gameinput: Some(b), device: Some(b), keyboard_busy: true, ..Default::default() };
+        assert_eq!(s.pad().buttons, 0);
+        // XInput / the bus still count (a real Xbox pad is never a key).
+        let s = Sources { xinput_bus: b, ..s };
+        assert_eq!(s.pad().buttons, pad::BTN_B);
+    }
+
+    #[test]
+    fn source_line_names_every_source() {
+        let s = Sources {
+            device: Some(PadState { buttons: pad::BTN_A, connected: true, ..Default::default() }),
+            ..Default::default()
+        };
+        assert_eq!(
+            s.describe("no GameInputCreate"),
+            "pad sources: xinput/bus none, gameinput no GameInputCreate, game pad 0x1000, keyboard idle"
+        );
+        let s = Sources {
+            xinput_bus: PadState { connected: true, ..Default::default() },
+            gameinput: Some(PadState::default()),
+            keyboard_busy: true,
+            ..Default::default()
+        };
+        assert_eq!(s.describe("reading"), "pad sources: xinput/bus 0x0000, gameinput 0x0000, game pad none, keyboard busy");
+    }
+
+    #[test]
+    fn menu_keys_hold_the_game_back_until_let_go() {
+        let idle = PadState::default();
+        assert!(!menu_input_held(&table(&[]), &[], &idle));
+        for vk in [0x08u8, 0x1B, 0x0D, 0x25, 0x26, 0x27, 0x28] {
+            assert!(menu_input_held(&table(&[vk]), &[], &idle), "vk {vk:#x}");
+        }
+        assert!(!menu_input_held(&table(&[b'W']), &[], &idle), "movement keys are not the menu's");
+        assert!(menu_input_held(&table(&[0x75]), &[0x75], &idle), "the menu's own hotkey (F6)");
+        let b = PadState { buttons: pad::BTN_B, connected: true, ..Default::default() };
+        assert!(menu_input_held(&table(&[]), &[], &b));
+        let x = PadState { buttons: pad::BTN_X, connected: true, ..Default::default() };
+        assert!(!menu_input_held(&table(&[]), &[], &x));
     }
 
     #[test]

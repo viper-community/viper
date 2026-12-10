@@ -73,6 +73,42 @@ pub const KEYBOARD_CURRENT: u32 = 0x09AB_1AE8;
 pub const KEYBOARD_BUFFER: usize = 256;
 pub const KEY_DOWN: u8 = 0x80;
 
+/// The game's four pad devices (static data, constructed in a row by the input init at
+/// `0x0439_E64A..0x0439_E67D`), [`PAD_DEVICE_STRIDE`] apart. Each one's update (vtable slot 2,
+/// `0x007A_4150`) takes the pad's reading from the platform (GameInput, whatever the runtime puts
+/// behind it) and writes it here before any control action is computed, so these fields read the
+/// same while a control-action disable is in force.
+pub const PAD_DEVICES: u32 = 0x09AB_1CE0;
+pub const PAD_DEVICE_COUNT: usize = 4;
+pub const PAD_DEVICE_STRIDE: usize = 0x4B0;
+/// The device class's vtable (written by its constructor `0x05B1_5FE0`); a check that the address
+/// really holds a pad device.
+pub const PAD_DEVICE_VTABLE: u32 = 0x065F_1CC0;
+/// u8: 1 while a pad is connected (`[rsi+0x28]` in the update).
+pub const PAD_DEVICE_CONNECTED: usize = 0x28;
+/// f32 x4: left x, -left y, right x, -right y (`[rsi+0x498]`, the reading's sticks, y negated).
+pub const PAD_DEVICE_STICKS: usize = 0x498;
+/// u32: buttons down, bit = the game's button index ([`PAD_DEVICE_BUTTON_BITS`]); written by
+/// `0x0439_EEB0` (`or/and [rcx+0x4A8], 1 << index`).
+pub const PAD_DEVICE_BUTTONS: usize = 0x4A8;
+/// `(game button index, GameInputGamepadButtons bit)`, as the update maps them (`0x007A_4327..`).
+pub const PAD_DEVICE_BUTTON_BITS: [(u8, u32); 14] = [
+    (2, 0x0400),  // left shoulder
+    (3, 0x0800),  // right shoulder
+    (4, 0x0020),  // Y
+    (5, 0x0008),  // B
+    (6, 0x0004),  // A
+    (7, 0x0010),  // X
+    (8, 0x0002),  // view
+    (9, 0x1000),  // left stick
+    (10, 0x2000), // right stick
+    (11, 0x0001), // menu
+    (12, 0x0040), // up
+    (13, 0x0200), // right
+    (14, 0x0080), // down
+    (15, 0x0100), // left
+];
+
 // =================================================================================================
 // Local player, entities, pools
 // =================================================================================================

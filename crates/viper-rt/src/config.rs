@@ -497,6 +497,7 @@ mod tests {
                 update: true,
                 profile_ms: 0,
                 profile_actions: false,
+                pad_menu: true,
             }
         );
         assert_eq!(bad.len(), 2, "{bad:?}");

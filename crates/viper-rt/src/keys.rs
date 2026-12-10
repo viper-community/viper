@@ -686,6 +686,11 @@ impl Hotkeys {
         &self.bindings[index]
     }
 
+    /// [`Hotkeys::bindings`], empty for an index that was never added.
+    pub fn bindings_or_none(&self, index: usize) -> &[Chord] {
+        self.bindings.get(index).map_or(&[], |b| b.as_slice())
+    }
+
     /// Indices (in binding order) of the chords pressed since the last poll.
     pub fn poll(&mut self, ks: &dyn KeyState) -> Vec<usize> {
         self.poll_inner(ks, None)

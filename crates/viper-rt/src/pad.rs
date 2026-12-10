@@ -6,7 +6,7 @@
 //! controllers work seamlessly even while game input is suppressed during an open mod menu.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU64, AtomicU8, Ordering};
 
 use crate::keys::RELEASE_DEBOUNCE_MS;
 
@@ -241,7 +241,7 @@ impl GameInputGamepad {
         let axis = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0) as i16;
         let trigger = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u8;
         PadState {
-            buttons: GAMEINPUT_BUTTONS.iter().filter(|(gi, _)| self.buttons & gi != 0).fold(0, |b, (_, x)| b | x),
+            buttons: gameinput_to_xinput(self.buttons),
             left_stick_x: axis(self.left_x),
             left_stick_y: axis(self.left_y),
             left_trigger: trigger(self.left_trigger),
@@ -251,13 +251,128 @@ impl GameInputGamepad {
     }
 }
 
+/// `GameInputGamepadButtons` bits as `XINPUT_GAMEPAD_*` bits.
+pub fn gameinput_to_xinput(bits: u32) -> u16 {
+    GAMEINPUT_BUTTONS.iter().filter(|(gi, _)| bits & gi != 0).fold(0, |b, (_, x)| b | x)
+}
+
+/// The game's pad-device button mask (bit = the game's button index) as `XINPUT_GAMEPAD_*` bits.
+pub fn device_to_xinput(mask: u32) -> u16 {
+    let gi = viper_layout::game::PAD_DEVICE_BUTTON_BITS
+        .iter()
+        .filter(|(index, _)| mask & (1u32 << index) != 0)
+        .fold(0, |b, (_, gi)| b | gi);
+    gameinput_to_xinput(gi)
+}
+
+/// One of the game's own pad devices, as its update left it ([`read_game_devices`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GameDevicePad {
+    pub connected: bool,
+    /// Bit = the game's button index ([`viper_layout::game::PAD_DEVICE_BUTTON_BITS`]).
+    pub buttons: u32,
+    /// Left x, left y (up positive).
+    pub left: (f32, f32),
+}
+
+impl GameDevicePad {
+    /// The same pad as an XInput-style [`PadState`].
+    pub fn to_pad_state(&self) -> PadState {
+        let axis = |v: f32| if v.is_finite() { (v.clamp(-1.0, 1.0) * 32767.0) as i16 } else { 0 };
+        PadState {
+            buttons: device_to_xinput(self.buttons),
+            left_stick_x: axis(self.left.0),
+            left_stick_y: axis(self.left.1),
+            left_trigger: 0,
+            right_trigger: 0,
+            connected: self.connected,
+        }
+    }
+}
+
+/// The pads as the game itself holds them: its four pad devices, filled from the platform's
+/// reading (GameInput or whatever the runtime puts behind it: a native DualSense under LARP, an
+/// Xbox pad, a runtime's keyboard stand-in pad) before control actions are computed. The most
+/// direct source there is: it does not depend on how the runtime hands the game its pad, and it
+/// reads the same while a mod menu disables the game's controls. `None`: not linked into a game
+/// build with these devices, or no pad connected. Connected pads are combined.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub fn read_game_devices() -> Option<PadState> {
+    use viper_layout::game as g;
+    if !crate::link::is_linked() {
+        return None;
+    }
+    let vtable = crate::link::game_addr(g::PAD_DEVICE_VTABLE);
+    let mut out: Option<PadState> = None;
+    for i in 0..g::PAD_DEVICE_COUNT {
+        let dev = crate::link::game_addr(g::PAD_DEVICES) + i * g::PAD_DEVICE_STRIDE;
+        // SAFETY: static data of the linked game image (the devices are constructed at start; the
+        // vtable check below rejects anything else).
+        let pad = unsafe {
+            use core::ptr::read_volatile as rd;
+            if rd(dev as *const usize) != vtable {
+                continue;
+            }
+            GameDevicePad {
+                connected: rd((dev + g::PAD_DEVICE_CONNECTED) as *const u8) == 1,
+                buttons: rd((dev + g::PAD_DEVICE_BUTTONS) as *const u32),
+                left: (
+                    rd((dev + g::PAD_DEVICE_STICKS) as *const f32),
+                    -rd((dev + g::PAD_DEVICE_STICKS + 4) as *const f32),
+                ),
+            }
+        };
+        if !pad.connected {
+            continue;
+        }
+        let s = pad.to_pad_state();
+        out = Some(match out {
+            None => s,
+            Some(o) => PadState {
+                buttons: o.buttons | s.buttons,
+                left_stick_x: stronger_axis(o.left_stick_x, s.left_stick_x),
+                left_stick_y: stronger_axis(o.left_stick_y, s.left_stick_y),
+                left_trigger: 0,
+                right_trigger: 0,
+                connected: true,
+            },
+        });
+    }
+    out
+}
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+pub fn read_game_devices() -> Option<PadState> {
+    None
+}
+
+/// What the last [`read_gameinput`] found, for the menus' source line.
+static GAMEINPUT_STATUS: AtomicU8 = AtomicU8::new(0);
+const GI_UNTRIED: u8 = 0;
+const GI_NO_IMPORT: u8 = 1;
+const GI_CREATE_FAILED: u8 = 2;
+const GI_NO_READING: u8 = 3;
+const GI_READING: u8 = 4;
+
+/// The last [`read_gameinput`]'s outcome: `untried`, `no GameInputCreate`, `create failed`,
+/// `no reading`, `reading`.
+pub fn gameinput_status() -> &'static str {
+    match GAMEINPUT_STATUS.load(Ordering::Relaxed) {
+        GI_NO_IMPORT => "no GameInputCreate",
+        GI_CREATE_FAILED => "create failed",
+        GI_NO_READING => "no reading",
+        GI_READING => "reading",
+        GI_UNTRIED | _ => "untried",
+    }
+}
+
 /// The pad the game reads, through GameInput (the API the game takes its pad from): Xbox pads, a
 /// DualSense the runtime presents as a pad, a scripted test pad. Unlike the game's controls, it
 /// reads the same while the game's control actions are disabled (an open mod menu disables them),
 /// and unlike XInput it sees every pad the game sees. `None`: no GameInput or no pad reading.
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub fn read_gameinput() -> Option<GameInputGamepad> {
-    use core::sync::atomic::{AtomicU8, AtomicUsize};
+    use core::sync::atomic::AtomicUsize;
     // 0 = not tried, 1 = being created, 2 = ready, 3 = unavailable.
     static STATE: AtomicU8 = AtomicU8::new(0);
     static GAME_INPUT: AtomicUsize = AtomicUsize::new(0);
@@ -270,10 +385,18 @@ pub fn read_gameinput() -> Option<GameInputGamepad> {
         2 => {}
         0 if STATE.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() => {
             // SAFETY: the game image is mapped (we run inside it); `GameInputCreate` takes an out pointer.
-            let gi = unsafe { gameinput_create() }.and_then(|create| {
+            let create = unsafe { gameinput_create() };
+            if create.is_none() {
+                GAMEINPUT_STATUS.store(GI_NO_IMPORT, Ordering::Relaxed);
+            }
+            let gi = create.and_then(|create| {
                 let create: Create = unsafe { core::mem::transmute(create) };
                 let mut gi = 0usize;
-                (unsafe { create(&mut gi) } >= 0 && gi != 0).then_some(gi)
+                let ok = unsafe { create(&mut gi) } >= 0 && gi != 0;
+                if !ok {
+                    GAMEINPUT_STATUS.store(GI_CREATE_FAILED, Ordering::Relaxed);
+                }
+                ok.then_some(gi)
             });
             match gi {
                 Some(gi) => {
@@ -296,12 +419,14 @@ pub fn read_gameinput() -> Option<GameInputGamepad> {
         let current: CurrentReading = core::mem::transmute(*vt.add(4));
         let mut reading = 0usize;
         if current(gi, KIND_GAMEPAD, 0, &mut reading) < 0 || reading == 0 {
+            GAMEINPUT_STATUS.store(GI_NO_READING, Ordering::Relaxed);
             return None;
         }
         let rvt = *(reading as *const *const usize);
         let mut state = GameInputGamepad::default();
         let ok = core::mem::transmute::<usize, GamepadState>(*rvt.add(22))(reading, &mut state);
         core::mem::transmute::<usize, Release>(*rvt.add(2))(reading);
+        GAMEINPUT_STATUS.store(if ok { GI_READING } else { GI_NO_READING }, Ordering::Relaxed);
         ok.then_some(state)
     }
 }
@@ -440,6 +565,27 @@ mod tests {
         assert_eq!(p.left_stick_x, -16383);
         assert_eq!(p.right_trigger, 255);
         assert!(p.connected);
+    }
+
+    #[test]
+    fn game_device_buttons_map_like_the_update() {
+        // The update's indices: 5 = B, 6 = A, 9/10 = sticks in, 12..15 = up, right, down, left.
+        assert_eq!(device_to_xinput(1 << 6), BTN_A);
+        assert_eq!(device_to_xinput(1 << 5), BTN_B);
+        assert_eq!(device_to_xinput((1 << 9) | (1 << 10)), BTN_LEFT_THUMB | BTN_RIGHT_THUMB);
+        assert_eq!(
+            device_to_xinput((1 << 12) | (1 << 13) | (1 << 14) | (1 << 15)),
+            BTN_DPAD_UP | BTN_DPAD_RIGHT | BTN_DPAD_DOWN | BTN_DPAD_LEFT
+        );
+        assert_eq!(device_to_xinput((1 << 2) | (1 << 3)), BTN_LB | BTN_RB);
+        assert_eq!(device_to_xinput((1 << 11) | (1 << 8)), BTN_START | BTN_BACK);
+        assert_eq!(device_to_xinput(0b11 | (1 << 20)), 0, "indices the update never writes");
+        let d = GameDevicePad { connected: true, buttons: 1 << 6, left: (0.0, 1.0) };
+        let s = d.to_pad_state();
+        assert!(s.is_down(PadButton::A) && s.is_down(PadButton::Up));
+        let nan = GameDevicePad { connected: true, buttons: 0, left: (f32::NAN, -2.0) };
+        assert_eq!(nan.to_pad_state().left_stick_x, 0);
+        assert!(nan.to_pad_state().is_down(PadButton::Down));
     }
 
     #[test]
