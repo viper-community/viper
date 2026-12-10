@@ -911,7 +911,6 @@ fn scan_installed_mods(game_dir: &Path, store_mods: &[UiStoreMod]) -> Vec<UiInst
         let custom_ui_html = std::fs::read_to_string(mods_dir.join(format!("{stem}.ui.html")))
             .or_else(|_| std::fs::read_to_string(mods_dir.join(&stem).join("ui.html")))
             .ok();
-        let catalog_match = store_mods.iter().find(|m| m.file.eq_ignore_ascii_case(&dll_name));
         let mp_match = mp_state
             .installed
             .iter()
@@ -920,6 +919,16 @@ fn scan_installed_mods(game_dir: &Path, store_mods: &[UiStoreMod]) -> Vec<UiInst
             .installed
             .iter()
             .find(|(_, i)| i.file.eq_ignore_ascii_case(&dll_name));
+        // VIper's own K&M copy is not the store's K&M fork, which shares the file name (see
+        // `fetch_store_mods`): unless the fork was installed, don't pair the two.
+        let builtin_kbm = dll_name.eq_ignore_ascii_case(viper_patch::mods::BUILT_IN_KBM_FILE)
+            && mp_match.is_none()
+            && store_match.is_none()
+            && viper_patch::mods::built_in_version(game_dir, &dll_name).is_some();
+        let catalog_match = store_mods
+            .iter()
+            .find(|m| m.file.eq_ignore_ascii_case(&dll_name))
+            .filter(|m| !builtin_kbm || m.installed.is_some());
 
         let store_id = catalog_match
             .map(|m| m.id.clone())
@@ -934,7 +943,8 @@ fn scan_installed_mods(game_dir: &Path, store_mods: &[UiStoreMod]) -> Vec<UiInst
         let installed_version = catalog_match
             .and_then(|m| m.installed.clone())
             .or_else(|| mp_match.map(|(_, r)| r.version.clone()))
-            .or_else(|| store_match.map(|(_, i)| i.version.clone()));
+            .or_else(|| store_match.map(|(_, i)| i.version.clone()))
+            .or_else(|| builtin_kbm.then(|| viper_patch::mods::built_in_version(game_dir, &dll_name)).flatten());
         let replaced_by = catalog_match.and_then(|c| catalog_successor(store_mods, c)).map(|n| UiReplacement {
             id: n.id.clone(),
             name: n.name.clone(),
@@ -1446,6 +1456,15 @@ fn fetch_store_mods(game_dir: Option<&Path>) -> Result<Vec<UiStoreMod>, String> 
                 .is_some_and(|h| !m.sha256.is_empty() && h.eq_ignore_ascii_case(&m.sha256));
             if same_hash {
                 m.installed = Some(m.version.clone());
+            } else if m.file.eq_ignore_ascii_case(viper_patch::mods::BUILT_IN_KBM_FILE)
+                && !mp_state.installed.get(&m.id).is_some_and(|r| {
+                    disk_sha.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(&r.sha256))
+                })
+                && viper_patch::mods::built_in_version(game_dir, &m.file).is_some()
+            {
+                // The store's `viper_kbm.dll` is a separate fork that shares the file name. VIper's
+                // own K&M copy is not an installed copy of it, so it is not offered as its update.
+                m.installed = None;
             } else if let Some(v) = viper_patch::mods::built_in_version(game_dir, &m.file).filter(|v| {
                 // Same version from this file's own Marketplace record: republished in place, so
                 // fall through to `-old` below. Otherwise it is VIper's own (bundled) copy.

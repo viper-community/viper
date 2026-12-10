@@ -332,8 +332,13 @@ pub fn built_in_version(game_dir: &Path, dll_file: &str) -> Option<String> {
         let bundled = easy::default_mod().map(|d| (d, easy::default_mod_version().unwrap_or(env!("CARGO_PKG_VERSION"))));
         managed_built_in_version(game_dir, BUILT_IN_FILE, BUILT_IN_STATE, bundled, SHIPPED_BUILT_INS)
     } else if dll_file.eq_ignore_ascii_case(BUILT_IN_KBM_FILE) {
-        let bundled = easy::default_kbm_mod().map(|d| (d, easy::default_kbm_version().unwrap_or(env!("CARGO_PKG_VERSION"))));
+        let bundled_version = easy::default_kbm_version().unwrap_or(env!("CARGO_PKG_VERSION"));
+        let bundled = easy::default_kbm_mod().map(|d| (d, bundled_version));
+        // A copy an older VIper seeded without recording its version reads "0.0.0" (the trainer needs
+        // that so a store update is offered). The K&M is never updated from the store, and seeding
+        // puts the bundled copy there on the next Play, so show the bundled version instead.
         managed_built_in_version(game_dir, BUILT_IN_KBM_FILE, BUILT_IN_KBM_STATE, bundled, &[])
+            .map(|v| if v == "0.0.0" { bundled_version.to_string() } else { v })
     } else {
         None
     }
@@ -856,6 +861,22 @@ mod tests {
         assert!(!seed_built_in(&d, &kbm_spec).unwrap());
         assert_eq!(std::fs::read(&kbm_file).unwrap(), kbm_new);
 
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// An older VIper's K&M copy whose state record has no version shows the bundled version,
+    /// never "v0.0.0" (that placeholder is only for the trainer's store-update check).
+    #[test]
+    fn unversioned_kbm_record_shows_the_bundled_version() {
+        let d = tmp("kbm-unversioned");
+        let m = dir(&d);
+        std::fs::create_dir_all(&m).unwrap();
+        let old = fake_pe(b"kbm-seeded-by-0.2.24");
+        std::fs::write(m.join(BUILT_IN_KBM_FILE), &old).unwrap();
+        std::fs::write(m.join(BUILT_IN_KBM_STATE), crate::signed::sha256_hex(&old)).unwrap();
+        let want = easy::default_kbm_version().unwrap_or(env!("CARGO_PKG_VERSION"));
+        assert_eq!(built_in_version(&d, BUILT_IN_KBM_FILE).as_deref(), Some(want));
+        assert_ne!(built_in_version(&d, BUILT_IN_KBM_FILE).as_deref(), Some("0.0.0"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
