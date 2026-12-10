@@ -375,6 +375,7 @@ struct UiState<'a> {
     beta_enabled: bool,
     show_console: bool,
     offline_mode: bool,
+    favorite_mods: &'a [String],
     performance_mode: bool,
     preload_jobs: u32,
     ram_gb: Option<u64>,
@@ -436,6 +437,7 @@ enum IpcAction {
     FetchRuntimeReleases { runtime: String },
     AddRuntime { kind: String, name: String, value: String },
     RemoveRuntime { id: String },
+    SetFavoriteMods { ids: Vec<String> },
     BrowseVictory,
     PickFile { target: String },
     PickGameExe,
@@ -535,6 +537,7 @@ struct Shared {
     beta_enabled: bool,
     show_console: bool,
     offline_mode: bool,
+    favorite_mods: Vec<String>,
     performance_mode: bool,
     preload_jobs: u32,
     ram_gb: Option<u64>,
@@ -609,6 +612,7 @@ impl Shared {
             show_console: false,
             offline_mode: false,
             performance_mode: false,
+            favorite_mods: Vec::new(),
             preload_jobs: 0,
             ram_gb: None,
             vram_gb: None,
@@ -670,6 +674,7 @@ impl Shared {
         self.show_console = old.show_console;
         self.offline_mode = old.offline_mode;
         self.performance_mode = old.performance_mode;
+        self.favorite_mods = old.favorite_mods;
         self.preload_jobs = old.preload_jobs;
         self.ram_gb = old.ram_gb;
         self.vram_gb = old.vram_gb;
@@ -844,12 +849,53 @@ fn extract_html_title(html: &str) -> Option<String> {
     let lower = html.to_ascii_lowercase();
     let start = lower.find("<title>")? + "<title>".len();
     let end = start + lower[start..].find("</title>")?;
-    let title = html[start..end].trim();
+    let title = decode_html_entities(html[start..end].trim());
     if title.is_empty() || title.len() > 64 {
         None
     } else {
-        Some(title.to_string())
+        Some(title)
     }
+}
+
+/// Decodes the character references a page `<title>` uses (`&amp;`, `&lt;`, `&#39;`, `&#x2019;`,
+/// ...), so "Keyboard &amp; Mouse Settings" reads "Keyboard & Mouse Settings". Unknown ones stay.
+fn decode_html_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let decoded = rest.find(';').filter(|&j| j <= 10).and_then(|j| {
+            let name = &rest[1..j];
+            let ch = match name {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                _ => name
+                    .strip_prefix("#x")
+                    .or_else(|| name.strip_prefix("#X"))
+                    .and_then(|h| u32::from_str_radix(h, 16).ok())
+                    .or_else(|| name.strip_prefix('#').and_then(|d| d.parse().ok()))
+                    .and_then(char::from_u32),
+            };
+            ch.map(|c| (c, j))
+        });
+        match decoded {
+            Some((c, j)) => {
+                out.push(c);
+                rest = &rest[j + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn safe_mods_subpath(mods_dir: &Path, rel: &str) -> Option<PathBuf> {
@@ -2109,6 +2155,7 @@ fn build_ui_script(s: &Shared) -> Option<String> {
         show_console: s.show_console,
         offline_mode: s.offline_mode,
         performance_mode: s.performance_mode,
+        favorite_mods: &s.favorite_mods,
         preload_jobs: s.preload_jobs,
         ram_gb: s.ram_gb,
         vram_gb: s.vram_gb,
@@ -2642,6 +2689,18 @@ fn handle_ipc(hwnd: HWND, body: &str) {
             if let Some(dir) = dir {
                 if let Err(e) = viper_patch::update::set_preload_jobs(&dir, clamped) {
                     eprintln!("VIper: could not save preload jobs: {e}");
+                }
+            }
+        }
+        IpcAction::SetFavoriteMods { ids } => {
+            let dir = {
+                let mut s = state();
+                s.favorite_mods = ids.clone();
+                s.program_dir.clone()
+            };
+            if let Some(dir) = dir {
+                if let Err(e) = viper_patch::update::set_favorite_mods(&dir, &ids) {
+                    eprintln!("VIper: could not save favorites: {e}");
                 }
             }
         }
@@ -3752,6 +3811,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                         });
                     }
                     s.runtime_recommendation = Some(recommendation);
+                    s.favorite_mods = viper_patch::update::favorite_mods(&dir);
                     s.program_dir = Some(dir);
                     s.selected_runtime = selected;
                     s.runtimes = saved;
@@ -3766,6 +3826,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     }
                 }
                 Msg::Beta(enabled, dir) => {
+                    s.favorite_mods = viper_patch::update::favorite_mods(&dir);
                     s.program_dir = Some(dir);
                     s.beta_enabled = enabled;
                 }
@@ -4342,6 +4403,28 @@ mod supersede_tests {
         assert!(viper_patch::update::saved_runtimes(&dir).iter().all(|r| r.id != rt.id));
         assert_eq!(viper_patch::update::selected_runtime(&dir), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Marketplace favorites live in the launcher's state (the page is `about:blank`, where
+    /// localStorage throws): `{"type":"set_favorite_mods","ids":[...]}` saves them, and a restart
+    /// reads them back.
+    #[test]
+    fn favorite_mods_ipc_saves_and_reloads() {
+        let action: IpcAction = serde_json::from_str(r#"{"type":"set_favorite_mods","ids":["vicefy","weather-fix","vicefy"," "]}"#).unwrap();
+        let IpcAction::SetFavoriteMods { ids } = action else { panic!("not SetFavoriteMods") };
+        let dir = std::env::temp_dir().join(format!("viper-favs-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        viper_patch::update::set_favorite_mods(&dir, &ids).unwrap();
+        assert_eq!(viper_patch::update::favorite_mods(&dir), vec!["vicefy".to_string(), "weather-fix".to_string()]);
+        viper_patch::update::set_favorite_mods(&dir, &[]).unwrap();
+        assert!(viper_patch::update::favorite_mods(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn page_titles_decode_character_references() {
+        assert_eq!(extract_html_title("<title>Keyboard &amp; Mouse Settings</title>").as_deref(), Some("Keyboard & Mouse Settings"));
+        assert_eq!(decode_html_entities("Tom&#39;s &#x2019;mod&#8217; &unknown; & done"), "Tom's \u{2019}mod\u{2019} &unknown; & done");
     }
 
     #[test]

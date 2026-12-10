@@ -220,6 +220,9 @@ struct UpdateState {
     /// Share one save folder across all runtimes (default `true` when unset).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     share_saves: Option<bool>,
+    /// Store mod ids the player starred in the Mod Marketplace.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    favorite_mods: Vec<String>,
     /// Previously added VIctory / custom runtimes (must stay last: TOML requires tables/arrays-of-tables after scalars).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     runtimes: Vec<RuntimeEntry>,
@@ -279,6 +282,26 @@ pub fn offline_mode(dir: &Path) -> bool {
 pub fn set_offline_mode(dir: &Path, enabled: bool) -> Result<(), String> {
     let mut state = UpdateState::load(dir);
     state.offline_mode = enabled;
+    state.save(dir)
+}
+
+/// The store mod ids starred as favorites in the Mod Marketplace, saved in `dir`.
+pub fn favorite_mods(dir: &Path) -> Vec<String> {
+    UpdateState::load(dir).favorite_mods
+}
+
+/// Saves the Mod Marketplace favorites (store mod ids; blanks and duplicates dropped) in `dir`.
+pub fn set_favorite_mods(dir: &Path, ids: &[String]) -> Result<(), String> {
+    let mut state = UpdateState::load(dir);
+    let mut clean: Vec<String> = Vec::new();
+    for id in ids {
+        let id = id.trim();
+        if !id.is_empty() && id.len() <= 128 && !clean.iter().any(|c| c == id) {
+            clean.push(id.to_string());
+        }
+    }
+    clean.truncate(1000);
+    state.favorite_mods = clean;
     state.save(dir)
 }
 
@@ -1300,6 +1323,19 @@ impl Drop for Lock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn favorite_mods_persist_cleaned_and_keep_runtimes_last() {
+        let dir = std::env::temp_dir().join(format!("viper-update-favs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        add_runtime(&dir, "My LARP", RuntimeKind::Custom { command: "larp.exe run".into() }).unwrap();
+        set_favorite_mods(&dir, &["a".into(), " ".into(), "b".into(), "a".into()]).unwrap();
+        assert_eq!(favorite_mods(&dir), vec!["a".to_string(), "b".to_string()]);
+        // The state file still parses with the runtimes table after the favorites array.
+        assert_eq!(saved_runtimes(&dir).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn entry(path: &str, data: &[u8], keep: bool, optional: bool) -> FileEntry {
         FileEntry {

@@ -1340,6 +1340,13 @@ body {
   flex-direction: column;
 }
 
+/* A modal (runtime picker, mod details) lives inside .content, whose stacking context sits below
+   the drawer's; lift it while one is open so the drawer never covers the modal's left edge. */
+.content:has(.modal-backdrop),
+.content.has-modal {
+  z-index: 60;
+}
+
 .view {
   display: flex;
   flex-direction: column;

@@ -216,7 +216,7 @@ fn show(all: &[store::Listing], query: Option<&str>) -> Result<(), String> {
     for l in rows {
         let status = match (&l.installed, l.compatible) {
             (_, false) => " [needs another VIper version]".to_string(),
-            (Some(v), _) if v != &l.m.version => format!(" [installed {v}, update available]"),
+            (Some(v), _) if crate::signed::wants_update(v, &l.m.version) => format!(" [installed {v}, update available]"),
             (Some(_), _) => " [installed]".to_string(),
             (None, _) => String::new(),
         };

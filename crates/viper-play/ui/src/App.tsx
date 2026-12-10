@@ -160,6 +160,8 @@ export interface LauncherState {
   showConsole?: boolean;
   offlineMode?: boolean;
   performanceMode?: boolean;
+  /** Marketplace favorites saved by the launcher (store mod ids). */
+  favoriteMods?: string[];
   preloadJobs?: number;
   ramGb?: number | null;
   vramGb?: number | null;
@@ -1243,9 +1245,15 @@ export default function App() {
       if (next.has(id)) next.delete(id);
       else next.add(id);
       saveFavoriteMods(next);
+      // The launcher keeps them (its page is about:blank, where localStorage throws).
+      send({ type: "set_favorite_mods", ids: Array.from(next) });
       return next;
     });
   };
+  const hostFavorites = state.favoriteMods;
+  useEffect(() => {
+    if (Array.isArray(hostFavorites)) setFavoriteMods(new Set(hostFavorites));
+  }, [hostFavorites ? hostFavorites.join("\u0000") : null]);
   const clearMarketplaceFilters = () => {
     setSearch("");
     setCreatorFilter("all");
@@ -2313,7 +2321,7 @@ export default function App() {
     .filter(Boolean);
 
   const hasUpgrades =
-    visibleStoreMods.some((m) => m.installed && m.installed !== m.version && m.compatible) ||
+    visibleStoreMods.some((m) => isModUpdateAvailable(m)) ||
     state.installedMods.some((m) => Boolean(m.replacedBy));
 
   return (
@@ -2541,7 +2549,7 @@ export default function App() {
             {drawerOpen && (
               <>
                 <span className="nav-label">Mod Settings</span>
-                <span className="nav-badge">{state.installedMods.length}</span>
+                <span className="nav-badge">{state.installedMods.filter((m) => !m.native).length}</span>
               </>
             )}
           </button>
@@ -2749,27 +2757,8 @@ export default function App() {
               </button>
             )}
 
-            <div className="drawer-credits">
-              Runtime:{" "}
-              <button
-                type="button"
-                className="credit-link"
-                onClick={() =>
-                  send({ type: "open_url", url: "https://github.com/trustno1-coder/VIctory-NVIDIA" })
-                }
-              >
-                VIctory-NVIDIA
-              </button>{" "}
-              /{" "}
-              <button
-                type="button"
-                className="credit-link"
-                onClick={() =>
-                  send({ type: "open_url", url: "https://github.com/Marvisak/VIctory" })
-                }
-              >
-                VIctory
-              </button>
+            <div className="drawer-credits" title="The runtime Play starts">
+              Runtime: <span className="credit-runtime">{activeRuntimeTitle}</span>
             </div>
           </div>
         )}
@@ -3925,7 +3914,7 @@ export default function App() {
               <div className="mod-grid">
                 {filteredStore.map((m) => {
                   const busy = state.storeBusyId === m.id;
-                  const needsUpdate = Boolean(m.installed && m.installed !== m.version);
+                  const needsUpdate = Boolean(m.installed && wantsUpdate(m.installed, m.version));
                   const author = normalizeAuthor(m.author);
                   const isFav = favoriteMods.has(m.id);
                   return (
@@ -4017,7 +4006,7 @@ export default function App() {
               const busy = state.storeBusyId === m.id;
               const comingSoon = isComingSoon(m);
               const maintenance = isMaintenanceRequired(m);
-              const needsUpdate = Boolean(m.installed && m.installed !== m.version);
+              const needsUpdate = Boolean(m.installed && wantsUpdate(m.installed, m.version));
               const author = normalizeAuthor(m.author);
               const isFav = favoriteMods.has(m.id);
               const modTags = normalizeModTags(m.tags);
