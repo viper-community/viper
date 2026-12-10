@@ -2,6 +2,14 @@
 
 All notable changes to VIper are documented here.
 
+## v0.2.25-beta.1 - 2026-12-09
+> Updating the F4 Trainer (Default Mod) from the Mod Marketplace now sticks: VIper no longer puts its bundled copy back on every Play. The launcher fetches a newer store Trainer on its own and shows the version you really have.
+
+- **Store updates of built-in mods are kept**: 0.2.24 treated any `viper_trainer.dll` whose SHA-256 appeared in `mods/.viper-marketplace.json` as its own bundled copy and replaced it with the bundled Trainer 0.2.38 on every Play, so updating to the store's 0.2.40 never stuck ("v0.2.40-old (v0.2.40 available)"). A copy installed from the Marketplace or the signed store is now replaced only when the bundled version is strictly newer than the recorded one, and the built-in state file records the bundled version.
+- **Automatic Trainer update**: when the Marketplace catalog loads, a store version of the F4 Trainer (Default Mod) that is strictly newer than VIper's own copy is downloaded and installed (once per version per session). A player's own build or a disabled copy is never touched, and the built-in Keyboard & Mouse mod is never replaced automatically.
+- **Correct installed version**: the Mods tab shows the version of VIper's bundled built-in copy (for example `v0.2.38 (v0.2.40 available)`) instead of `v0.2.40-old`.
+- Bundles the same Trainer 0.2.38 and K&M builds as 0.2.24, labelled with their real versions.
+
 ## v0.2.24 - 2026-12-08
 - **Unified Saves Across All Runtimes & Saves Manager**: Added a **Saves** card in Settings with **Share Saves Across Runtimes** (enabled by default, unifying `VICTORY_DATA_DIR`, `DARNER_DATA_DIR`, and `LARP_DATA_DIR` at `%LOCALAPPDATA%\VIper\data` and automatically backing up & syncing any strictly newer save from VIctory/Darner/LARP/custom folders on launch), plus **Open Folder**, **Scan / Refresh**, and **Import from Folder…** (with automatic timestamped backups before importing).
 - **Custom Runtime Settings (Extra CLI Flags & Env Vars)**: Added a **Custom Runtime Settings** card in Settings to configure custom `KEY=VALUE` environment variables (`VICTORY_*`, `DARNER_*`, `LARP_*`) and extra CLI arguments directly from the launcher GUI.

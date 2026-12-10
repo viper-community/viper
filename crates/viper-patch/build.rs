@@ -4,17 +4,50 @@
 // hot-reload host (mods/hotload) when it has been built.
 use std::path::PathBuf;
 
+fn read_package_version(cargo_toml: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(cargo_toml).ok()?;
+    let mut in_package = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_package = trimmed == "[package]";
+            continue;
+        }
+        if in_package {
+            if let Some(rest) = trimmed.strip_prefix("version") {
+                let rest = rest.trim_start();
+                if let Some(rest) = rest.strip_prefix('=') {
+                    let v = rest.trim().trim_matches('"').trim_matches('\'');
+                    if !v.is_empty() {
+                        return Some(v.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let path = std::env::var("VIPER_DEFAULT_MOD")
         .map(PathBuf::from)
         .unwrap_or_else(|_| manifest.join("../../mods/examples/trainer/target/x86_64-pc-windows-msvc/release/viper_trainer.dll"));
+    let trainer_toml = manifest.join("../../mods/examples/trainer/Cargo.toml");
     println!("cargo::rerun-if-env-changed=VIPER_DEFAULT_MOD");
+    println!("cargo::rerun-if-env-changed=VIPER_DEFAULT_MOD_VERSION");
     println!("cargo::rerun-if-changed={}", path.display());
+    println!("cargo::rerun-if-changed={}", trainer_toml.display());
     println!("cargo::rustc-check-cfg=cfg(viper_default_mod)");
     if path.exists() {
         println!("cargo::rustc-cfg=viper_default_mod");
         println!("cargo::rustc-env=VIPER_DEFAULT_MOD_PATH={}", path.canonicalize().unwrap().display());
+        let ver = std::env::var("VIPER_DEFAULT_MOD_VERSION")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| read_package_version(&trainer_toml))
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        println!("cargo::rustc-env=VIPER_DEFAULT_MOD_VERSION={ver}");
     }
     // The hot-reload host, linked when the game folder has a `hotreload` folder (build.sh builds it
     // first). VIPER_HOT_LOADER points at another build.
@@ -51,12 +84,21 @@ fn main() {
     let kbm = std::env::var("VIPER_KBM_MOD")
         .map(PathBuf::from)
         .unwrap_or_else(|_| manifest.join("../../mods/examples/kbm/target/x86_64-pc-windows-msvc/release/viper_kbm.dll"));
+    let kbm_toml = manifest.join("../../mods/examples/kbm/Cargo.toml");
     println!("cargo::rerun-if-env-changed=VIPER_KBM_MOD");
+    println!("cargo::rerun-if-env-changed=VIPER_DEFAULT_KBM_VERSION");
     println!("cargo::rerun-if-changed={}", kbm.display());
+    println!("cargo::rerun-if-changed={}", kbm_toml.display());
     println!("cargo::rustc-check-cfg=cfg(viper_default_kbm)");
     if kbm.exists() {
         println!("cargo::rustc-cfg=viper_default_kbm");
         println!("cargo::rustc-env=VIPER_DEFAULT_KBM_PATH={}", kbm.canonicalize().unwrap().display());
+        let ver = std::env::var("VIPER_DEFAULT_KBM_VERSION")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| read_package_version(&kbm_toml))
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        println!("cargo::rustc-env=VIPER_DEFAULT_KBM_VERSION={ver}");
     }
     let kbm_ui = manifest.join("../../mods/examples/kbm/viper_kbm.ui.html");
     println!("cargo::rerun-if-changed={}", kbm_ui.display());

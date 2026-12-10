@@ -1084,6 +1084,16 @@ fn fetch_store_mods(game_dir: Option<&Path>) -> Result<Vec<UiStoreMod>, String> 
                 .is_some_and(|h| !m.sha256.is_empty() && h.eq_ignore_ascii_case(&m.sha256));
             if same_hash {
                 m.installed = Some(m.version.clone());
+            } else if let Some(v) = viper_patch::mods::built_in_version(game_dir, &m.file).filter(|v| {
+                // Same version from this file's own Marketplace record: republished in place, so
+                // fall through to `-old` below. Otherwise it is VIper's own (bundled) copy.
+                let from_record = mp_state.installed.get(&m.id).is_some_and(|r| {
+                    disk_sha.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(&r.sha256))
+                });
+                *v != m.version || !from_record
+            }) {
+                // VIper's own copy of a built-in mod (e.g. the trainer bundled with this launcher).
+                m.installed = Some(v);
             } else if let Some(rec) = mp_state.installed.get(&m.id) {
                 if rec.version != m.version {
                     m.installed = Some(rec.version.clone());
@@ -1096,6 +1106,48 @@ fn fetch_store_mods(game_dir: Option<&Path>) -> Result<Vec<UiStoreMod>, String> 
         }
     }
     Ok(mods)
+}
+
+/// Fetches the store version of the built-in F4 trainer (`default-mod`) when it is newer than VIper's
+/// own copy in the mods folder, without waiting for an Update click: the copy bundled with the
+/// launcher must not hold players back from a store release. The built-in K&M mod is never
+/// auto-updated. A player's own build or a disabled copy is never touched (see `viper_patch::mods::wants_built_in_store_update`). Each
+/// `id@version` is tried once per session, so a failing download cannot loop.
+fn auto_update_built_ins(hwnd: HWND, game_dir: &Path, catalog: &[UiStoreMod]) {
+    static TRIED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let due: Vec<UiStoreMod> = catalog
+        .iter()
+        .filter(|m| m.compatible && !m.url.is_empty() && !m.sha256.is_empty())
+        .filter(|m| viper_patch::mods::wants_built_in_store_update(game_dir, &m.file, &m.version))
+        .filter(|m| {
+            let key = format!("{}@{}", m.id, m.version);
+            let mut tried = TRIED.lock().unwrap_or_else(|e| e.into_inner());
+            if tried.contains(&key) {
+                false
+            } else {
+                tried.push(key);
+                true
+            }
+        })
+        .cloned()
+        .collect();
+    if due.is_empty() {
+        return;
+    }
+    let dir = game_dir.to_path_buf();
+    let hwnd_raw = hwnd as isize;
+    std::thread::spawn(move || {
+        let mut done = Vec::new();
+        let mut err = None;
+        for m in &due {
+            match install_from_cloudflare(&dir, &m.id, Some(m.clone())) {
+                Ok(msg) => done.push(msg),
+                Err(e) => err = Some(format!("Could not update {}: {e}", m.name)),
+            }
+        }
+        let toast = err.or_else(|| (!done.is_empty()).then(|| done.join(", ")));
+        post_msg(hwnd_raw as HWND, Msg::StoreActionDone(toast));
+    });
 }
 
 /// The launcher window, seen from the main thread.
@@ -3308,6 +3360,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                             s.store_error = None;
                             if let Some(dir) = s.game_dir.clone() {
                                 s.installed_mods = scan_installed_mods(&dir, &s.store_mods);
+                                auto_update_built_ins(hwnd, &dir, &s.store_mods);
                             }
                         }
                         Err(e) => s.store_error = Some(e),

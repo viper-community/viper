@@ -141,28 +141,82 @@ pub fn seed(game_dir: &Path) -> Result<bool, String> {
     Ok(wrote)
 }
 
-fn seed_trainer(game_dir: &Path) -> Result<bool, String> {
-    use crate::signed::sha256_hex;
-    let Some(dll) = easy::default_mod() else { return Ok(false) };
+#[derive(serde::Deserialize)]
+struct MarketplaceRecordMeta {
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    sha256: String,
+}
+
+#[derive(serde::Deserialize)]
+struct MarketplaceStateMeta {
+    #[serde(default)]
+    installed: std::collections::BTreeMap<String, MarketplaceRecordMeta>,
+}
+
+/// Returns the Marketplace-recorded version for an on-disk DLL matching `sha256` (if any).
+fn marketplace_version_for_hash(mods_dir: &Path, sha256: &str) -> Option<String> {
+    let text = std::fs::read_to_string(mods_dir.join(".viper-marketplace.json")).ok()?;
+    let state: MarketplaceStateMeta = serde_json::from_str(&text).ok()?;
+    state
+        .installed
+        .values()
+        .find(|r| !r.sha256.is_empty() && r.sha256.eq_ignore_ascii_case(sha256))
+        .map(|r| r.version.clone())
+}
+
+/// Returns the signed-store-recorded version for an on-disk DLL matching `sha256` (if any).
+fn store_version_for_hash(game_dir: &Path, sha256: &str) -> Option<String> {
+    let state = crate::store::State::load(game_dir).ok()?;
+    state
+        .installed
+        .values()
+        .find(|i| !i.sha256.is_empty() && i.sha256.eq_ignore_ascii_case(sha256))
+        .map(|i| i.version.clone())
+}
+
+/// Parses `.built-in*.sha256`: either legacy `"<sha256>"` or `"<sha256> <version>"`.
+fn parse_built_in_state(text: &str) -> Option<(&str, Option<&str>)> {
+    let mut parts = text.split_whitespace();
+    let hash = parts.next()?;
+    let version = parts.next();
+    Some((hash, version))
+}
+
+struct BuiltInSpec<'a> {
+    dll_file: &'a str,
+    ui_file: &'a str,
+    state_file: &'a str,
+    bundled_dll: &'a [u8],
+    bundled_version: &'a str,
+    bundled_ui: Option<&'a str>,
+    always_sync_ui: bool,
+    shipped_hashes: &'a [&'a str],
+}
+
+fn seed_built_in(game_dir: &Path, spec: &BuiltInSpec<'_>) -> Result<bool, String> {
+    use crate::signed::{is_newer, sha256_hex};
     let d = dir(game_dir);
-    let file = d.join(BUILT_IN_FILE);
-    let disabled = d.join(format!("{BUILT_IN_FILE}.disabled"));
-    let ui_file = d.join(BUILT_IN_UI_FILE);
-    let state = d.join(BUILT_IN_STATE);
-    let now = sha256_hex(dll);
+    let file = d.join(spec.dll_file);
+    let disabled = d.join(format!("{}.disabled", spec.dll_file));
+    let ui_file = d.join(spec.ui_file);
+    let state = d.join(spec.state_file);
+    let now = sha256_hex(spec.bundled_dll);
+    let state_value = format!("{now} {}", spec.bundled_version);
     let write = || -> Result<bool, String> {
         std::fs::create_dir_all(&d).map_err(|e| crate::fetch::format_io_error("cannot create", &d, &e))?;
-        crate::fetch::write_atomic(&file, dll)?;
-        if let Some(ui) = easy::default_trainer_ui() {
+        crate::fetch::write_atomic(&file, spec.bundled_dll)?;
+        if let Some(ui) = spec.bundled_ui {
             let _ = crate::fetch::write_atomic(&ui_file, ui.as_bytes());
         }
-        crate::fetch::write_atomic(&state, now.as_bytes())?;
+        crate::fetch::write_atomic(&state, state_value.as_bytes())?;
         Ok(true)
     };
     if !d.exists() {
         return write();
     }
-    // If intentionally disabled via VIper (`viper_trainer.dll.disabled`), respect that.
+    // If intentionally disabled via VIper (`<name>.dll.disabled`), respect that.
     if !file.exists() {
         if disabled.exists() {
             return Ok(false);
@@ -177,67 +231,163 @@ fn seed_trainer(game_dir: &Path) -> Result<bool, String> {
     }
     let have = sha256_hex(&bytes);
     if have == now {
-        if let Some(ui) = easy::default_trainer_ui() {
-            if !ui_file.is_file() {
+        if let Some(ui) = spec.bundled_ui {
+            let need_ui = if spec.always_sync_ui {
+                std::fs::read_to_string(&ui_file).ok().as_deref() != Some(ui)
+            } else {
+                !ui_file.is_file()
+            };
+            if need_ui {
                 let _ = crate::fetch::write_atomic(&ui_file, ui.as_bytes());
             }
         }
-        if std::fs::read_to_string(&state).map_or(true, |s| s.trim() != now) {
-            crate::fetch::write_atomic(&state, now.as_bytes())?;
+        if std::fs::read_to_string(&state).map_or(true, |s| s.trim() != state_value) {
+            crate::fetch::write_atomic(&state, state_value.as_bytes())?;
         }
         return Ok(false);
     }
-    let from_marketplace = std::fs::read_to_string(d.join(".viper-marketplace.json"))
-        .is_ok_and(|s| s.contains(&have));
-    let ours = std::fs::read_to_string(&state).is_ok_and(|s| s.trim() == have)
-        || SHIPPED_BUILT_INS.contains(&have.as_str())
-        || from_marketplace;
-    if ours {
+    // Never downgrade a Marketplace-installed copy: only overwrite when the bundled DLL
+    // is strictly newer than the installed Marketplace version.
+    if let Some(mp_ver) = marketplace_version_for_hash(&d, &have) {
+        if is_newer(spec.bundled_version, &mp_ver) {
+            return write();
+        }
+        return Ok(false);
+    }
+    // Same protection for signed-store installs (`.store.toml`).
+    if let Some(store_ver) = store_version_for_hash(game_dir, &have) {
+        if is_newer(spec.bundled_version, &store_ver) {
+            return write();
+        }
+        return Ok(false);
+    }
+    // Previously seeded by VIper (`.built-in*.sha256`): upgrade if legacy (unversioned) or
+    // if the bundled version is strictly newer; never downgrade a newer seeded copy.
+    if let Ok(state_text) = std::fs::read_to_string(&state) {
+        if let Some((recorded_hash, recorded_ver)) = parse_built_in_state(&state_text) {
+            if recorded_hash.eq_ignore_ascii_case(&have) {
+                if recorded_ver.is_none_or(|v| is_newer(spec.bundled_version, v)) {
+                    return write();
+                }
+                return Ok(false);
+            }
+        }
+    }
+    // Known ancient built-in hashes (0.1.0..0.2.0) shipped before state tracking: upgrade.
+    if spec.shipped_hashes.iter().any(|h| h.eq_ignore_ascii_case(&have)) {
         return write();
     }
-    Ok(false) // the player's own trainer build
+    Ok(false) // the player's own build
+}
+
+fn seed_trainer(game_dir: &Path) -> Result<bool, String> {
+    let Some(dll) = easy::default_mod() else { return Ok(false) };
+    let bundled_version = easy::default_mod_version().unwrap_or(env!("CARGO_PKG_VERSION"));
+    seed_built_in(
+        game_dir,
+        &BuiltInSpec {
+            dll_file: BUILT_IN_FILE,
+            ui_file: BUILT_IN_UI_FILE,
+            state_file: BUILT_IN_STATE,
+            bundled_dll: dll,
+            bundled_version,
+            bundled_ui: easy::default_trainer_ui(),
+            always_sync_ui: false,
+            shipped_hashes: SHIPPED_BUILT_INS,
+        },
+    )
 }
 
 fn seed_kbm(game_dir: &Path) -> Result<bool, String> {
-    use crate::signed::sha256_hex;
     let Some(dll) = easy::default_kbm_mod() else { return Ok(false) };
-    let d = dir(game_dir);
-    let file = d.join(BUILT_IN_KBM_FILE);
-    let ui_file = d.join(BUILT_IN_KBM_UI_FILE);
-    let state = d.join(BUILT_IN_KBM_STATE);
-    let now = sha256_hex(dll);
-    let write = || -> Result<bool, String> {
-        std::fs::create_dir_all(&d).map_err(|e| crate::fetch::format_io_error("cannot create", &d, &e))?;
-        crate::fetch::write_atomic(&file, dll)?;
-        if let Some(ui) = easy::default_kbm_ui() {
-            let _ = crate::fetch::write_atomic(&ui_file, ui.as_bytes());
-        }
-        crate::fetch::write_atomic(&state, now.as_bytes())?;
-        Ok(true)
-    };
-    let seeded_before = state.is_file();
-    if !seeded_before && !file.exists() {
-        // First time this VIper version seeds the K&M mod (including upgrades from older versions).
-        return write();
+    let bundled_version = easy::default_kbm_version().unwrap_or(env!("CARGO_PKG_VERSION"));
+    seed_built_in(
+        game_dir,
+        &BuiltInSpec {
+            dll_file: BUILT_IN_KBM_FILE,
+            ui_file: BUILT_IN_KBM_UI_FILE,
+            state_file: BUILT_IN_KBM_STATE,
+            bundled_dll: dll,
+            bundled_version,
+            bundled_ui: easy::default_kbm_ui(),
+            always_sync_ui: true,
+            shipped_hashes: &[],
+        },
+    )
+}
+
+/// The version of VIper's own copy of a built-in mod (`viper_trainer.dll`, `viper_kbm.dll`) in the
+/// mods folder: the copy built into this program, or one the Marketplace or the store put there
+/// (by its recorded SHA-256), or one an earlier VIper seeded. A missing copy counts as the bundled
+/// one ([`seed`] puts it there on the next start). `None` for any other file, a disabled copy, or
+/// the player's own build.
+pub fn built_in_version(game_dir: &Path, dll_file: &str) -> Option<String> {
+    if dll_file.eq_ignore_ascii_case(BUILT_IN_FILE) {
+        let bundled = easy::default_mod().map(|d| (d, easy::default_mod_version().unwrap_or(env!("CARGO_PKG_VERSION"))));
+        managed_built_in_version(game_dir, BUILT_IN_FILE, BUILT_IN_STATE, bundled, SHIPPED_BUILT_INS)
+    } else if dll_file.eq_ignore_ascii_case(BUILT_IN_KBM_FILE) {
+        let bundled = easy::default_kbm_mod().map(|d| (d, easy::default_kbm_version().unwrap_or(env!("CARGO_PKG_VERSION"))));
+        managed_built_in_version(game_dir, BUILT_IN_KBM_FILE, BUILT_IN_KBM_STATE, bundled, &[])
+    } else {
+        None
     }
-    let Ok(have) = std::fs::read(&file) else { return Ok(false) }; // deleted by the player
-    let have = sha256_hex(&have);
-    if have == now {
-        if let Some(ui) = easy::default_kbm_ui() {
-            if std::fs::read_to_string(&ui_file).ok().as_deref() != Some(ui) {
-                let _ = crate::fetch::write_atomic(&ui_file, ui.as_bytes());
+}
+
+/// Whether the store's `store_version` of the built-in mod `dll_file` should replace VIper's own
+/// copy in the mods folder: only for the trainer (`viper_trainer.dll`, the store's `default-mod`),
+/// and only when it is strictly newer (never a player's build or a disabled copy). The built-in
+/// K&M mod is never replaced automatically: the store's `viper_kbm.dll` entry is a separate fork.
+pub fn wants_built_in_store_update(game_dir: &Path, dll_file: &str, store_version: &str) -> bool {
+    dll_file.eq_ignore_ascii_case(BUILT_IN_FILE)
+        && built_in_version(game_dir, dll_file).is_some_and(|have| crate::signed::is_newer(store_version, &have))
+}
+
+fn managed_built_in_version(
+    game_dir: &Path,
+    dll_file: &str,
+    state_file: &str,
+    bundled: Option<(&[u8], &str)>,
+    shipped_hashes: &[&str],
+) -> Option<String> {
+    use crate::signed::sha256_hex;
+    let d = dir(game_dir);
+    let bundled_version = bundled.map(|(_, v)| v.to_string());
+    let bytes = match std::fs::read(d.join(dll_file)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if d.join(format!("{dll_file}.disabled")).exists() {
+                return None;
+            }
+            return bundled_version;
+        }
+        Err(_) => return None,
+    };
+    if bytes.len() < 4096 || !bytes.starts_with(b"MZ") {
+        return bundled_version; // corrupt: seeding replaces it with the bundled copy
+    }
+    let have = sha256_hex(&bytes);
+    if let Some((dll, v)) = bundled {
+        if sha256_hex(dll) == have {
+            return Some(v.to_string());
+        }
+    }
+    if let Some(v) = marketplace_version_for_hash(&d, &have) {
+        return Some(v);
+    }
+    if let Some(v) = store_version_for_hash(game_dir, &have) {
+        return Some(v);
+    }
+    if let Ok(text) = std::fs::read_to_string(d.join(state_file)) {
+        if let Some((hash, v)) = parse_built_in_state(&text) {
+            if hash.eq_ignore_ascii_case(&have) {
+                return Some(v.unwrap_or("0.0.0").to_string());
             }
         }
-        if std::fs::read_to_string(&state).map_or(true, |s| s.trim() != now) {
-            crate::fetch::write_atomic(&state, now.as_bytes())?;
-        }
-        return Ok(false);
     }
-    let ours = std::fs::read_to_string(&state).is_ok_and(|s| s.trim() == have);
-    if ours {
-        return write();
+    if shipped_hashes.iter().any(|h| h.eq_ignore_ascii_case(&have)) {
+        return Some("0.0.0".into());
     }
-    Ok(false) // the player's own K&M build
+    None
 }
 
 /// What to link for the game in `game_dir`: the mods folder (created with the built-in mod in it
@@ -451,5 +601,281 @@ mod tests {
     fn no_folder_is_no_mods() {
         let d = std::env::temp_dir().join("viper-mods-test-none-at-all");
         assert!(scan(&d).unwrap().is_empty());
+    }
+
+    fn fake_pe(tag: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; 4096];
+        buf[0] = b'M';
+        buf[1] = b'Z';
+        let n = tag.len().min(buf.len() - 2);
+        buf[2..2 + n].copy_from_slice(&tag[..n]);
+        buf
+    }
+
+    fn write_marketplace_record(mods_dir: &Path, id: &str, file: &str, version: &str, bytes: &[u8]) {
+        let sha = crate::signed::sha256_hex(bytes);
+        let json = format!(
+            r#"{{"installed":{{"{id}":{{"file":"{file}","name":"Default Mod","version":"{version}","sha256":"{sha}"}}}}}}"#
+        );
+        std::fs::write(mods_dir.join(".viper-marketplace.json"), json).unwrap();
+    }
+
+    fn trainer_spec<'a>(dll: &'a [u8], version: &'a str) -> BuiltInSpec<'a> {
+        BuiltInSpec {
+            dll_file: BUILT_IN_FILE,
+            ui_file: BUILT_IN_UI_FILE,
+            state_file: BUILT_IN_STATE,
+            bundled_dll: dll,
+            bundled_version: version,
+            bundled_ui: Some("<html>trainer</html>"),
+            always_sync_ui: false,
+            shipped_hashes: SHIPPED_BUILT_INS,
+        }
+    }
+
+    #[test]
+    fn seed_missing_and_corrupt_dlls() {
+        let d = std::env::temp_dir().join(format!("viper-mods-test-missing-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let bundled = fake_pe(b"trainer-0.2.38");
+        let spec = trainer_spec(&bundled, "0.2.38");
+        let file = dir(&d).join(BUILT_IN_FILE);
+
+        // Missing folder & DLL -> seeded.
+        assert!(seed_built_in(&d, &spec).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), bundled);
+        assert!(!seed_built_in(&d, &spec).unwrap(), "second run is a no-op");
+
+        // Missing DLL (deleted) -> self-healed.
+        std::fs::remove_file(&file).unwrap();
+        assert!(seed_built_in(&d, &spec).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), bundled);
+
+        // Truncated (< 4096 bytes) -> self-healed.
+        std::fs::write(&file, b"MZshort").unwrap();
+        assert!(seed_built_in(&d, &spec).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), bundled);
+
+        // Non-MZ (>= 4096 bytes) -> self-healed.
+        std::fs::write(&file, vec![0x90u8; 4096]).unwrap();
+        assert!(seed_built_in(&d, &spec).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), bundled);
+
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn seed_upgrades_older_and_never_downgrades_newer_marketplace() {
+        let d = tmp("semver");
+        let m = dir(&d);
+        let file = m.join(BUILT_IN_FILE);
+
+        let dll_38 = fake_pe(b"trainer-0.2.38");
+        let dll_39 = fake_pe(b"trainer-0.2.39-marketplace");
+        let dll_39_hotfix = fake_pe(b"trainer-0.2.39-hotfix");
+        let dll_40 = fake_pe(b"trainer-0.2.40-bundled");
+
+        // 1. Seed 0.2.38 initially.
+        assert!(seed_built_in(&d, &trainer_spec(&dll_38, "0.2.38")).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), dll_38);
+
+        // 2. Marketplace updates on-disk DLL to 0.2.39.
+        std::fs::write(&file, &dll_39).unwrap();
+        write_marketplace_record(&m, "default-mod", BUILT_IN_FILE, "0.2.39", &dll_39);
+
+        // Launching with older viper.exe (bundled 0.2.38) MUST NOT downgrade 0.2.39!
+        assert!(!seed_built_in(&d, &trainer_spec(&dll_38, "0.2.38")).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), dll_39);
+
+        // Same-version Marketplace hotfix (0.2.39 on disk vs different 0.2.39 bundled) MUST NOT be overwritten!
+        std::fs::write(&file, &dll_39_hotfix).unwrap();
+        write_marketplace_record(&m, "default-mod", BUILT_IN_FILE, "0.2.39", &dll_39_hotfix);
+        assert!(!seed_built_in(&d, &trainer_spec(&dll_39, "0.2.39")).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), dll_39_hotfix);
+
+        // 3. Upgrading viper.exe to a strictly newer bundled version (0.2.40 > 0.2.39) DOES upgrade.
+        assert!(seed_built_in(&d, &trainer_spec(&dll_40, "0.2.40")).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), dll_40);
+
+        // 4. Running an older viper.exe (0.2.38) after 0.2.40 was seeded MUST NOT downgrade via .built-in.sha256!
+        assert!(!seed_built_in(&d, &trainer_spec(&dll_38, "0.2.38")).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), dll_40);
+
+        // 5. Legacy unversioned .built-in.sha256 (from older viper.exe) upgrades cleanly.
+        let legacy_old = fake_pe(b"trainer-legacy-old");
+        std::fs::write(&file, &legacy_old).unwrap();
+        std::fs::write(m.join(BUILT_IN_STATE), crate::signed::sha256_hex(&legacy_old)).unwrap();
+        assert!(seed_built_in(&d, &trainer_spec(&dll_40, "0.2.40")).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), dll_40);
+
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The player's report: VIper bundles trainer 0.2.39, the store has 0.2.40. Before the update
+    /// the seeded copy is VIper's own at 0.2.39 and the store copy is wanted; after the launcher
+    /// downloads 0.2.40 (what `install_from_cloudflare` writes: the DLL plus its
+    /// `.viper-marketplace.json` record), every later start keeps it and nothing more is wanted.
+    #[test]
+    fn store_trainer_newer_than_bundled_is_wanted_then_kept() {
+        let d = tmp("store-wins");
+        let m = dir(&d);
+        let file = m.join(BUILT_IN_FILE);
+        let bundled = fake_pe(b"trainer-0.2.39-bundled");
+        let store = fake_pe(b"trainer-0.2.40-store");
+        let spec = trainer_spec(&bundled, "0.2.39");
+        let version = |d: &Path| managed_built_in_version(d, BUILT_IN_FILE, BUILT_IN_STATE, Some((&bundled, "0.2.39")), SHIPPED_BUILT_INS);
+
+        // Fresh install, nothing seeded yet: the bundled version is what will be there.
+        assert_eq!(version(&d).as_deref(), Some("0.2.39"));
+        assert!(seed_built_in(&d, &spec).unwrap());
+        assert_eq!(version(&d).as_deref(), Some("0.2.39"));
+        assert!(crate::signed::is_newer("0.2.40", &version(&d).unwrap()), "store copy wanted");
+
+        // The launcher downloads 0.2.40 from the store.
+        std::fs::write(&file, &store).unwrap();
+        write_marketplace_record(&m, "default-mod", BUILT_IN_FILE, "0.2.40", &store);
+        for _ in 0..3 {
+            assert!(!seed_built_in(&d, &spec).unwrap(), "seeding never puts the older bundled copy back");
+            assert_eq!(std::fs::read(&file).unwrap(), store);
+        }
+        assert_eq!(version(&d).as_deref(), Some("0.2.40"));
+        assert!(!crate::signed::is_newer("0.2.40", &version(&d).unwrap()), "nothing more wanted");
+
+        // Same copy recorded by the older signed store (`.store.toml`) instead: also kept, also 0.2.40.
+        std::fs::remove_file(m.join(".viper-marketplace.json")).unwrap();
+        let mut st = crate::store::State::default();
+        st.installed.insert(
+            "default-mod".into(),
+            crate::store::Installed { file: BUILT_IN_FILE.into(), version: "0.2.40".into(), sha256: crate::signed::sha256_hex(&store) },
+        );
+        st.save(&d).unwrap();
+        assert!(!seed_built_in(&d, &spec).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), store);
+        assert_eq!(version(&d).as_deref(), Some("0.2.40"));
+
+        // A trainer the player put there with no record: kept, and never auto-replaced.
+        std::fs::remove_file(m.join(".store.toml")).unwrap();
+        let own = fake_pe(b"my-own-trainer");
+        std::fs::write(&file, &own).unwrap();
+        assert!(!seed_built_in(&d, &spec).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), own);
+        assert_eq!(version(&d), None);
+
+        // Disabled: left alone.
+        std::fs::rename(&file, m.join(format!("{BUILT_IN_FILE}.disabled"))).unwrap();
+        assert_eq!(version(&d), None);
+
+        // Not a built-in file at all.
+        assert_eq!(built_in_version(&d, "viper_other.dll"), None);
+        assert!(!wants_built_in_store_update(&d, "viper_other.dll", "9.9.9"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// VIper 0.2.24's trainer seeding, as it is in the released viper.exe: the folder copy is
+    /// "ours", and replaced with the bundled one, when its SHA-256 is the recorded built-in hash,
+    /// one of [`SHIPPED_BUILT_INS`], or appears anywhere in `.viper-marketplace.json`.
+    fn seed_0_2_24_replaces(mods_dir: &Path, have: &str) -> bool {
+        let state = std::fs::read_to_string(mods_dir.join(BUILT_IN_STATE)).unwrap_or_default();
+        let marketplace = std::fs::read_to_string(mods_dir.join(".viper-marketplace.json")).is_ok_and(|t| t.contains(have));
+        marketplace || state.trim() == have || SHIPPED_BUILT_INS.contains(&have)
+    }
+
+    /// The `v0.2.40-old` report: on 0.2.24 the store update is put back to the bundled trainer on
+    /// every Play; the next VIper keeps it, and picks the store version up from that broken state.
+    #[test]
+    fn store_update_reverted_by_0_2_24_is_kept_from_now_on() {
+        use crate::signed::sha256_hex;
+        let d = tmp("v0224");
+        let m = dir(&d);
+        let file = m.join(BUILT_IN_FILE);
+        let bundled_38 = fake_pe(b"trainer-0.2.38-bundled-in-0.2.24");
+        let store_40 = fake_pe(b"trainer-0.2.40-store");
+
+        // 0.2.24: seeded 0.2.38 (unversioned state), then Update writes 0.2.40 and its record.
+        std::fs::write(&file, &bundled_38).unwrap();
+        std::fs::write(m.join(BUILT_IN_STATE), sha256_hex(&bundled_38)).unwrap();
+        std::fs::write(&file, &store_40).unwrap();
+        write_marketplace_record(&m, "default-mod", BUILT_IN_FILE, "0.2.40", &store_40);
+        // Play on 0.2.24: the record makes the store copy "ours", so it is replaced.
+        assert!(seed_0_2_24_replaces(&m, &sha256_hex(&store_40)), "0.2.24 reverts the update");
+        // Fixed seeding: kept.
+        assert!(!seed_built_in(&d, &trainer_spec(&bundled_38, "0.2.38")).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), store_40);
+
+        // A player who already went through the revert on 0.2.24 (bundled bytes on disk, a
+        // 0.2.40 record for other bytes), then updates VIper (bundled 0.2.39): the bundled copy
+        // is refreshed, and the store 0.2.40 is wanted over it.
+        std::fs::write(&file, &bundled_38).unwrap();
+        let bundled_39 = fake_pe(b"trainer-0.2.39-bundled");
+        assert!(seed_built_in(&d, &trainer_spec(&bundled_39, "0.2.39")).unwrap());
+        let v = managed_built_in_version(&d, BUILT_IN_FILE, BUILT_IN_STATE, Some((&bundled_39, "0.2.39")), SHIPPED_BUILT_INS);
+        assert_eq!(v.as_deref(), Some("0.2.39"));
+        assert!(crate::signed::is_newer("0.2.40", &v.unwrap()));
+        // ...downloaded (as the launcher's automatic update does) and kept.
+        std::fs::write(&file, &store_40).unwrap();
+        assert!(!seed_built_in(&d, &trainer_spec(&bundled_39, "0.2.39")).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), store_40);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn seed_respects_disabled_and_kbm_marketplace_version() {
+        let d = tmp("disabled-kbm");
+        let m = dir(&d);
+
+        // Disabled trainer stays untouched.
+        let bundled_trainer = fake_pe(b"trainer-0.2.39");
+        let disabled_trainer = m.join(format!("{BUILT_IN_FILE}.disabled"));
+        std::fs::write(&disabled_trainer, &bundled_trainer).unwrap();
+        assert!(!seed_built_in(&d, &trainer_spec(&bundled_trainer, "0.2.39")).unwrap());
+        assert!(!m.join(BUILT_IN_FILE).exists());
+        assert!(disabled_trainer.exists());
+
+        // Newer Marketplace K&M DLL (0.2.0) is preserved when bundled K&M is older (0.1.0).
+        let kbm_old = fake_pe(b"kbm-0.1.0");
+        let kbm_new = fake_pe(b"kbm-0.2.0-marketplace");
+        let kbm_file = m.join(BUILT_IN_KBM_FILE);
+        std::fs::write(&kbm_file, &kbm_new).unwrap();
+        write_marketplace_record(&m, "viper-kbm", BUILT_IN_KBM_FILE, "0.2.0", &kbm_new);
+        let kbm_spec = BuiltInSpec {
+            dll_file: BUILT_IN_KBM_FILE,
+            ui_file: BUILT_IN_KBM_UI_FILE,
+            state_file: BUILT_IN_KBM_STATE,
+            bundled_dll: &kbm_old,
+            bundled_version: "0.1.0",
+            bundled_ui: Some("<html>kbm</html>"),
+            always_sync_ui: true,
+            shipped_hashes: &[],
+        };
+        assert!(!seed_built_in(&d, &kbm_spec).unwrap());
+        assert_eq!(std::fs::read(&kbm_file).unwrap(), kbm_new);
+
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The store's `viper_kbm.dll` (keyboard-and-mouse-settings) is a separate fork: a newer store
+    /// version is never auto-installed over VIper's own K&M copy, while the trainer still is.
+    #[test]
+    fn kbm_is_never_auto_updated_from_the_store() {
+        let d = tmp("kbm-no-auto");
+        let m = dir(&d);
+        std::fs::create_dir_all(&m).unwrap();
+        let kbm = fake_pe(b"kbm-0.1.0-bundled");
+        std::fs::write(m.join(BUILT_IN_KBM_FILE), &kbm).unwrap();
+        std::fs::write(m.join(BUILT_IN_KBM_STATE), format!("{} 0.1.0", crate::signed::sha256_hex(&kbm))).unwrap();
+        // VIper's own seeded K&M copy at 0.1.0 is known, but 0.1.1 in the store is not wanted.
+        assert_eq!(
+            managed_built_in_version(&d, BUILT_IN_KBM_FILE, BUILT_IN_KBM_STATE, None, &[]).as_deref(),
+            Some("0.1.0")
+        );
+        assert!(!wants_built_in_store_update(&d, BUILT_IN_KBM_FILE, "0.1.1"));
+        assert!(!wants_built_in_store_update(&d, "VIPER_KBM.DLL", "9.9.9"));
+        // The trainer (VIper's own seeded copy) is still updated to a newer store version.
+        let trainer = fake_pe(b"trainer-0.2.38");
+        std::fs::write(m.join(BUILT_IN_FILE), &trainer).unwrap();
+        std::fs::write(m.join(BUILT_IN_STATE), format!("{} 0.2.38", crate::signed::sha256_hex(&trainer))).unwrap();
+        assert!(wants_built_in_store_update(&d, BUILT_IN_FILE, "0.2.40"));
+        assert!(!wants_built_in_store_update(&d, BUILT_IN_FILE, "0.2.38"));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

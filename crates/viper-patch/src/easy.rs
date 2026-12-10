@@ -18,6 +18,16 @@ pub fn default_mod() -> Option<&'static [u8]> {
     None
 }
 
+/// Version of the built-in trainer mod (`viper_trainer.dll`), when built first.
+#[cfg(viper_default_mod)]
+pub fn default_mod_version() -> Option<&'static str> {
+    Some(env!("VIPER_DEFAULT_MOD_VERSION"))
+}
+#[cfg(not(viper_default_mod))]
+pub fn default_mod_version() -> Option<&'static str> {
+    None
+}
+
 /// The hot-reload host built into this patcher (`mods/hotload`, when it was built first): linked
 /// when the game folder has a `hotreload` folder, see [`crate::mods::to_link`].
 #[cfg(viper_hot_loader)]
@@ -51,6 +61,16 @@ pub fn default_kbm_mod() -> Option<&'static [u8]> {
 }
 #[cfg(not(viper_default_kbm))]
 pub fn default_kbm_mod() -> Option<&'static [u8]> {
+    None
+}
+
+/// Version of the built-in K&M mod (`viper_kbm.dll`), when built first.
+#[cfg(viper_default_kbm)]
+pub fn default_kbm_version() -> Option<&'static str> {
+    Some(env!("VIPER_DEFAULT_KBM_VERSION"))
+}
+#[cfg(not(viper_default_kbm))]
+pub fn default_kbm_version() -> Option<&'static str> {
     None
 }
 
