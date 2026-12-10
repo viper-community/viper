@@ -389,8 +389,15 @@ fn newest_crash_log(since: SystemTime) -> Option<(PathBuf, String)> {
 }
 
 /// Dedicated memory of the graphics adapter VIctory will use (DXGI's first), in MB.
+#[allow(dead_code)]
 pub fn first_adapter_vram_mb() -> Option<u64> {
     adapters().first().map(|a| a.dedicated_mb)
+}
+
+/// Dedicated memory of the highest-VRAM hardware adapter (matching the discrete GPU that
+/// [`ensure_high_performance_gpu`] routes the game to on hybrid laptops), in MB.
+pub fn best_adapter_vram_mb() -> Option<u64> {
+    adapters().into_iter().map(|a| a.dedicated_mb).max()
 }
 
 /// Total physical RAM in whole GiB (rounded to nearest GiB).
@@ -410,7 +417,7 @@ pub fn total_ram_gb() -> Option<u64> {
 /// Performance Mode auto-detection.
 pub fn performance_profile() -> (Option<u64>, Option<u64>, bool, u32) {
     let ram = total_ram_gb();
-    let vram = first_adapter_vram_mb().map(|mb| (mb + 512) / 1024);
+    let vram = best_adapter_vram_mb().map(|mb| (mb + 512) / 1024);
     let low_ram = ram.is_some_and(|g| g <= 16);
     let low_vram = vram.is_some_and(|g| g <= 8);
     let recommend = low_ram || low_vram;
