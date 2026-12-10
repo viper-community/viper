@@ -29,6 +29,15 @@ pub trait MenuHandler {
     fn tick(&mut self, _: &Game<'_>, _: &mut Menu) {}
 }
 
+/// Whether the menu can draw `text`. Its font has Latin-1 only (U+0020-U+007E, U+00A0-U+00FF,
+/// plus "…" and "›"), so other characters, such as the Chinese, Japanese or Russian names the game
+/// gives vehicles and weapons in those languages, show as boxes. Show something else for text that
+/// isn't drawable (the model hash, for instance).
+pub fn drawable(text: &str) -> bool {
+    text.chars()
+        .all(|c| matches!(c, '\u{20}'..='\u{7e}' | '\u{a0}'..='\u{ff}' | '\u{2026}' | '\u{203a}'))
+}
+
 /// What the player did in the menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Input {
@@ -368,6 +377,14 @@ pub struct View {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn drawable_is_latin_1() {
+        assert!(super::drawable("Bravado Banshee"));
+        assert!(super::drawable("Déclasse › Señora…"));
+        assert!(!super::drawable("班西"));
+        assert!(!super::drawable("Банши"));
+    }
+
     use super::*;
     use alloc::format;
     use alloc::vec;

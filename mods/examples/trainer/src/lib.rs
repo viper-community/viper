@@ -46,7 +46,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use viper::menu::{Event, Menu, MenuHandler, Page, Row};
+use viper::menu::{self, Event, Menu, MenuHandler, Page, Row};
 use viper::{
     catalog, vehicle, CriminalStatus, DamageType, Entity, Error, Flow, Game, Key, Mod, Model,
     RelationshipLevel, Result, TaskId, VehicleModel, Weapon, WeaponModel,
@@ -364,8 +364,17 @@ impl TrainerMenu {
         found
             .into_iter()
             .map(|v| {
-                let name = if v.name.is_empty() { v.label() } else { v.name.clone() };
-                Row::action(name).detail(v.make.clone())
+                // Names in a script the menu's font lacks (the game in Chinese, say) would show as
+                // boxes: show the model hash instead (the search finds it by its first digits).
+                let make = if menu::drawable(&v.make) { v.make.clone() } else { String::new() };
+                let name = if v.name.is_empty() {
+                    v.label()
+                } else if menu::drawable(&v.name) {
+                    v.name.clone()
+                } else {
+                    alloc::format!("{:#018x}", v.model.hash())
+                };
+                Row::action(name).detail(make)
             })
             .collect()
     }
@@ -576,7 +585,14 @@ impl MenuHandler for TrainerMenu {
                     .filter(|w| me.can_take_weapon(w.weapon).unwrap_or(false) || me.has_weapon(w.weapon).unwrap_or(false))
                     .collect();
                 self.weapons = available.iter().map(|w| w.weapon).collect();
-                let rows = available.iter().map(|w| Row::action(w.label()).detail(w.group.clone())).collect();
+                let rows = available
+                    .iter()
+                    .map(|w| {
+                        let label = w.label();
+                        let label = if menu::drawable(&label) { label } else { alloc::format!("{:#010x}", w.weapon.hash()) };
+                        Row::action(label).detail(w.group.clone())
+                    })
+                    .collect();
                 menu.push(Page::new(WEAPONS, "Weapons", rows));
             }
             Event::Selected { page: MAIN, row: MAIN_WORLD } => menu.push(self.world_page(g)),
