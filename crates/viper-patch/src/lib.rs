@@ -25,6 +25,7 @@ pub mod easy;
 pub mod fetch;
 pub mod find;
 pub mod mods;
+pub mod native;
 pub mod owner;
 pub mod pe;
 pub mod prompt;

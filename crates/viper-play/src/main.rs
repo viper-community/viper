@@ -663,6 +663,20 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
         let patched = easy::ensure_patched(&game)?;
         std::path::absolute(&patched).unwrap_or(patched)
     };
+    // LARP/LARPcity mods are native DLLs that larp.exe itself loads from `<larp root>\mods`,
+    // `<larp root>\bin\mods` and `%LOCALAPPDATA%\larp\mods`. One dropped into the game's own
+    // mods folder is left out of the patch (`viper_patch::native`); say where it belongs. Keep a
+    // `mods` folder in each installed managed LARP runtime so players find the place.
+    let native_notice = viper_patch::native::notice(&viper_patch::native::in_mods_folder(&game_dir));
+    if let Some(n) = &native_notice {
+        println!("mods           {n}");
+    }
+    for larp in [runtime::ManagedRuntime::Larp, runtime::ManagedRuntime::LarpAmd] {
+        let exe = larp.exe_path(&program_dir);
+        if let Some(root) = exe.parent().and_then(std::path::Path::parent).filter(|_| exe.is_file()) {
+            let _ = std::fs::create_dir_all(root.join("mods"));
+        }
+    }
 
     enum ChosenRuntime {
         Managed {
@@ -846,6 +860,7 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
 
     r.step(STEP_START);
     let mut notes = Vec::new();
+    notes.extend(native_notice);
     #[cfg(windows)]
     notes.extend(system::preflight(active_managed, gpu_pref_set));
     notes.push(match &chosen_runtime {

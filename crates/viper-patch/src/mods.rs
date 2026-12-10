@@ -41,9 +41,15 @@ pub fn dir(game_dir: &Path) -> PathBuf {
     game_dir.join(MODS_DIR)
 }
 
-/// Every mod in `<game_dir>/mods`, in link order. No folder means no mods.
+/// Every mod in `<game_dir>/mods`, in link order. No folder means no mods. Native DLLs that are
+/// not VIper mods at all (a LARP mod dropped in the wrong folder) are left out; see
+/// [`crate::native`].
 pub fn scan(game_dir: &Path) -> Result<Vec<ModFile>, String> {
-    scan_files(game_dir)?.into_iter().map(|p| load(&p)).collect()
+    scan_files(game_dir)?
+        .into_iter()
+        .map(|p| load(&p))
+        .filter(|m| !m.as_ref().is_ok_and(|m| crate::native::is_native_dll(&m.dll)))
+        .collect()
 }
 
 /// The paths of the mod DLLs in `<game_dir>/mods`, in link order (not in subfolders).
