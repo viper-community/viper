@@ -1,0 +1,14 @@
+[package]
+name = "viper-npc-index"
+description = "The NPC clothing index shared by VIper's outfit mods: which NPC model and clothing set each NPC-only clothing piece comes from, and its kind."
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/viper-community/viper"
+publish = false
+
+# Not a member of the VIper workspace: mods depend on it by git rev.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
