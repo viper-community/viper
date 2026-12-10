@@ -2,6 +2,16 @@
 
 All notable changes to VIper are documented here.
 
+## v0.2.25-beta.3 - 2026-12-10
+> LARP mods in the game's mods folder no longer stop the launch: VIper leaves them out and tells you where LARP looks for them. After the game stops, the launcher keeps your game, mods and key bindings, and Auto shows the runtime it really starts. The F4 Trainer 0.2.42 seats you in a spawned vehicle reliably and shows vehicle names in any language.
+
+- **LARP mods are left out, not a failed launch**: a LARP / LARPcity mod (a native DLL with an entry point and no `VIPER_LINK` export, or a 32-bit DLL) dropped into the game's `mods` folder used to stop the launch with "mod: has an entry point". VIper now skips such files, names them, and says where LARP looks for its mods; every installed managed LARP runtime gets a `Larp\mods` folder. `docs/larp-mods.md` explains how VIper and LARP mods run together.
+- **The launcher remembers your setup after the game stops**: when the game stopped with a problem, the window that reports it started blank ("Select game exe", no mods, no key bindings, and Refresh didn't help). It now keeps the game folder, the installed mods, the store catalog, the runtimes and every setting.
+- **Auto shows the runtime it starts**: on AMD graphics, "Auto" said Darner while it started ReVIctory (the launcher sent ReVIctory and FoxHound under different names than the page expected). The label now matches the runtime that launches.
+- **Keyboard & Mouse version**: VIper's own K&M shows its bundled version (v0.1.0) from the start instead of v0.0.0, and is no longer listed as an older copy of the store's separate Keyboard and Mouse Settings fork ("v0.1.1 available").
+- **K&M prompts follow your controller in menus**: pressing any controller button, the D-pad, a trigger or a stick in the pause menu or Photo Studio switches the prompts back to Xbox glyphs (Select, Back and Photo Studio kept the Enter, Backspace and R keycaps).
+- **F4 Trainer 0.2.42** (bundled): a spawned vehicle seats you once it has settled and a failed seat is never retried, so you no longer end up unable to move (#7); vehicle names the menu font can't draw (Simplified Chinese and other non-Latin languages) fall back to the model name instead of boxes (#6).
+
 ## v0.2.25-beta.2 - 2026-12-10
 > Mods that were merged into another mod are swapped for it automatically, keeping your settings, hotkeys and on/off state. Store updates of the F4 Trainer now stick and the launcher fetches newer ones on its own. Uploading a mod now asks for its GitHub source repo and a private Discord username.
 
