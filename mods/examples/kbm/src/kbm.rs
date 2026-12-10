@@ -1341,6 +1341,16 @@ impl InputState {
         }
     }
 
+    /// Drops every key in `mask` (keys held for another mod's hotkey chord, see
+    /// `viper::input::chord_held_mask`), so holding Ctrl for `Ctrl+F9` doesn't also dive.
+    #[inline]
+    fn without(mut self, mask: [u64; 4]) -> Self {
+        for (w, m) in self.vk_bits.iter_mut().zip(mask) {
+            *w &= !m;
+        }
+        self
+    }
+
     #[inline]
     fn any_pressed(&self) -> bool {
         self.vk_bits != [0; 4] || self.wheel != 0
@@ -2224,7 +2234,9 @@ pub(crate) mod runtime {
             state.wheel = state.wheel.saturating_add(wheel);
             TEST_INJECTED.store(keys != [0; 4] || wheel != 0, Ordering::Relaxed);
         }
-        Some(state)
+        // Keys a mod's fired hotkey chord still holds are not game input (mods on older SDKs
+        // never mark theirs, so the mask is then empty).
+        Some(state.without(viper::input::chord_held_mask()))
     }
 
     unsafe fn active_action_state(base: usize, action_id: usize) -> Option<*const u8> {
@@ -2908,6 +2920,21 @@ pub fn enable_test_input() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chord_held_keys_are_dropped() {
+        // Ctrl+F9 fired in another mod: Ctrl (both sides) and F9 are masked, W still walks.
+        let mut mask = [0u64; 4];
+        for vk in [0x11u8, 0xA2, 0xA3, 0x78] {
+            mask[(vk >> 6) as usize] |= 1u64 << (vk & 63);
+        }
+        let raw = InputState::from_binds(&[Bind::Ctrl, Bind::W]);
+        assert!(raw.is_down(Bind::Ctrl));
+        let s = raw.without(mask);
+        assert!(!s.is_down(Bind::Ctrl), "a chord's Ctrl is not a dive");
+        assert!(s.is_down(Bind::W));
+        assert_eq!(InputState::from_binds(&[Bind::Ctrl]).without([0; 4]).is_down(Bind::Ctrl), true, "empty mask: unchanged");
+    }
 
     #[test]
     fn lmb_rmb_and_ws_differ_across_contexts() {
