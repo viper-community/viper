@@ -300,6 +300,8 @@ struct UiStoreMod {
     #[serde(default)]
     downloads: u64,
     #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
     assets: Vec<UiStoreAsset>,
     #[serde(default)]
     installed: Option<String>,
@@ -431,6 +433,7 @@ enum IpcAction {
     SelectRuntime { id: Option<String> },
     FetchRuntimeReleases { runtime: String },
     AddRuntime { kind: String, name: String, value: String },
+    RemoveRuntime { id: String },
     BrowseVictory,
     PickFile { target: String },
     PickGameExe,
@@ -2894,6 +2897,33 @@ fn handle_ipc(hwnd: HWND, body: &str) {
                 }
             }
         }
+        IpcAction::RemoveRuntime { id } => {
+            let dir = state().program_dir.clone();
+            if let Some(dir) = dir {
+                match viper_patch::update::remove_runtime(&dir, &id) {
+                    Ok(removed) => {
+                        {
+                            let mut s = state();
+                            s.runtimes = viper_patch::update::saved_runtimes(&dir);
+                            s.runtime_versions = detect_runtime_versions(&s.runtimes);
+                            if s.selected_runtime.as_deref() == Some(id.as_str()) {
+                                s.selected_runtime = None;
+                            }
+                            refresh_saves_in_state(&mut s);
+                            s.toast = Some(format!("Removed {}", removed.name));
+                        }
+                        redraw_state();
+                    }
+                    Err(e) => {
+                        {
+                            let mut s = state();
+                            s.toast = Some(format!("Could not remove runtime: {e}"));
+                        }
+                        redraw_state();
+                    }
+                }
+            }
+        }
         IpcAction::BrowseVictory => {
             spawn_file_picker(hwnd, "victory_exe".into());
         }
@@ -4018,7 +4048,9 @@ fn switch_clicked(hwnd: HWND) {
 /// Where the launcher's (and VIctory's) messages go when there is no console: a log file in
 /// `%LOCALAPPDATA%\VIper`, started afresh each time. Returns its path.
 pub fn log_to_file() -> PathBuf {
+    use std::io::Write;
     use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
     use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
     let dir = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -4026,9 +4058,13 @@ pub fn log_to_file() -> PathBuf {
         .join("VIper");
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("launcher.log");
-    if let Ok(file) = std::fs::File::create(&path) {
+    if let Ok(mut file) = std::fs::File::create(&path) {
+        let _ = writeln!(file, "VIper {} launcher log started", env!("CARGO_PKG_VERSION"));
+        let _ = file.flush();
         let h = file.as_raw_handle();
         unsafe {
+            // Mark inheritable so child runtimes (Darner/LARP/VIctory) can write to launcher.log.
+            SetHandleInformation(h as _, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
             SetStdHandle(STD_OUTPUT_HANDLE, h as _);
             SetStdHandle(STD_ERROR_HANDLE, h as _);
         }
@@ -4233,6 +4269,26 @@ fn restore_victory_settings() -> bool {
 
 #[cfg(test)]
 mod supersede_tests {
+
+    /// The custom-runtime × button sends `{"type":"remove_runtime","id":...}`; it must reach
+    /// `IpcAction::RemoveRuntime`, whose handler removes the saved runtime (persisted in
+    /// update-state, see `viper_patch::update::remove_runtime`) and resets a removed selection.
+    #[test]
+    fn remove_runtime_ipc_removes_and_persists() {
+        let action: IpcAction = serde_json::from_str(r#"{"type":"remove_runtime","id":"custom-1"}"#).unwrap();
+        let IpcAction::RemoveRuntime { id } = action else { panic!("not RemoveRuntime") };
+        assert_eq!(id, "custom-1");
+
+        let dir = std::env::temp_dir().join(format!("viper-rmrt-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let rt = viper_patch::update::add_runtime(&dir, "My LARP", viper_patch::update::RuntimeKind::Custom { command: "larp.exe run".into() }).unwrap();
+        viper_patch::update::select_runtime(&dir, Some(&rt.id)).unwrap();
+        viper_patch::update::remove_runtime(&dir, &rt.id).unwrap();
+        // A fresh read of the state file (a launcher restart) no longer has it, and Auto is selected.
+        assert!(viper_patch::update::saved_runtimes(&dir).iter().all(|r| r.id != rt.id));
+        assert_eq!(viper_patch::update::selected_runtime(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn problem_window_keeps_the_game_folder_mods_and_settings() {

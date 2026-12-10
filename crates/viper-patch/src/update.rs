@@ -573,6 +573,23 @@ pub fn add_runtime(dir: &Path, name: &str, kind: RuntimeKind) -> Result<RuntimeE
     Ok(entry)
 }
 
+/// Removes a saved external/custom runtime by `id`, resetting `selected_runtime` to Auto (`None`)
+/// if the removed runtime was currently selected, and returns the removed entry.
+pub fn remove_runtime(dir: &Path, id: &str) -> Result<RuntimeEntry, String> {
+    let mut state = UpdateState::load(dir);
+    let pos = state
+        .runtimes
+        .iter()
+        .position(|r| r.id == id)
+        .ok_or_else(|| format!("unknown runtime `{id}`"))?;
+    let removed = state.runtimes.remove(pos);
+    if state.selected_runtime == id {
+        state.selected_runtime.clear();
+    }
+    state.save(dir)?;
+    Ok(removed)
+}
+
 /// This copy's `ab_group` (see [`crate::ab`]): [`crate::ab::GROUP_ENV`] if set, else from the
 /// local `ab_group` seed, else a random group kept in the VIper folder.
 ///
@@ -1494,7 +1511,21 @@ mod tests {
         select_runtime(&d, None).unwrap();
         assert_eq!(selected_runtime(&d), None);
         select_runtime(&d, Some(&v.id)).unwrap();
-        assert_eq!(selected_runtime(&d), Some(v));
+        assert_eq!(selected_runtime(&d), Some(v.clone()));
+
+        // Removing an unselected runtime keeps the current selection intact.
+        assert_eq!(remove_runtime(&d, &c.id).unwrap(), c);
+        assert_eq!(saved_runtimes(&d).len(), 1);
+        assert_eq!(selected_runtime(&d), Some(v.clone()));
+
+        // Removing the currently selected runtime resets selection back to Auto (None).
+        assert_eq!(remove_runtime(&d, &v.id).unwrap(), v);
+        assert!(saved_runtimes(&d).is_empty());
+        assert_eq!(selected_runtime(&d), None);
+        assert_eq!(selected_runtime_id(&d), None);
+
+        // Removing a non-existent runtime returns an error.
+        assert!(remove_runtime(&d, &v.id).is_err());
 
         std::fs::remove_dir_all(&d).unwrap();
     }
