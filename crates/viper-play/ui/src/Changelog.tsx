@@ -5,6 +5,8 @@ export interface ChangelogRelease {
   date: string;
   channel: "stable" | "beta";
   title: string;
+  /** Short (max 3 sentence) summary from the `> ...` line under the version header. */
+  summary: string;
   highlights: string[];
   notes: string;
 }
@@ -34,10 +36,13 @@ export function parseChangelogMarkdown(md: string): ChangelogRelease[] {
   const finalize = () => {
     if (!current) return;
     const highlights: string[] = [];
+    const summary: string[] = [];
     for (const raw of current.rawLines) {
       const s = raw.trim();
       if (!s) continue;
-      if (s.startsWith("- ") || s.startsWith("* ")) {
+      if (s.startsWith(">")) {
+        summary.push(s.replace(/^>\s*/, ""));
+      } else if (s.startsWith("- ") || s.startsWith("* ")) {
         highlights.push(s.slice(2).trim());
       } else if (highlights.length > 0) {
         highlights[highlights.length - 1] = `${highlights[highlights.length - 1]} ${s}`;
@@ -50,6 +55,7 @@ export function parseChangelogMarkdown(md: string): ChangelogRelease[] {
       date: current.date,
       channel: current.channel,
       title: current.title,
+      summary: summary.join(" ").trim(),
       highlights,
       notes: highlights.map((h) => `- ${h}`).join("\n"),
     });
@@ -105,7 +111,8 @@ function normalizeReleases(raw: unknown): ChangelogRelease[] {
       typeof r.notes === "string" && r.notes.trim()
         ? r.notes.trim()
         : highlights.map((h) => `- ${h}`).join("\n");
-    out.push({ version, date, channel, title, highlights, notes });
+    const summary = typeof r.summary === "string" ? r.summary.trim() : "";
+    out.push({ version, date, channel, title, summary, highlights, notes });
   }
   return out;
 }
@@ -151,11 +158,13 @@ const EMBEDDED_FALLBACK: ChangelogRelease[] = parseChangelogMarkdown(
 
 interface ChangelogProps {
   currentVersion: string;
+  /** Version to scroll to and highlight when the tab opens (e.g. from "Full changelog"). */
+  focusVersion?: string | null;
 }
 
 type ChannelFilter = "all" | "stable" | "beta";
 
-export function Changelog({ currentVersion }: ChangelogProps) {
+export function Changelog({ currentVersion, focusVersion }: ChangelogProps) {
   const [releases, setReleases] = useState<ChangelogRelease[]>(EMBEDDED_FALLBACK);
   const [source, setSource] = useState<"live" | "embedded">("embedded");
   const [loading, setLoading] = useState(false);
@@ -197,6 +206,14 @@ export function Changelog({ currentVersion }: ChangelogProps) {
     void loadLive(ac.signal);
     return () => ac.abort();
   }, [loadLive]);
+
+  const focus = (focusVersion ?? "").replace(/^v/i, "").trim();
+  useEffect(() => {
+    if (!focus) return;
+    document
+      .getElementById(`cl-v${focus}`)
+      ?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, [focus, releases]);
 
   const latestStableVersion = useMemo(
     () => releases.find((r) => r.channel === "stable")?.version ?? null,
@@ -282,7 +299,10 @@ export function Changelog({ currentVersion }: ChangelogProps) {
             return (
               <article
                 key={rel.version}
+                id={`cl-v${rel.version}`}
                 className={`cl-card ${isCurrent ? "is-current" : ""} ${
+                  rel.version === focus ? "is-focus" : ""
+                } ${
                   rel.channel === "beta" ? "is-beta" : ""
                 }`}
               >
@@ -303,6 +323,10 @@ export function Changelog({ currentVersion }: ChangelogProps) {
                   </div>
                   {rel.date && <time className="cl-date">{rel.date}</time>}
                 </div>
+
+                {rel.summary && (
+                  <p className="cl-summary">{renderInlineMarkdown(rel.summary)}</p>
+                )}
 
                 {items.length > 0 && (
                   <ul className="cl-highlights">
