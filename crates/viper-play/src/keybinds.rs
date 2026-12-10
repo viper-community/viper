@@ -16,6 +16,57 @@ use viper_rt::keys::{format_bindings, parse_bindings, Chord, Key};
 /// Function keys eligible for automatic assignment to newly enabled mods' `"menu"` button.
 pub const AUTO_ASSIGN_KEYS: &[&str] = &["F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"];
 
+/// Modifier prefixes tried, in order, on `AUTO_ASSIGN_KEYS` once the bare keys are all taken.
+const AUTO_ASSIGN_MODIFIERS: &[&str] = &["", "Shift+", "Ctrl+", "Alt+", "Ctrl+Shift+"];
+
+/// Compiled default bindings of store mods' actions other than `menu` (which the launcher
+/// assigns), keyed by DLL stem. The SDK binds these when the mod's toml has no `keys.<action>`,
+/// so auto-assignment must not hand them out. An action of `"*"` means the name is unknown (a
+/// binary-only mod): always reserved.
+const COMPILED_DEFAULT_KEYS: &[(&str, &[(&str, &str)])] = &[
+    ("viper_better_snapmatic", &[("snap_photo", "Alt+K"), ("record_reel", "Alt+R"), ("take_screenshot", "Ctrl+F12"), ("clean_frame", "Ctrl+F9")]),
+    ("viper_call_911", &[("call_911", "Alt+9")]),
+    ("viper_crime_syndicate", &[("syndicate_backup", "Alt+I"), ("syndicate_scan", "Alt+O"), ("syndicate_dismiss", "Alt+U")]),
+    ("viper_dive_and_shoot", &[("dive_shoot", "Alt+V")]),
+    ("viper_fps", &[("fps_cull_now", "Ctrl+Delete"), ("fps_auto", "Ctrl+End"), ("fps_overlay", "Ctrl+Home"), ("fps_benchmark", "Ctrl+PageDown"), ("fps_tier_next", "Ctrl+PageUp")]),
+    ("viper_fpv_drone", &[("*", "Ctrl+F6, Ctrl+F8")]),
+    ("viper_first_person", &[("*", "Ctrl+Shift+F5")]),
+    ("viper_hostage_shield", &[("grab_hostage", "Alt+H"), ("throw_hostage", "Alt+J"), ("execute_hostage", "Alt+X")]),
+    ("viper_kidnap_ransom", &[("backseat_ambush", "Alt+B"), ("kidnap_npc", "Alt+T")]),
+    ("viper_lfr", &[("call_911", "Alt+9")]),
+    ("viper_manual_transmission", &[("transmission_mode", "End"), ("shift_up", "PageUp, Shift+PageUp"), ("shift_down", "PageDown, Shift+PageDown")]),
+    ("viper_noclip", &[("*", "Delete")]),
+    ("viper_epoch_mod_menu", &[("*", "Insert")]),
+    ("viper_outfit_lock", &[("npc_menu", "Shift+F8")]),
+    ("viper_partner_loot", &[("slap_partner", "Alt+G"), ("partner_loot", "Alt+L")]),
+    ("viper_partner_slap", &[("slap_partner", "Alt+G")]),
+    ("viper_passenger_seat_stash", &[("seat_stash_quick", "Alt+S")]),
+    ("viper_remove_flight_ceiling", &[("weapons_menu", "Shift+F9")]),
+    ("viper_safehouses", &[("hotel_interact", "E")]),
+    ("viper_screenshot_mod", &[("take_screenshot", "F12")]),
+    ("viper_unlock_map", &[("save_waypoint", "Ctrl+F10"), ("go_waypoint", "Ctrl+F11"), ("toggle_reveal", "0")]),
+    ("viper_vicefy", &[("next_track", "Alt+N"), ("play_pause", "Alt+P")]),
+    ("viper_vr", &[("recenter", "Home")]),
+    ("viper_waypoint", &[("save_waypoint", "F10"), ("go_waypoint", "F11")]),
+    ("viper_weapon_cycle", &[("prev_weapon_in_category", "Alt+PageUp"), ("next_weapon_in_category", "Alt+PageDown")]),
+];
+
+fn compiled_defaults(stem: &str) -> &'static [(&'static str, &'static str)] {
+    COMPILED_DEFAULT_KEYS
+        .iter()
+        .find(|(s, _)| s.eq_ignore_ascii_case(stem))
+        .map(|(_, d)| *d)
+        .unwrap_or(&[])
+}
+
+/// Candidate menu chords in assignment order: bare `F5`–`F12`, then `Shift+`, `Ctrl+`, `Alt+`,
+/// `Ctrl+Shift+` on the same keys.
+fn auto_assign_candidates() -> impl Iterator<Item = Chord> {
+    AUTO_ASSIGN_MODIFIERS
+        .iter()
+        .flat_map(|m| AUTO_ASSIGN_KEYS.iter().filter_map(move |k| format!("{m}{k}").parse().ok()))
+}
+
 /// Default menu binding for the built-in VIper Trainer (`viper_trainer`).
 pub const DEFAULT_TRAINER_MENU_KEYS: &str = "F4, M";
 
@@ -54,12 +105,22 @@ fn collect_used_chords(mods_dir: &Path, enabled_stems: &[String]) -> HashSet<Cho
     for stem in enabled_stems {
         let cfg = read_config(&mods_dir.join(format!("{stem}.toml")));
         let mut saw_menu = false;
+        let mut configured: HashSet<String> = HashSet::new();
         for (k, v) in cfg.section(SECTION_KEYS) {
             if k.eq_ignore_ascii_case("menu") {
                 saw_menu = true;
             }
+            configured.insert(k.to_ascii_lowercase());
             if let Ok(chords) = parse_bindings(v) {
                 used.extend(chords);
+            }
+        }
+        // Compiled defaults apply to every action the toml leaves unset.
+        for (action, keys) in compiled_defaults(stem) {
+            if *action == "*" || !configured.contains(*action) {
+                if let Ok(chords) = parse_bindings(keys) {
+                    used.extend(chords);
+                }
             }
         }
         if is_default_trainer(stem) && !saw_menu {
@@ -95,8 +156,11 @@ fn list_enabled_stems(mods_dir: &Path) -> Vec<String> {
 
 /// Automatically assigns the next free `F5`–`F12` key to any enabled mod (other than the Default
 /// Mod trainer and utility mods) that does not yet have a `keys.menu` entry in `mods/<stem>.toml`.
+/// When all bare keys are taken it falls back to `Shift+F5`…, then `Ctrl+`, `Alt+`, `Ctrl+Shift+`,
+/// so a mod is never left on its compiled default (which may clash). Chords already bound in any
+/// enabled mod's toml, `viper.toml`, or a known compiled default are skipped.
 ///
-/// An explicit `menu = "none"` entry is respected and never overwritten.
+/// An existing `keys.menu` entry (including an explicit `menu = "none"`) is never changed.
 /// Returns `(stem, assigned_key)` for each mod that was assigned a key.
 pub fn ensure_auto_assigned_menu_keys(mods_dir: &Path) -> Vec<(String, String)> {
     let enabled = list_enabled_stems(mods_dir);
@@ -115,17 +179,15 @@ pub fn ensure_auto_assigned_menu_keys(mods_dir: &Path) -> Vec<(String, String)> 
         if cfg.get("keys.menu").is_some() {
             continue;
         }
-        let next = AUTO_ASSIGN_KEYS.iter().find_map(|&name| {
-            let chord: Chord = name.parse().ok()?;
-            (!used.contains(&chord)).then_some((name, chord))
-        });
-        let Some((key_name, chord)) = next else {
+        let Some(chord) = auto_assign_candidates().find(|c| !used.contains(c)) else {
             continue;
         };
-        cfg.set("keys.menu", key_name);
+        let key_name = chord.to_string();
+        cfg.set("keys.menu", &key_name);
         if std::fs::write(&toml_path, cfg.to_toml().as_bytes()).is_ok() {
             used.insert(chord);
-            assigned.push((stem.clone(), key_name.to_string()));
+            println!("keybinds: assigned {key_name} to {stem}'s menu");
+            assigned.push((stem.clone(), key_name));
         }
     }
     assigned
@@ -156,7 +218,7 @@ pub fn set_mod_key_binding(mods_dir: &Path, stem: &str, action: &str, binding: &
 
 /// Resets `keys.<action>` for `stem` back to its default:
 /// - Default Mod `menu`: `"F4, M"`
-/// - Other mods' `menu`: removes any override and auto-assigns the next free `F5`–`F12` (or `"none"` if all are taken)
+/// - Other mods' `menu`: removes any override and auto-assigns the next free chord (`F5`–`F12`, then modifier chords)
 /// - Any other action: `"none"`
 pub fn reset_mod_key_binding(mods_dir: &Path, stem: &str, action: &str) -> Result<String, String> {
     let action = action.trim().to_ascii_lowercase();
@@ -242,6 +304,63 @@ mod tests {
         assert_eq!(reset_mod_key_binding(&mods, "my_mod", "menu").unwrap(), "F5");
         assert_eq!(reset_mod_key_binding(&mods, "viper_trainer", "menu").unwrap(), "F4, M");
 
+        let _ = std::fs::remove_dir_all(mods.parent().unwrap());
+    }
+
+    #[test]
+    fn compiled_default_table_parses() {
+        for (stem, defaults) in COMPILED_DEFAULT_KEYS {
+            for (action, keys) in *defaults {
+                assert!(parse_bindings(keys).is_ok(), "{stem}.{action} = {keys}");
+            }
+        }
+    }
+
+    #[test]
+    fn full_pool_falls_back_to_free_modifier_chords() {
+        let mods = tmp_mods("pool-full");
+        // Eight mods hold F5..F12; Shift+F5 is taken by a player binding.
+        for (i, k) in AUTO_ASSIGN_KEYS.iter().enumerate() {
+            std::fs::write(mods.join(format!("held_{i}.dll")), b"dll").unwrap();
+            std::fs::write(mods.join(format!("held_{i}.toml")), format!("[keys]\nmenu = \"{k}\"\n")).unwrap();
+        }
+        std::fs::write(mods.join("held_0.toml"), "[keys]\nmenu = \"F5\"\nquick = \"Shift+F5\"\n").unwrap();
+        std::fs::write(mods.join("new_a.dll"), b"dll").unwrap();
+        std::fs::write(mods.join("new_b.dll"), b"dll").unwrap();
+
+        let assigned = ensure_auto_assigned_menu_keys(&mods);
+        assert_eq!(
+            assigned,
+            vec![
+                ("new_a".to_string(), "Shift+F6".to_string()),
+                ("new_b".to_string(), "Shift+F7".to_string()),
+            ]
+        );
+        assert_eq!(read_config(&mods.join("new_a.toml")).get("keys.menu"), Some("Shift+F6"));
+        // Existing bindings untouched, and a second run changes nothing.
+        assert_eq!(read_config(&mods.join("held_5.toml")).get("keys.menu"), Some("F10"));
+        assert!(ensure_auto_assigned_menu_keys(&mods).is_empty());
+        let _ = std::fs::remove_dir_all(mods.parent().unwrap());
+    }
+
+    #[test]
+    fn avoids_compiled_defaults_and_keeps_player_keys() {
+        let mods = tmp_mods("compiled");
+        // The retired waypoint mod compiles F10/F11; screenshot-mod compiles F12 (its menu is
+        // set by the player to F5, so F5 is used too).
+        std::fs::write(mods.join("viper_waypoint.dll"), b"dll").unwrap();
+        std::fs::write(mods.join("viper_waypoint.toml"), "[keys]\nmenu = \"none\"\ngo_waypoint = \"Ctrl+O\"\n").unwrap();
+        std::fs::write(mods.join("viper_screenshot_mod.dll"), b"dll").unwrap();
+        std::fs::write(mods.join("viper_screenshot_mod.toml"), "[keys]\nmenu = \"F5\"\n").unwrap();
+        for m in ["m1", "m2", "m3", "m4", "m5", "m6"] {
+            std::fs::write(mods.join(format!("{m}.dll")), b"dll").unwrap();
+        }
+        let keys: Vec<String> = ensure_auto_assigned_menu_keys(&mods).into_iter().map(|(_, k)| k).collect();
+        // F10 (compiled save_waypoint) and F12 (compiled take_screenshot) are skipped; F11 is
+        // free because the player rebound go_waypoint.
+        assert_eq!(keys, vec!["F6", "F7", "F8", "F9", "F11", "Shift+F5"]);
+        assert_eq!(read_config(&mods.join("viper_waypoint.toml")).get("keys.menu"), Some("none"));
+        assert_eq!(read_config(&mods.join("viper_screenshot_mod.toml")).get("keys.menu"), Some("F5"));
         let _ = std::fs::remove_dir_all(mods.parent().unwrap());
     }
 }

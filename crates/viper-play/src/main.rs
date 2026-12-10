@@ -652,6 +652,13 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
         game
     } else {
         r.step(STEP_MODS);
+        // Give every enabled mod a menu key before its toml is embedded, so no mod falls back to a
+        // compiled default that may clash with another mod's key.
+        let assigned = keybinds::ensure_auto_assigned_menu_keys(&viper_patch::mods::dir(&game_dir));
+        if !assigned.is_empty() {
+            let summary: Vec<String> = assigned.iter().map(|(stem, k)| format!("{stem} -> {k}")).collect();
+            r.status(&format!("Assigned menu keys: {}", summary.join(", ")));
+        }
         r.status("Linking the mods in your mods folder into a copy of the game...\nYour original file is not changed.");
         let patched = easy::ensure_patched(&game)?;
         std::path::absolute(&patched).unwrap_or(patched)
