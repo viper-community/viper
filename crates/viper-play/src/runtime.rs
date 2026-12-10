@@ -15,7 +15,11 @@ pub enum ManagedRuntime {
     Darner,
     Larp,
     LarpAmd,
+    // The UI and saved selections use `id()`; kebab-case alone would send "re-victory" and
+    // "fox-hound", so the launcher labelled Auto (ReVIctory on AMD) with the first runtime, Darner.
+    #[serde(rename = "revictory", alias = "re-victory")]
     ReVictory,
+    #[serde(rename = "foxhound", alias = "fox-hound")]
     FoxHound,
     VictoryXmem,
     VictoryNvidia,
@@ -401,6 +405,16 @@ pub fn apply_revictory_defaults(cmd: &mut std::process::Command, perf_mode: bool
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn serialized_names_are_the_ids_the_ui_uses() {
+        for r in ManagedRuntime::ALL {
+            assert_eq!(serde_json::to_value(r).unwrap(), serde_json::Value::String(r.id().into()), "{r:?}");
+            assert_eq!(serde_json::from_value::<ManagedRuntime>(serde_json::Value::String(r.id().into())).unwrap(), r);
+        }
+        assert_eq!(serde_json::from_str::<ManagedRuntime>("\"re-victory\"").unwrap(), ManagedRuntime::ReVictory);
+    }
+
     use super::*;
 
     #[test]
