@@ -8,6 +8,10 @@ code itself, and nobody uploads DLLs by hand.
 
 ## What a mod repository holds
 
+Start a new mod from the template repository
+[viper-mods/mod-template](https://github.com/viper-mods/mod-template) ("Use this template"): it
+holds exactly this layout and builds green as it is.
+
 ```text
 Cargo.toml              the crate; `viper` as a git dependency pinned by `rev`
 Cargo.lock              committed: CI builds with --locked

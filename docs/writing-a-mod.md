@@ -4,7 +4,13 @@ A VIper mod is a small Rust crate. It registers **actions**, each a named closur
 hotkey; VIper runs an action when its hotkey is pressed, inside the game's cheat-input handler
 (which VIper hooks to run trainer actions).
 
-The quickest start is to copy `mods/examples/trainer`.
+The quickest start is the template repository
+**[viper-mods/mod-template](https://github.com/viper-mods/mod-template)**: click *Use this
+template*, rename the crate as its README says, and replace `src/lib.rs`. It is a complete,
+CI-ready store mod (a hotkey that toggles endless stamina, an in-game notification naming the
+player's key, a saved setting) and already holds everything below. Before you start a new mod,
+check the store for one that covers the same game system and extend that one instead
+(see [Publishing in the mod store](#publishing-in-the-mod-store)).
 
 ## The crate
 
@@ -22,7 +28,9 @@ edition = "2021"
 crate-type = ["cdylib"]
 
 [dependencies]
-viper = { path = "../viper/crates/viper" }   # or a git dependency
+# pinned by commit; change both revs and run `cargo update -p viper` to move to a newer VIper
+viper = { git = "https://github.com/viper-community/viper", rev = "<commit>" }
+viper-rt = { git = "https://github.com/viper-community/viper", rev = "<commit>" }
 
 [profile.dev]
 panic = "abort"
@@ -56,7 +64,9 @@ use viper::{Key, Mod};
 viper::register!(register);
 
 fn register(m: &mut Mod) {
-    m.action("where_am_i", Key::F8, |g| {
+    // Use `m.mod_menu(MyMenu)` for a mod menu — do NOT hardcode an F# key!
+    // Simple actions should be unbound by default (`Key::None` or `m.unbound_action`).
+    m.action("where_am_i", Key::None, |g| {
         let me = g.player()?;
         let p = me.position()?;
         viper::log!("at ({:.1}, {:.1}, {:.1}), heading {:.2}", p.x, p.y, p.z, me.heading()?);
@@ -65,8 +75,8 @@ fn register(m: &mut Mod) {
 }
 ```
 
-Build with `cargo build --release` in the mod's folder (or `./build.sh path/to/my-mod` from the
-VIper checkout), then **copy the DLL into the `mods` folder** in the game folder:
+Build with `cargo build --release --locked` in the mod's folder (or `./build.sh path/to/my-mod`
+from the VIper checkout), then **copy the DLL into the `mods` folder** in the game folder:
 
 ```
 <game folder>/
@@ -98,19 +108,26 @@ running copy (which can clean up after itself with `Mod::on_unload`). See
 `#![no_std]` is required: there is no Rust standard library inside the game. `alloc` works
 (`extern crate alloc;` for `Vec`, `String`, `format!`), backed by the game's own heap.
 
-## Registering actions
+## Registering menus & actions
+
+> **IMPORTANT KEY BINDING RULE**
+> * **Always use `m.mod_menu(handler)`** (the standardized `"menu"` action) instead of hardcoding an `F#` key for your mod's menu. When a player installs or enables your mod, the VIper Launcher automatically assigns the next free `F5`–`F12` key in `mods/<mod>.toml` and lets them view or rebind it in the **Key Bindings** tab.
+> * **Do not bind simple actions to hotkeys by default.** Use `Key::None` (`m.action("name", Key::None, ...)`) or `m.unbound_action("name", ...)`. When a default key is the point of the mod (a one-key toggle), use a modifier chord such as `Ctrl+Shift+<letter>` that no other store mod uses as a default. **`F4` / `M`** is reserved for the Default Mod (VIper Trainer), **`F1`** is reserved by VIctory's in-game overlay, and **`F5`–`F12`** are assigned to each mod's menu button by the user in VIper's **Key Bindings** tab.
+> * **Name the player's key, not your default.** `m.key_setting("toggle")` returns the `[keys]` binding the player chose (`None` when they kept the default), so messages like "press Ctrl+Shift+T" stay right after rebinding.
 
 ```rust
-m.action("spawn_vehicle", Key::F5, |g| { ... });                    // default hotkey F5
+m.mod_menu(MyMenu::default());                                      // recommended: standardized "menu" button (auto-assigned F5–F12)
+m.action("spawn_vehicle", Key::None, |g| { ... });                  // unbound by default; player binds in Key Bindings
+m.unbound_action("rare_thing", |g| { ... });                        // equivalent to Key::None
+// Legacy / explicit defaults (avoid hardcoding F# keys in published mods):
+m.menu([Key::F4, Key::M], MyTrainer);                               // multiple keys (comma-separated in TOML: "F4, M")
 m.action("panic_button", Chord::new(Key::K).ctrl().shift(), |g| { ... });
-m.unbound_action("rare_thing", |g| { ... });                        // the player binds it
 ```
 
-* Names are lower-case letters, digits and `_`. They identify the action in `viper.log` and in
-  the config file.
-* **Do not bind actions to `Key::F1`**: VIctory reserves `F1` for its built-in in-game settings
-  overlay and intercepts the keypress before the game or VIper receives it. Use `F3`–`F12`, numpad
-  keys, or modifier chords (`Chord::new(Key::F4).shift()`) instead.
+* Names are lower-case letters, digits and `_`. They identify the action in `viper.log`, in the
+  config file, and in the launcher's **Key Bindings** tab.
+* **Never bind actions to `Key::F1`**: VIctory reserves `F1` for its built-in in-game settings
+  overlay and intercepts the keypress before the game or VIper receives it.
 * A closure may capture and mutate its own state (`FnMut`); actions always run on one thread, inside the hook.
 * An action returns `viper::Result<()>`. Errors are logged with the action's name.
 * Actions must not panic: a panic is logged and ends the game process.
@@ -595,9 +612,9 @@ log_file = true          # viper.log next to the game
 model_wait_ms = 5000
 enabled = true           # false: run no actions
 
-[keys]                   # one line per action: a key, a chord, or "none"
-spawn_vehicle = "Ctrl+F5"
-give_weapons = "F6"
+[keys]                   # one line per action: a key, chord, comma-separated list ("F4, M"), or "none"
+menu = "F4, M"
+spawn_vehicle = "none"
 
 [mod]                    # free-form, for the mod
 vehicle = 0x0123456789ABCDEF
@@ -732,6 +749,57 @@ types (letters, digits, space, `-`, `.`, `,`), Enter accepts and Escape cancels,
 gets `Some(text)` or `None` on a later call. Any mod can ask, menu or not; `g.cancel_text_prompt()`
 closes it from code (e.g. after a timeout).
 
+## Context button prompts
+
+For "press a button to do this here" interactions ("(Square) Kidnap" while aiming at someone,
+"(LB) Open Stash" next to a seat), register a prompt instead of an `Alt+key` hotkey:
+
+```rust
+use viper::button_prompt::{ButtonPrompt, PromptState};
+use viper::{controls, Flow, Key, PadButton};
+
+m.button_prompt(
+    ButtonPrompt::new("kidnap", PadButton::X, Key::E).priority(60).blocks(controls::RELOAD),
+    |g| kidnap(g),
+);
+m.on_start(|g| {
+    g.every(250, |g| {
+        if aiming_at_a_ped(g)? {
+            if g.offer_prompt("kidnap", "Kidnap")? == PromptState::Taken {
+                // another mod's prompt has the button right now
+            }
+        }
+        Ok(Flow::Continue)
+    });
+    Ok(())
+});
+```
+
+| Call | What it does |
+|---|---|
+| `m.button_prompt(ButtonPrompt::new(name, button, key), run)` | Registers the prompt's action: `run` runs when the controller `button` or the keyboard `key` is pressed **while the prompt is shown**, never otherwise. The key is rebindable like any action's (`[keys] kidnap = "F"`, or `"none"` for controller only) |
+| `.priority(n)` | Who gets a button two mods want: higher wins, an equal priority leaves it with the prompt already up (default 50) |
+| `.blocks(control)` | A game control kept disabled while the prompt is shown, so the game doesn't also act on the button |
+| `g.offer_prompt(name, label)` | Shows the prompt for about a second (`PROMPT_TTL_MS`); offer it again while it applies and it goes away by itself when you stop. Returns `Shown`, `Taken` (another mod holds the button or key) or `Full` |
+| `g.withdraw_prompt(name)` | Takes it down now |
+| `g.input_device()` | `Keyboard` or `Controller`: the device the player used last |
+
+How it behaves:
+
+- Every running mod shares one claim table (on the mods' bus), so a button and a keyboard key are
+  held by one prompt at a time, across mods. Within one mod, a newer prompt on the same button
+  replaces the older one.
+- All shown prompts, from every mod, appear together as one line in the game's hint box
+  (`(Square) Kidnap   (LB) Open Stash`). The glyph follows the device the player used last: the
+  key on keyboard and mouse (`[E] Kidnap`), the button's name on a controller, PlayStation names
+  while `viper-ps-button-prompts` is running.
+- No prompt runs while any mod's menu or a text prompt is open.
+- Limits: the glyphs are names in brackets, not the game's own button icons (those are drawn by
+  the game's interaction-prompt UI, which VIper can't add entries to yet). The hint box shows one
+  text: the prompt line takes the place of a hint already up, and the game's own hints or
+  `g.notify` replace it until the prompts change. Blocking is re-applied on every hook call, so a
+  very short press can still reach the game. Triggers (L2/R2, LT/RT) can't be prompt buttons yet.
+
 ## Console and profiling
 
 `m.console(Key::F2)` gives the mod an in-game console, drawn with the game's own menu UI. Every mod's
@@ -757,30 +825,31 @@ startup, every binding, every action failure, and what spawns and gives did.
 
 ## Publishing in the mod store
 
-Players install store mods with `viper store install <id>`; VIper downloads the DLL into `mods`
-and keeps it updated. The store index is signed with the VIper release key, and lists every mod
-with its download URL, size and SHA-256, so players only ever get the exact file that was listed.
+Players install store mods from the launcher (or `viper store install <id>`); VIper downloads the
+DLL into `mods` and keeps it updated. The store index is signed, and lists every mod with its
+download URL, size and SHA-256, so players only ever get the exact file that was listed.
 
-To have a mod listed, publish its source and a release build of its DLL (built against the current
-VIper, whose link ABI is the `abi` field), and add an entry to `store/mods.toml`:
+Every store mod lives in its own public repository in the `viper-mods` GitHub organization,
+`viper-mods/mod-<id>`, and GitHub Actions builds the DLL there from source. Nobody uploads a DLL;
+an uploaded binary never ships.
 
-```toml
-[[mod]]
-id = "my-mod"                     # a-z, 0-9 and -
-name = "My mod"
-version = "1.0.0"                 # semver; a higher version is offered as an update
-author = "you"
-description = "One line on what it does."
-file = "my_mod.dll"               # its name in the mods folder
-url = "https://.../my_mod.dll"    # https, a stable download of exactly this build
-sha256 = "..."                    # shasum -a 256 my_mod.dll
-size = 123456                     # bytes
-abi = 2
-source = "https://..."
-license = "..."
-```
+* **Merge before you create.** If a store mod already covers the same game system (same menu
+  area, hotkeys or entities), add your feature to it through a pull request on its repository
+  instead of publishing a second mod.
+* **First publish.** Start from [viper-mods/mod-template](https://github.com/viper-mods/mod-template),
+  push your mod to a public GitHub repository, then on the store's upload page
+  (`https://viper-mods.com/upload`) give the repository and a store id and sign in with GitHub to
+  prove you can push to it. After the intake checks, the repository is forked into the org as
+  `mod-<id>` and you get Maintain access to the fork.
+* **Releases.** Bump `version` in `Cargo.toml`, add a `## v<version>` section to `CHANGELOG.md`,
+  and merge the change into `main` through a pull request. The build on `main` attests the DLL;
+  the marketplace checks the attestation, the DLL (x64, no entry point, no imports, no TLS, no
+  writable and executable section, under 8 MB), the version and changelog, and scans the source
+  for security and licensing problems. A clean release goes live within minutes; anything the scan
+  flags is held for a VIper maintainer to review.
 
-The example in `mods/examples/waypoint` is listed this way (built with each release).
+The details (repository layout, `viper-mod.toml`, the build workflow and every check) are in
+**[Mod repositories](mod-repos.md)**.
 
 ## Status notes
 
