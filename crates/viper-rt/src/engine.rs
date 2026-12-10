@@ -2494,6 +2494,7 @@ pub fn cheat_spawn_vehicle(model_hash: u64) {
 
 pub mod files;
 pub mod fire;
+pub mod gun;
 
 // --- Relationship groups -------------------------------------------------------------------------------
 
