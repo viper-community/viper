@@ -6,6 +6,23 @@ Each release starts with a `> ` summary of at most 3 sentences: it is what the l
 update card shows (the publish script refuses a release without one). The bullets below
 it are the full details, shown under "Full changelog".
 
+## v0.2.25 - 2026-12-10
+> Mods merged into another mod are swapped for it automatically, keeping your settings and hotkeys, and VIper never offers an older version as an update. The Mod Marketplace gets filters, favorites, tags and source links, custom runtimes can be removed, LARP mods no longer stop the launch, and the full F4 Trainer 0.2.43 adds reliable vehicle seating and Characters & Warp.
+
+Everything from the 0.2.25 betas below, as tested in beta.5:
+- **Merged mods are swapped automatically**: a mod the store lists as replaced (Character Swap → Model Replacement, Call 911 → Leonida First Response, NPC Slot Unequip → Outfit Lock) is swapped for the mod that took it over, with its on/off state, settings and hotkeys. Installed replaced mods show a **Migrate** button, and **Update all** migrates them too.
+- **No downgrade updates**: a mod is offered, and **Update all** applies, only a strictly newer store version, in Mod Settings and the Mod Marketplace alike. Store updates of the F4 Trainer stick, and newer ones are fetched on their own.
+- **F4 Trainer 0.2.43** (Default Mod, bundled): spawned vehicles seat you once they have settled (spawning while driving places the new one 7 m ahead), names the menu font can't draw fall back to the model hash, and the Character page gains Warp to / Control Nearby Character.
+- **Mod Marketplace**: filter by creator, status (Favorites, Installed, Updates Available, Not Installed) and tag; sort by Featured, Favorites first, Name or Installed first; star favorites (remembered across restarts); Official badges; Source & PRs links.
+- **Custom runtimes can be removed** with the × next to them, and stay removed after a restart.
+- **LARP**: LARP mods in the game's mods folder are left out with a note on where LARP looks for them instead of stopping the launch, and such DLLs get no hotkey or settings file. VIper reads LARP's `options.ini` and patches LARP's short build-hash tables.
+- **The launcher keeps your setup after the game stops** with a problem (game folder, mods, key bindings), and that window has **Become Beta Tester** too.
+- **Runtime names**: Auto and the sidebar footer show the runtime Play really starts (for example "Auto · ReVIctory (AMD)").
+- **Performance Mode** judges the GPU with the most video memory.
+- **Keyboard & Mouse**: shows its bundled version, ignores keys held for another mod's `Ctrl+`/`Alt+` hotkey, and its prompts follow your controller in menus.
+- **Menu keys never clash**: past `F5`–`F12`, a newly enabled mod gets the next free modifier F-key; keys are handed out on Play too.
+- **Upload form**: a GitHub source repo and a Discord username (seen only by moderators) are required.
+
 ## v0.2.25-beta.5 - 2026-12-10
 > The full F4 Trainer (Default Mod 0.2.43) replaces the cut-down copy beta.3 installed, and the Mod Marketplace no longer offers an older version as an update. Favorites are remembered, the sidebar shows the runtime Play really starts, and the runtime picker is no longer covered by the sidebar.
 
