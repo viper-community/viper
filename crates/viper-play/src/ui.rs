@@ -341,6 +341,8 @@ struct UiInstalledMod {
     has_update: bool,
     /// Set when the catalog says this mod was replaced by another one (`supersededBy`).
     replaced_by: Option<UiReplacement>,
+    /// Not a VIper mod at all (a LARP mod, an ASI host): the patcher leaves it out of the game.
+    native: bool,
     config_text: String,
     custom_ui_html: Option<String>,
 }
@@ -520,6 +522,8 @@ struct Win32Fallback {
     mods_folder: HWND,
     beta: HWND,
     switch: HWND,
+    /// "Runtime: ..." under the buttons: the runtime this launcher starts.
+    credit: HWND,
 }
 
 struct Shared {
@@ -693,6 +697,10 @@ impl Shared {
         self.store_mods = old.store_mods;
         self.store_error = old.store_error;
         self.dev_account = old.dev_account;
+        // Play may have seeded a built-in since the catalog was read: work out what is installed now.
+        if let Some(dir) = self.game_dir.clone() {
+            mark_installed(&dir, &mut self.store_mods);
+        }
         self.installed_mods = match &self.game_dir {
             Some(dir) => scan_installed_mods(dir, &self.store_mods),
             None => old.installed_mods,
@@ -910,6 +918,7 @@ fn scan_installed_mods(game_dir: &Path, store_mods: &[UiStoreMod]) -> Vec<UiInst
             .unwrap_or(&dll_name)
             .to_string();
         let size = entry.metadata().map_or(0, |m| m.len());
+        let native = std::fs::read(&path).is_ok_and(|b| viper_patch::native::is_native_dll(&b));
         let config_text = std::fs::read_to_string(mods_dir.join(format!("{stem}.toml"))).unwrap_or_default();
         let custom_ui_html = std::fs::read_to_string(mods_dir.join(format!("{stem}.ui.html")))
             .or_else(|_| std::fs::read_to_string(mods_dir.join(&stem).join("ui.html")))
@@ -955,7 +964,7 @@ fn scan_installed_mods(game_dir: &Path, store_mods: &[UiStoreMod]) -> Vec<UiInst
         });
         let has_update = replaced_by.is_some()
             || match (catalog_match, installed_version.as_deref()) {
-                (Some(c), Some(inst)) => inst != c.version && c.compatible,
+                (Some(c), Some(inst)) => viper_patch::signed::wants_update(inst, &c.version) && c.compatible,
                 _ => false,
             };
         let latest_version = replaced_by.as_ref().map(|r| r.version.clone()).or(latest_version);
@@ -971,6 +980,7 @@ fn scan_installed_mods(game_dir: &Path, store_mods: &[UiStoreMod]) -> Vec<UiInst
             latest_version,
             has_update,
             replaced_by,
+            native,
             config_text,
             custom_ui_html,
         });
@@ -1435,9 +1445,19 @@ fn fetch_store_mods(game_dir: Option<&Path>) -> Result<Vec<UiStoreMod>, String> 
         }
         return Ok(mods);
     };
+    mark_installed(game_dir, &mut mods);
+    Ok(mods)
+}
+
+/// Works out, from the mods folder as it is now, which version of each catalog mod is installed
+/// (`installed`) and whether this launcher can run it (`compatible`). Cheap (no network): run again
+/// whenever the folder may have changed (Play seeding a built-in, Refresh, a new window) so a
+/// cached catalog never shows a stale installed version.
+fn mark_installed(game_dir: &Path, mods: &mut [UiStoreMod]) {
     let mods_dir = viper_patch::mods::dir(game_dir);
     let mp_state = MarketplaceState::load(&mods_dir);
-    for m in &mut mods {
+    for m in mods.iter_mut() {
+        m.installed = None;
         if let Some(min_v) = m.min_viper_version.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             if viper_patch::signed::is_newer(min_v, env!("CARGO_PKG_VERSION")) {
                 m.compatible = false;
@@ -1489,7 +1509,6 @@ fn fetch_store_mods(game_dir: Option<&Path>) -> Result<Vec<UiStoreMod>, String> 
             }
         }
     }
-    Ok(mods)
 }
 
 /// Fetches the store version of the built-in F4 trainer (`default-mod`) when it is newer than VIper's
@@ -1915,9 +1934,10 @@ unsafe fn build_win32_fallback(
     );
     let link_class = wide("SysLink");
     let switch = child(link_class.as_ptr(), "", 0, px(24), switch_top, inner, px(20), ID_SWITCH, normal);
-    child(
+    let credit = child(
         link_class.as_ptr(),
-        &format!("Runtime: <a href=\"{VICTORY_NVIDIA_URL}\">VIctory-NVIDIA</a> / <a href=\"{VICTORY_URL}\">VIctory</a>"),
+        // Filled in by `redraw_state` right after (the state doesn't exist yet on the first window).
+        "Runtime: Auto",
         0,
         px(24),
         credit_top,
@@ -1942,6 +1962,36 @@ unsafe fn build_win32_fallback(
         mods_folder,
         beta,
         switch,
+        credit,
+    }
+}
+
+/// Whether the Become Beta Tester toggle shows: while launching, and in the window a problem opens
+/// (which has no steps: it used to hide the toggle there).
+fn beta_visible(s: &Shared) -> bool {
+    s.program_dir.is_some() && (s.failed || (!s.steps.is_empty() && s.ready_since.is_none()))
+}
+
+/// The fallback window's "Runtime: ..." line: the chosen runtime by name, or "Auto · <name>" for
+/// the one Auto starts on this PC (the same choice the Runtime Picker shows), never a fixed text.
+fn runtime_credit(s: &Shared) -> String {
+    format!("Runtime: {}", runtime_credit_label(s.selected_runtime.as_deref(), &s.runtimes, s.runtime_recommendation.as_ref().map(|r| r.runtime)))
+}
+
+fn runtime_credit_label(
+    selected: Option<&str>,
+    custom: &[viper_patch::update::RuntimeEntry],
+    auto: Option<crate::runtime::ManagedRuntime>,
+) -> String {
+    match selected {
+        Some(id) => crate::runtime::ManagedRuntime::from_id(id)
+            .map(|m| m.display_name().to_string())
+            .or_else(|| custom.iter().find(|r| r.id == id).map(|r| r.name.clone()))
+            .unwrap_or_else(|| id.to_string()),
+        None => match auto {
+            Some(m) => format!("Auto · {}", m.display_name()),
+            None => "Auto".to_string(),
+        },
     }
 }
 
@@ -2070,7 +2120,7 @@ fn build_ui_script(s: &Shared) -> Option<String> {
         share_saves: s.share_saves,
         active_saves_path: s.active_saves_path.as_deref(),
         detected_saves: &s.detected_saves,
-        beta_visible: s.program_dir.is_some() && !s.steps.is_empty() && s.ready_since.is_none(),
+        beta_visible: beta_visible(&s),
         switch_offer: s.switch_offer.as_ref().map(|o| split_switch_link(&o.link)),
         game_dir: s.game_dir.as_ref().map(|p| p.display().to_string()),
         store_mods: &s.store_mods,
@@ -2134,8 +2184,9 @@ fn redraw_win32_fallback(s: &Shared) {
         for b in [fb.play, fb.no_mods, fb.mods_folder] {
             ShowWindow(b, choose);
         }
-        let beta = s.program_dir.is_some() && !s.steps.is_empty() && s.ready_since.is_none();
-        ShowWindow(fb.beta, if beta { SW_SHOW } else { SW_HIDE });
+        ShowWindow(fb.beta, if beta_visible(s) { SW_SHOW } else { SW_HIDE });
+        let credit = wide(&runtime_credit(s));
+        SetWindowTextW(fb.credit, credit.as_ptr());
         SendMessageW(fb.beta, BM_SETCHECK, usize::from(s.beta_enabled), 0);
         let switch = s.switch_offer.is_some() && (s.choosing.is_some() || s.failed);
         ShowWindow(fb.switch, if switch { SW_SHOW } else { SW_HIDE });
@@ -3067,7 +3118,7 @@ fn handle_ipc(hwnd: HWND, body: &str) {
                             }
                             continue;
                         }
-                        if m.compatible && m.installed.as_deref().is_some_and(|v| v != m.version) {
+                        if m.compatible && m.installed.as_deref().is_some_and(|v| viper_patch::signed::wants_update(v, &m.version)) {
                             match install_from_cloudflare(&dir, &m.id, Some(m.clone())) {
                                 Ok(_) => updated += 1,
                                 Err(e) => last_err = Some(e),
@@ -3089,6 +3140,9 @@ fn handle_ipc(hwnd: HWND, body: &str) {
             let changed = {
                 let mut s = state();
                 if let Some(dir) = s.game_dir.clone() {
+                    let mut catalog = std::mem::take(&mut s.store_mods);
+                    mark_installed(&dir, &mut catalog);
+                    s.store_mods = catalog;
                     s.installed_mods = scan_installed_mods(&dir, &s.store_mods);
                     true
                 } else {
@@ -4288,6 +4342,20 @@ mod supersede_tests {
         assert!(viper_patch::update::saved_runtimes(&dir).iter().all(|r| r.id != rt.id));
         assert_eq!(viper_patch::update::selected_runtime(&dir), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_credit_names_what_starts() {
+        use crate::runtime::ManagedRuntime;
+        assert_eq!(runtime_credit_label(None, &[], Some(ManagedRuntime::ReVictory)), format!("Auto · {}", ManagedRuntime::ReVictory.display_name()));
+        assert_eq!(runtime_credit_label(Some("darner"), &[], Some(ManagedRuntime::ReVictory)), ManagedRuntime::Darner.display_name());
+        let custom = vec![viper_patch::update::RuntimeEntry {
+            id: "custom-1".into(),
+            name: "My LARP".into(),
+            kind: viper_patch::update::RuntimeKind::Custom { command: "larp.exe".into() },
+        }];
+        assert_eq!(runtime_credit_label(Some("custom-1"), &custom, None), "My LARP");
+        assert_eq!(runtime_credit_label(None, &[], None), "Auto");
     }
 
     #[test]

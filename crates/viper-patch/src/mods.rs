@@ -346,11 +346,20 @@ pub fn built_in_version(game_dir: &Path, dll_file: &str) -> Option<String> {
 
 /// Whether the store's `store_version` of the built-in mod `dll_file` should replace VIper's own
 /// copy in the mods folder: only for the trainer (`viper_trainer.dll`, the store's `default-mod`),
-/// and only when it is strictly newer (never a player's build or a disabled copy). The built-in
-/// K&M mod is never replaced automatically: the store's `viper_kbm.dll` entry is a separate fork.
+/// and only when it is strictly newer than both that copy and the copy built into this launcher
+/// (never a player's build or a disabled copy). Without the second check a launcher bundling a
+/// newer trainer than the store's fetched the store's older one over an older seeded copy before
+/// Play seeded its own (0.2.25-beta.3). The built-in K&M mod is never replaced automatically: the
+/// store's `viper_kbm.dll` entry is a separate fork.
 pub fn wants_built_in_store_update(game_dir: &Path, dll_file: &str, store_version: &str) -> bool {
+    let bundled = easy::default_mod().and(easy::default_mod_version());
+    wants_store_over(built_in_version(game_dir, dll_file).as_deref(), bundled, dll_file, store_version)
+}
+
+fn wants_store_over(have: Option<&str>, bundled: Option<&str>, dll_file: &str, store_version: &str) -> bool {
     dll_file.eq_ignore_ascii_case(BUILT_IN_FILE)
-        && built_in_version(game_dir, dll_file).is_some_and(|have| crate::signed::is_newer(store_version, &have))
+        && have.is_some_and(|have| crate::signed::is_newer(store_version, have))
+        && bundled.is_none_or(|b| crate::signed::is_newer(store_version, b))
 }
 
 fn managed_built_in_version(
@@ -882,6 +891,18 @@ mod tests {
 
     /// The store's `viper_kbm.dll` (keyboard-and-mouse-settings) is a separate fork: a newer store
     /// version is never auto-installed over VIper's own K&M copy, while the trainer still is.
+    /// A launcher bundling a newer trainer than the store's never fetches the store's older one,
+    /// even over an older copy an earlier VIper seeded (beta.3: 0.2.41 over 0.2.38 with 0.2.42 bundled).
+    #[test]
+    fn store_trainer_must_beat_the_bundled_one_too() {
+        assert!(!wants_store_over(Some("0.2.38"), Some("0.2.42"), BUILT_IN_FILE, "0.2.41"));
+        assert!(wants_store_over(Some("0.2.38"), Some("0.2.42"), BUILT_IN_FILE, "0.2.43"));
+        assert!(wants_store_over(Some("0.2.38"), None, BUILT_IN_FILE, "0.2.41"));
+        assert!(!wants_store_over(Some("0.2.42"), Some("0.2.42"), BUILT_IN_FILE, "0.2.41"));
+        assert!(!wants_store_over(None, Some("0.2.38"), BUILT_IN_FILE, "0.2.41"), "player's own build");
+        assert!(!wants_store_over(Some("0.1.0"), None, BUILT_IN_KBM_FILE, "0.1.1"));
+    }
+
     #[test]
     fn kbm_is_never_auto_updated_from_the_store() {
         let d = tmp("kbm-no-auto");
@@ -897,11 +918,12 @@ mod tests {
         );
         assert!(!wants_built_in_store_update(&d, BUILT_IN_KBM_FILE, "0.1.1"));
         assert!(!wants_built_in_store_update(&d, "VIPER_KBM.DLL", "9.9.9"));
-        // The trainer (VIper's own seeded copy) is still updated to a newer store version.
+        // The trainer (VIper's own seeded copy) is still updated to a newer store version (newer than
+        // whatever trainer this build bundles, too: see `store_trainer_must_beat_the_bundled_one_too`).
         let trainer = fake_pe(b"trainer-0.2.38");
         std::fs::write(m.join(BUILT_IN_FILE), &trainer).unwrap();
         std::fs::write(m.join(BUILT_IN_STATE), format!("{} 0.2.38", crate::signed::sha256_hex(&trainer))).unwrap();
-        assert!(wants_built_in_store_update(&d, BUILT_IN_FILE, "0.2.40"));
+        assert!(wants_built_in_store_update(&d, BUILT_IN_FILE, "99.0.0"));
         assert!(!wants_built_in_store_update(&d, BUILT_IN_FILE, "0.2.38"));
         std::fs::remove_dir_all(&d).unwrap();
     }

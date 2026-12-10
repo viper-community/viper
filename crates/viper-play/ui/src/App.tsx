@@ -72,6 +72,8 @@ export interface InstalledModItem {
   hasUpdate: boolean;
   /** Set when the catalog replaced this mod with another one: updating migrates to it. */
   replacedBy?: ModReplacement | null;
+  /** Not a VIper mod (a LARP mod, an ASI host): the patcher leaves it out of the game. */
+  native?: boolean;
   configText: string;
   customUiHtml: string | null;
 }
@@ -636,9 +638,57 @@ function formatTagLabel(tag: string): string {
     .join(" ");
 }
 
-function isModUpdateAvailable(m: Pick<StoreModItem, "installed" | "version" | "compatible">): boolean {
-  return Boolean(m.installed && m.installed !== m.version && m.compatible);
+/** SemVer precedence of `a` against `b` (-1, 0, 1), or null when either isn't SemVer. */
+export function semverCompare(a: string, b: string): number | null {
+  const re = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+  const ma = re.exec(a.trim());
+  const mb = re.exec(b.trim());
+  if (!ma || !mb) return null;
+  for (let i = 1; i <= 3; i++) {
+    const d = Number(ma[i]) - Number(mb[i]);
+    if (d !== 0) return d < 0 ? -1 : 1;
+  }
+  const pa = ma[4];
+  const pb = mb[4];
+  if (!pa && !pb) return 0;
+  if (!pa) return 1; // a release is newer than its pre-releases
+  if (!pb) return -1;
+  const xa = pa.split(".");
+  const xb = pb.split(".");
+  for (let i = 0; i < Math.max(xa.length, xb.length); i++) {
+    if (xa[i] === undefined) return -1;
+    if (xb[i] === undefined) return 1;
+    const na = /^\d+$/.test(xa[i]);
+    const nb = /^\d+$/.test(xb[i]);
+    if (na && nb) {
+      const d = Number(xa[i]) - Number(xb[i]);
+      if (d !== 0) return d < 0 ? -1 : 1;
+    } else if (na !== nb) {
+      return na ? -1 : 1;
+    } else if (xa[i] !== xb[i]) {
+      return xa[i] < xb[i] ? -1 : 1;
+    }
+  }
+  return 0;
 }
+
+/**
+ * Whether the catalog's `version` is an update for an installed copy at `installed`: strictly newer
+ * when both are SemVer (a copy ahead of the store, like a launcher's bundled build, is never offered
+ * a "downgrade update"); any difference for a label that isn't SemVer ("outdated").
+ */
+export function wantsUpdate(installed: string, version: string): boolean {
+  const c = semverCompare(version, installed);
+  return c === null ? installed !== version : c > 0;
+}
+
+function isModUpdateAvailable(m: Pick<StoreModItem, "installed" | "version" | "compatible">): boolean {
+  return Boolean(m.installed && m.compatible && wantsUpdate(m.installed, m.version));
+}
+
+/** Shown on a DLL in the mods folder that isn't a VIper mod (see viper-patch `native`). */
+const NATIVE_NOTE =
+  "Not a VIper mod: left out of the game. LARP/LARPcity mods go in the LARP mods folder (Larp\\mods).";
 
 /** The public repo where mods are developed and pull requests go. */
 const GITHUB_REPO_URL = "https://github.com/viper-community/viper";
@@ -2102,7 +2152,7 @@ export default function App() {
       setState((s) => {
         const used = new Set<string>(["f1"]);
         for (const m of s.installedMods) {
-          if (!m.enabled) continue;
+          if (!m.enabled || m.native) continue;
           const keys = parseKeysSection(m.configText || "");
           for (const v of Object.values(keys)) {
             for (const p of v.split(",")) used.add(p.trim().toLowerCase());
@@ -2114,7 +2164,7 @@ export default function App() {
         }
         const candidates = ["F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"];
         const updated = s.installedMods.map((m) => {
-          if (!m.enabled || isDefaultTrainer(m.name)) return m;
+          if (!m.enabled || m.native || isDefaultTrainer(m.name)) return m;
           const keys = parseKeysSection(m.configText || "");
           if (keys.menu !== undefined) return m;
           const free = candidates.find((k) => !used.has(k.toLowerCase()));
@@ -3101,7 +3151,7 @@ export default function App() {
                   <p className={state.updateAvailable?.notes ? "hero-notes" : undefined}>
                     {state.updateAvailable?.notes
                       ? state.updateAvailable.notes
-                      : `${state.installedMods.filter((m) => m.enabled).length} active mod(s) linked cleanly into a separate copy — your original game files stay untouched. Press F4 or M in-game for the VIper Trainer.`}
+                      : `${state.installedMods.filter((m) => m.enabled && !m.native).length} active mod(s) linked cleanly into a separate copy — your original game files stay untouched. Press F4 or M in-game for the VIper Trainer.`}
                   </p>
                   {state.updateAvailable && (
                     <button
@@ -4171,7 +4221,7 @@ export default function App() {
         {/* KEY BINDINGS TAB */}
         {tab === "keybinds" && (
           <KeyBindings
-            installedMods={state.installedMods}
+            installedMods={state.installedMods.filter((m) => !m.native)}
             onSetKeybind={handleSetKeybind}
             onResetKeybind={handleResetKeybind}
             onAutoAssign={handleAutoAssignKeybinds}
@@ -4200,7 +4250,8 @@ export default function App() {
                     <div>
                       <h2>{activeMod.displayName || activeMod.name}</h2>
                       <p className="view-sub">
-                        {activeMod.file} · {activeMod.enabled ? "Enabled" : "Disabled"}
+                        {activeMod.file} ·{" "}
+                        {activeMod.native ? "Skipped: not a VIper mod" : activeMod.enabled ? "Enabled" : "Disabled"}
                         {activeMod.storeVersion ? ` · v${activeMod.storeVersion}` : ""}
                         {activeMod.replacedBy
                           ? ` · Replaced by ${activeMod.replacedBy.name}`
@@ -4211,6 +4262,7 @@ export default function App() {
                     </div>
                   </div>
                   <div className="view-actions">
+                    {!activeMod.native && (
                     <label
                       className="mini-toggle"
                       title={activeMod.enabled ? "Disable mod" : "Enable mod"}
@@ -4224,6 +4276,7 @@ export default function App() {
                         <span className="toggle-thumb" />
                       </span>
                     </label>
+                    )}
                     {activeMod.replacedBy && activeMod.storeId ? (
                       <button
                         type="button"
@@ -4486,7 +4539,9 @@ export default function App() {
                             )}
                             <div className="mod-poster-top">
                               <span className="installed-pill">
-                                {m.replacedBy
+                                {m.native
+                                  ? "Skipped"
+                                  : m.replacedBy
                                   ? "Replaced"
                                   : m.hasUpdate
                                   ? "Update"
@@ -4503,7 +4558,11 @@ export default function App() {
                               <span className="mod-poster-author">
                                 {m.file} · {formatSize(m.size)}
                               </span>
+                              {m.native && (
+                                <span className="mod-native-note">{NATIVE_NOTE}</span>
+                              )}
                             </div>
+                            {!m.native && (
                             <label
                               className="mini-toggle"
                               onClick={(e) => e.stopPropagation()}
@@ -4517,6 +4576,7 @@ export default function App() {
                                 <span className="toggle-thumb" />
                               </span>
                             </label>
+                            )}
                           </div>
                         </article>
                       );

@@ -487,6 +487,17 @@ pub fn newer_manifest(a: &UpdateManifest, b: &UpdateManifest, group: Option<u16>
     !is_newer(vb, va) && (a.issued, a.expires) > (b.issued, b.expires)
 }
 
+/// Whether a mod installed at `installed` should be offered (or given) the catalog's `store`
+/// version: only a strictly newer one when both are SemVer, so a copy newer than the catalog's
+/// (a bundled build ahead of the store) is never "updated" back down. A label that isn't SemVer
+/// ("outdated") counts as needing the catalog version whenever it differs.
+pub fn wants_update(installed: &str, store: &str) -> bool {
+    match (semver::Version::parse(installed), semver::Version::parse(store)) {
+        (Ok(have), Ok(want)) => want > have,
+        _ => installed != store,
+    }
+}
+
 pub fn is_newer(candidate: &str, current: &str) -> bool {
     match (semver::Version::parse(candidate), semver::Version::parse(current)) {
         (Ok(a), Ok(b)) => a > b,
@@ -657,6 +668,11 @@ size = 3
 
     #[test]
     fn versions() {
+        assert!(wants_update("0.2.41", "0.2.42"));
+        assert!(!wants_update("0.2.42", "0.2.41"), "never offer a downgrade");
+        assert!(!wants_update("0.2.42", "0.2.42"));
+        assert!(wants_update("0.2.41-old", "0.2.41"), "a republished copy is behind its release");
+        assert!(wants_update("outdated", "0.2.41"));
         assert!(is_newer("0.2.0", "0.1.0"));
         assert!(!is_newer("0.1.0", "0.1.0"));
         assert!(!is_newer("0.0.9", "0.1.0"));

@@ -139,6 +139,8 @@ fn list_enabled_stems(mods_dir: &Path) -> Vec<String> {
     let mut stems: Vec<String> = rd
         .flatten()
         .filter(|e| e.path().is_file())
+        // A native DLL (a LARP mod dropped here) is left out of the game, so it gets no key.
+        .filter(|e| !std::fs::read(e.path()).is_ok_and(|b| viper_patch::native::is_native_dll(&b)))
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
             if name.starts_with('.') {
@@ -362,6 +364,24 @@ mod tests {
         assert_eq!(keys, vec!["F6", "F7", "F8", "F9", "F11", "Shift+F5"]);
         assert_eq!(read_config(&mods.join("viper_waypoint.toml")).get("keys.menu"), Some("none"));
         assert_eq!(read_config(&mods.join("viper_screenshot_mod.toml")).get("keys.menu"), Some("F5"));
+        let _ = std::fs::remove_dir_all(mods.parent().unwrap());
+    }
+
+    /// A native DLL (here the smallest PE32 image) in the mods folder is left out of the game, so it
+    /// must not get a menu key or a `<stem>.toml`.
+    #[test]
+    fn native_dlls_get_no_key_or_toml() {
+        let mods = tmp_mods("native");
+        let mut pe32 = vec![0u8; 0x100];
+        pe32[0..2].copy_from_slice(b"MZ");
+        pe32[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        pe32[0x40..0x44].copy_from_slice(b"PE\0\0");
+        pe32[0x40 + 24..0x40 + 26].copy_from_slice(&0x10Bu16.to_le_bytes());
+        assert!(viper_patch::native::is_native_dll(&pe32));
+        std::fs::write(mods.join("larp_dummy_mod.dll"), &pe32).unwrap();
+        std::fs::write(mods.join("alpha_mod.dll"), b"dll").unwrap();
+        assert_eq!(ensure_auto_assigned_menu_keys(&mods), vec![("alpha_mod".to_string(), "F5".to_string())]);
+        assert!(!mods.join("larp_dummy_mod.toml").exists());
         let _ = std::fs::remove_dir_all(mods.parent().unwrap());
     }
 }
