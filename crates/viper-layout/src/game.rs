@@ -1742,6 +1742,105 @@ pub const WEAPON_MGR_LAST_FIRED_MS: usize = 0x1848;
 /// Byte whose bit 0x10 picks the equip request's mode (1 if set, else 2).
 pub const WEAPON_MGR_EQUIP_MODE: usize = 0x49;
 
+// --- A gun task for any ped (`viper::Ped::hold_gun_task`) --------------------------------------------
+//
+// `SET_PED_SHOOTS_AT_COORD` only steers a gun task the ped already has. The script command that
+// gives one (`0xA94632D29D2D6E90`) goes through the event system, and on script-spawned peds the
+// event is never accepted: the task never starts, and giving it again and again uses up a game pool.
+// VIper builds the gun parent task the way that command does and sets it straight into the ped's
+// task tree at the script priority, as the event system would on accepting it.
+
+site!(
+    /// `PedIntelligence* GetPedIntelligenceComponent(u32 entityId)` (ECS component 70).
+    PED_INTELLIGENCE, 0x04DA_10F0, [0x89 0xc8 0x25 0x00 0x00 0x3e 0x00 0x3d 0x00 0x00 0x06 0x00 0x75 0x3a 0x81 0xe1]);
+site!(
+    /// `Task* TaskTree_FindActiveTaskOfType(tree, u32 type)`.
+    TASK_FIND_ACTIVE_OF_TYPE, 0x04F3_EA40, [0x44 0x8b 0x41 0x10 0x41 0x83 0xf8 0xff 0x0f 0x85 0x12 0x00 0x00 0x00 0x31 0xc0]);
+site!(
+    /// `void Task18Params_Defaults(params* /*TASK18_PARAMS_SIZE, zeroed*/)`.
+    TASK18_PARAMS_DEFAULTS, 0x0141_6270, [0x56 0x57 0x48 0x83 0xec 0x38 0xc5 0xf8 0x29 0x74 0x24 0x20 0xc5 0xfa 0x10 0x1d]);
+site!(
+    /// `void Task18_GunParent_ctor(mem, params*)`.
+    TASK18_CTOR, 0x0141_6500, [0x41 0x57 0x41 0x56 0x56 0x57 0x53 0x48 0x81 0xec 0x20 0x01 0x00 0x00 0xc5 0xf8]);
+site!(
+    /// `mov rcx, [rip+X]` in the give-gun-task command: X ([`TASK_POOL`]) is the shared task pool.
+    TASK_POOL_READ, 0x044D_F63A, [0x48 0x8b 0x0d 0x27 0x70 0x67 0x06]);
+site!(
+    /// `void TaskPool_OnAlloc(pool, mem)`, called by the inline pop when `pool + 0x18` is set.
+    TASK_POOL_HOOK, 0x0004_C030, [0x41 0x57 0x41 0x56 0x56 0x57 0x53 0x48 0x83 0xec 0x20 0x48 0x89 0xd7 0x48 0x2b]);
+site!(
+    /// `void TaskTree_SetTask(tree, task, u32 priority)`: task-tree vtable `+0x40`.
+    TASK_TREE_SET_TASK, 0x0048_1720, [0x41 0x56 0x56 0x57 0x53 0x48 0x81 0xec 0x18 0x01 0x00 0x00 0x4c 0x8d 0x74 0x24]);
+site!(
+    /// The ped task tree's override of `+0x40` (what peds have live): unless the slot already holds a
+    /// protected task at the guarded priority, it tail-jumps to [`TASK_TREE_SET_TASK`]; otherwise
+    /// it deletes the new task.
+    PED_TASK_TREE_SET_TASK, 0x0112_1D90, [0x48 0x83 0x79 0x08 0x00 0x74 0x55 0x8b 0x81 0x88 0x01 0x00 0x00 0x85 0xc0 0x41]);
+site!(
+    /// `void TaskTree_ClearSlot(tree, int slot)` (no-op when empty).
+    TASK_TREE_CLEAR_SLOT, 0x0112_1D40, [0x89 0xd0 0x48 0x83 0x7c 0xc1 0x20 0x00 0x75 0x01 0xc3 0x48 0x8b 0x01 0x41 0x89]);
+site!(
+    /// `void CTaskGun_SetWeaponControllerType(CTaskGun*, u32 type)` (1 = aim, 2 = fire).
+    GUN_SET_CONTROLLER_TYPE, 0x0079_F3D0, [0x39 0x91 0x00 0x01 0x00 0x00 0x75 0x01 0xc3 0x89 0x91 0x00 0x01 0x00 0x00 0x48]);
+
+/// The shared task pool's pointer (read by [`TASK_POOL_READ`]).
+pub const TASK_POOL: u32 = 0x0AB5_6668;
+
+site!(
+    /// `char CWeapon_FireFromArgs(CWeapon*, FireArgs*, FireOut*, u32)`: what the player's gun task
+    /// calls to fire one round (traces the bullet, queues the shot record the weapon job plays).
+    CWEAPON_FIRE_FROM_ARGS, 0x00E0_A0A0, [0x41 0x56 0x56 0x57 0x53 0x48 0x81 0xec 0x38 0x02 0x00 0x00]);
+site!(
+    /// `CWeapon* EquipSlots_GetCWeapon(slots*, u32 slot)` (slot 0: right hand).
+    EQUIP_SLOTS_GET_CWEAPON, 0x0509_75B0, [0x56 0x57 0x48 0x83 0xec 0x28 0x48 0x89 0xce 0xe8 0xc2 0x00 0x00 0x00 0x48 0x85]);
+site!(
+    /// In `WorldUpdateGraph_WaitAndFinish`: `mov rsi, [rip+X]; cmp byte [rsi+0x480], 1`. X
+    /// ([`WORLD_UPDATE_GRAPH`]) is the world-update graph, `+0x480` ([`WORLD_UPDATE_GRAPH_RUNNING`])
+    /// its "workers in flight" byte.
+    WORLD_UPDATE_GRAPH_READ, 0x0047_0A15, [0x48 0x8b 0x35 0x4c 0x54 0xfe 0x06 0x80 0xbe 0x80 0x04 0x00 0x00 0x01]);
+/// `WorldUpdateGraph* g_WorldUpdateGraph` (read by [`WORLD_UPDATE_GRAPH_READ`]).
+pub const WORLD_UPDATE_GRAPH: u32 = 0x0745_5E68;
+pub const WORLD_UPDATE_GRAPH_RUNNING: usize = 0x480;
+/// The right-hand record in the equip component (its `+0x18`: the hand object's handle).
+pub const EQUIP_CURRENT_RIGHT: usize = 0x88;
+
+/// Task trees and the shared task pool.
+pub mod task_tree {
+    /// Primary and secondary task trees in the intelligence component.
+    pub const INTEL_TREE: usize = 0x650;
+    pub const INTEL_TREE_2: usize = 0x658;
+    /// Intelligence sub-object kicked after a tree change (its vtable `+0x28`), as `CLEAR_PED_TASKS` does.
+    pub const INTEL_KICK: usize = 0x640;
+    pub const VT_KICK: usize = 0x28;
+    /// Tree vtable slot of `SetTask`.
+    pub const VT_SET_TASK: usize = 0x40;
+    /// Active slot (`i32`, -1 none) and the slot tasks (`+0x20 + 8 * slot`, 6 slots).
+    pub const ACTIVE_SLOT: usize = 0x10;
+    pub const SLOTS: usize = 0x20;
+    pub const SLOT_COUNT: usize = 6;
+    /// Script tasks' priority slot.
+    pub const PRIORITY_SCRIPT: u32 = 3;
+    /// Task word: type in bits 0..11, FSM state in bits 18..25.
+    pub const TASK_WORD: usize = 0xD0;
+    /// The gun parent task (its subtask is CTaskGun) and CTaskGun.
+    pub const TYPE_GUN_PARENT: u32 = 18;
+    pub const TYPE_GUN: u32 = 338;
+    /// Gun parent params: size and the "forced" byte the script command sets.
+    pub const GUN_PARAMS_SIZE: usize = 0x3C0;
+    pub const GUN_PARAMS_FORCED: usize = 0x240;
+    /// Task pool: storage `+0`, `u32` stride `+8`, `u32` count `+0x10`, hook flag `+0x18`, `u64` free
+    /// head `+0x20`, `u32 next[]` `+0x28`, `u32` used bits `+0x30`.
+    pub const POOL_STORAGE: usize = 0x00;
+    pub const POOL_STRIDE: usize = 0x08;
+    pub const POOL_COUNT: usize = 0x10;
+    pub const POOL_HOOK_FLAG: usize = 0x18;
+    pub const POOL_FREE_HEAD: usize = 0x20;
+    pub const POOL_NEXT: usize = 0x28;
+    pub const POOL_USED_BITS: usize = 0x30;
+    /// Free-head value of a full pool.
+    pub const POOL_FULL: u32 = 0x1FFFE;
+}
+
 /// Inventory fields.
 pub mod inventory {
     /// The inventory object transactions run on: `*(inventory + QUERY + 8)`.
@@ -3685,6 +3784,19 @@ pub const SUPPORTED: Build = Build {
         EQUIP_COMPONENT,
         EQUIP_REQUEST,
         PED_WEAPON_MGR_COMPONENT,
+        PED_INTELLIGENCE,
+        TASK_FIND_ACTIVE_OF_TYPE,
+        TASK18_PARAMS_DEFAULTS,
+        TASK18_CTOR,
+        TASK_POOL_READ,
+        TASK_POOL_HOOK,
+        TASK_TREE_SET_TASK,
+        PED_TASK_TREE_SET_TASK,
+        TASK_TREE_CLEAR_SLOT,
+        GUN_SET_CONTROLLER_TYPE,
+        CWEAPON_FIRE_FROM_ARGS,
+        EQUIP_SLOTS_GET_CWEAPON,
+        WORLD_UPDATE_GRAPH_READ,
         EQUIP_SLOTS_GET_WEAPON_HASH,
         PED_SET_WEAPONS_ENABLED,
         KEYBOARD_STATE_READ,
