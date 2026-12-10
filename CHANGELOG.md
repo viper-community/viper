@@ -6,6 +6,18 @@ Each release starts with a `> ` summary of at most 3 sentences: it is what the l
 update card shows (the publish script refuses a release without one). The bullets below
 it are the full details, shown under "Full changelog".
 
+## v0.2.25-beta.5 - 2026-12-10
+> The full F4 Trainer (Default Mod 0.2.43) replaces the cut-down copy beta.3 installed, and the Mod Marketplace no longer offers an older version as an update. Favorites are remembered, the sidebar shows the runtime Play really starts, and the runtime picker is no longer covered by the sidebar.
+
+- **Default Mod 0.2.43** is bundled (the same full trainer as the store's 0.2.42/0.2.43). The cut-down trainer beta.3 put in the mods folder is always replaced, whatever version its record claims, and VIper's own seeded copy is replaced when the bundled one has the same version but other bytes.
+- **No downgrade offers in the Mod Marketplace**: its cards and the mod details window offered "Update" when the installed copy was newer than the store's (for example a bundled trainer ahead of the store); they now use the same strictly-newer check as Mod Settings and Update All. The `viper-patch store` listing does too.
+- **Runtime in the sidebar**: the footer named "VIctory-NVIDIA / VIctory" whatever was selected; it now shows the runtime Play starts ("Auto · ReVIctory (AMD)", a pinned runtime or your custom one), in the main and problem windows.
+- **Favorites are remembered**: the launcher's page can't use browser storage, so stars were lost on every start. They are now saved with the launcher's settings.
+- **Default Mod version** reads the bundled version right after updating from 0.2.24 instead of "v0.0.0" (that copy is replaced on the next Play).
+- "Keyboard & Mouse Settings" and other mod names read from a settings page show `&` instead of `&amp;`.
+- A skipped DLL (not a VIper mod) no longer counts in the Mod Settings badge.
+- The runtime picker and other dialogs are no longer covered by the sidebar at the default window size.
+
 ## v0.2.25-beta.4 - 2026-12-10
 > The bundled F4 Trainer is the full Default Mod again (0.2.42) with the seating, font and Characters & Warp fixes, and VIper never offers an older store version as an update. Mods that aren't VIper mods are shown as skipped, custom runtimes can be removed, and the Mod Marketplace gets filters, favorites, tags and source links.
 
