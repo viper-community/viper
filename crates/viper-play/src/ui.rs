@@ -590,6 +590,114 @@ struct Shared {
 // SAFETY: the handles are only used on the window's thread; the rest is plain data.
 unsafe impl Send for Shared {}
 
+impl Shared {
+    /// A window's state before anything is known.
+    fn blank(steps: Vec<(String, State)>, fallback: Option<Win32Fallback>, log: PathBuf, closed: Sender<()>) -> Shared {
+        Shared {
+            steps,
+            status_text: String::new(),
+            fallback,
+            program_dir: None,
+            beta_enabled: false,
+            show_console: false,
+            offline_mode: false,
+            performance_mode: false,
+            preload_jobs: 0,
+            ram_gb: None,
+            vram_gb: None,
+            perf_recommended: false,
+            perf_recommended_jobs: 4,
+            has_settings_backup: false,
+            custom_env_vars: String::new(),
+            custom_launch_args: String::new(),
+            share_saves: true,
+            active_saves_path: crate::saves::shared_saves_dir().map(|p| p.display().to_string()),
+            detected_saves: Vec::new(),
+            selected_runtime: None,
+            default_victory_version: None,
+            victory_releases: Vec::new(),
+            managed_versions: std::collections::HashMap::new(),
+            managed_releases: std::collections::HashMap::new(),
+            managed_releases_fetched: std::collections::HashSet::new(),
+            runtime_recommendation: None,
+            runtimes: Vec::new(),
+            runtime_versions: std::collections::HashMap::new(),
+            update_available: None,
+            switch_offer: None,
+            switch_chosen: false,
+            choosing: None,
+            waiting_for_game: None,
+            selected_game_exe: None,
+            game_dir: None,
+            mods_dir: None,
+            store_mods: Vec::new(),
+            store_loading: false,
+            store_error: None,
+            store_busy_id: None,
+            installed_mods: Vec::new(),
+            suggestion_submitting: false,
+            suggestion_result: None,
+            suggestion_error: None,
+            dev_token: crate::dev_account::load_token(),
+            dev_loading: false,
+            dev_busy: false,
+            dev_error: None,
+            dev_account: None,
+            dev_token_shown: false,
+            toast: None,
+            failed: false,
+            ready_since: None,
+            game_pid: 0,
+            closed: Some(closed),
+            log,
+        }
+    }
+
+    /// Takes over from the previous window's state everything that outlives a window: the game
+    /// folder and its mods, the store catalog, runtimes and every setting. Per-window parts (steps,
+    /// status, fallback controls, waiting senders, the game's pid, problem text) stay fresh. The
+    /// installed mods are scanned again, since the game run may have changed the mods folder.
+    fn keep_from(&mut self, old: Shared) {
+        self.program_dir = old.program_dir;
+        self.beta_enabled = old.beta_enabled;
+        self.show_console = old.show_console;
+        self.offline_mode = old.offline_mode;
+        self.performance_mode = old.performance_mode;
+        self.preload_jobs = old.preload_jobs;
+        self.ram_gb = old.ram_gb;
+        self.vram_gb = old.vram_gb;
+        self.perf_recommended = old.perf_recommended;
+        self.perf_recommended_jobs = old.perf_recommended_jobs;
+        self.has_settings_backup = old.has_settings_backup;
+        self.custom_env_vars = old.custom_env_vars;
+        self.custom_launch_args = old.custom_launch_args;
+        self.share_saves = old.share_saves;
+        self.active_saves_path = old.active_saves_path;
+        self.detected_saves = old.detected_saves;
+        self.selected_runtime = old.selected_runtime;
+        self.default_victory_version = old.default_victory_version;
+        self.victory_releases = old.victory_releases;
+        self.managed_versions = old.managed_versions;
+        self.managed_releases = old.managed_releases;
+        self.managed_releases_fetched = old.managed_releases_fetched;
+        self.runtime_recommendation = old.runtime_recommendation;
+        self.runtimes = old.runtimes;
+        self.runtime_versions = old.runtime_versions;
+        self.update_available = old.update_available;
+        self.selected_game_exe = old.selected_game_exe;
+        self.game_dir = old.game_dir;
+        self.mods_dir = old.mods_dir;
+        self.store_mods = old.store_mods;
+        self.store_error = old.store_error;
+        self.dev_account = old.dev_account;
+        self.installed_mods = match &self.game_dir {
+            Some(dir) => scan_installed_mods(dir, &self.store_mods),
+            None => old.installed_mods,
+        };
+    }
+}
+
+
 static STATE: OnceLock<Mutex<Shared>> = OnceLock::new();
 
 thread_local! {
@@ -1678,67 +1786,15 @@ fn window_thread(title: &str, steps: Vec<(String, State)>, log: PathBuf, ready: 
         };
 
         let has_webview = fallback.is_none();
-        let fresh = Shared {
-            steps,
-            status_text: String::new(),
-            fallback,
-            program_dir: None,
-            beta_enabled: false,
-            show_console: false,
-            offline_mode: false,
-            performance_mode: false,
-            preload_jobs: 0,
-            ram_gb: None,
-            vram_gb: None,
-            perf_recommended: false,
-            perf_recommended_jobs: 4,
-            has_settings_backup: false,
-            custom_env_vars: String::new(),
-            custom_launch_args: String::new(),
-            share_saves: true,
-            active_saves_path: crate::saves::shared_saves_dir().map(|p| p.display().to_string()),
-            detected_saves: Vec::new(),
-            selected_runtime: None,
-            default_victory_version: None,
-            victory_releases: Vec::new(),
-            managed_versions: std::collections::HashMap::new(),
-            managed_releases: std::collections::HashMap::new(),
-            managed_releases_fetched: std::collections::HashSet::new(),
-            runtime_recommendation: None,
-            runtimes: Vec::new(),
-            runtime_versions: std::collections::HashMap::new(),
-            update_available: None,
-            switch_offer: None,
-            switch_chosen: false,
-            choosing: None,
-            waiting_for_game: None,
-            selected_game_exe: None,
-            game_dir: None,
-            mods_dir: None,
-            store_mods: Vec::new(),
-            store_loading: false,
-            store_error: None,
-            store_busy_id: None,
-            installed_mods: Vec::new(),
-            suggestion_submitting: false,
-            suggestion_result: None,
-            suggestion_error: None,
-            dev_token: crate::dev_account::load_token(),
-            dev_loading: false,
-            dev_busy: false,
-            dev_error: None,
-            dev_account: None,
-            dev_token_shown: false,
-            toast: None,
-            failed: false,
-            ready_since: None,
-            game_pid: 0,
-            closed: Some(closed),
-            log,
-        };
+        let fresh = Shared::blank(steps, fallback, log, closed);
         PAINT_FAILED.store(false, Ordering::Relaxed);
         if let Err(m) = STATE.set(Mutex::new(fresh)) {
-            *state() = m.into_inner().unwrap_or_else(|e| e.into_inner());
+            // A second window (the problem screen after the game stopped): keep what the first one
+            // knew (game folder, mods, runtimes, settings), or it shows "Select game exe" and no mods.
+            let fresh = m.into_inner().unwrap_or_else(|e| e.into_inner());
+            let mut s = state();
+            let old = std::mem::replace(&mut *s, fresh);
+            s.keep_from(old);
         }
         redraw_state();
         ShowWindow(hwnd, SW_SHOWNORMAL);
@@ -4158,6 +4214,41 @@ fn restore_victory_settings() -> bool {
 
 #[cfg(test)]
 mod supersede_tests {
+
+    #[test]
+    fn problem_window_keeps_the_game_folder_mods_and_settings() {
+        // The launcher window closes when the game's window shows; a problem after that opens a
+        // second window, which used to start blank ("Select game exe", no mods, no key bindings).
+        let dir = std::env::temp_dir().join(format!("viper-keep-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(dir.join("mods"));
+        let (tx1, _rx1) = channel();
+        let mut old = Shared::blank(vec![("Find".into(), State::Done)], None, dir.join("a.log"), tx1);
+        old.game_dir = Some(dir.clone());
+        old.mods_dir = Some(dir.join("mods"));
+        old.program_dir = Some(dir.clone());
+        old.beta_enabled = true;
+        old.selected_runtime = Some("victory".into());
+        old.custom_launch_args = "--fps 60".into();
+        old.game_pid = 1234;
+        old.failed = true;
+        let (tx2, _rx2) = channel();
+        let mut fresh = Shared::blank(Vec::new(), None, dir.join("b.log"), tx2);
+        fresh.keep_from(old);
+        assert_eq!(fresh.game_dir.as_deref(), Some(dir.as_path()));
+        assert_eq!(fresh.mods_dir, Some(dir.join("mods")));
+        assert_eq!(fresh.program_dir.as_deref(), Some(dir.as_path()));
+        assert!(fresh.beta_enabled);
+        assert_eq!(fresh.selected_runtime.as_deref(), Some("victory"));
+        assert_eq!(fresh.custom_launch_args, "--fps 60");
+        // Per-window parts stay the new window's own.
+        assert!(fresh.steps.is_empty());
+        assert_eq!(fresh.game_pid, 0);
+        assert!(!fresh.failed);
+        assert_eq!(fresh.log, dir.join("b.log"));
+        assert!(fresh.closed.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     fn tmp_game(name: &str) -> PathBuf {
