@@ -1476,6 +1476,39 @@ mod tests {
     }
 
     #[test]
+    fn pause_menu_and_photo_studio_footer_keycaps() {
+        // The pause menu footer as the icon resolver sees it: SELECT is INPUTHC_0xc7b5340a
+        // (INPUT_FRONTEND_ACCEPT), BACK is INPUTHC_0x156f7119 (INPUT_FRONTEND_CANCEL), and Photo
+        // Studio is the X icon (32). Under K&M these are the keys that press A / B / X there.
+        assert_eq!(viper::hash::joaat("INPUT_FRONTEND_ACCEPT"), 0xc7b5_340a);
+        assert_eq!(viper::hash::joaat("INPUT_FRONTEND_CANCEL"), 0x156f_7119);
+        let def = KeyBindings::for_layout(Layout::Default);
+        let menu = PlayContext::Menu;
+        let none = PromptState::default();
+        let select = keycap_for_prompt_token("INPUTHC_0xc7b5340a|PromptStyle=1", &def, menu, none);
+        let back = keycap_for_prompt_token("INPUTHC_0x156f7119", &def, menu, none);
+        assert_eq!(select, Some(KeycapId::Enter));
+        assert_eq!(select.map(KeycapId::button_id), Some(142));
+        assert_eq!(back, Some(KeycapId::Backspace));
+        assert_eq!(back.map(KeycapId::button_id), Some(143));
+        let photo = keycap_for_icon(32, &def, menu, none);
+        assert_eq!(photo, Some(KeycapId::R));
+        assert_eq!(photo.map(KeycapId::button_id), Some(117));
+        // Each of those keys really drives that button in menus.
+        assert_eq!(bind_for_pad(&def, menu, none, PadSource::A), Some(Bind::Enter));
+        assert_eq!(bind_for_pad(&def, menu, none, PadSource::B), Some(Bind::Backspace));
+        assert_eq!(bind_for_pad(&def, menu, none, PadSource::X), Some(Bind::R));
+        // Rebound menu keys follow.
+        let mut b = def;
+        b.menu_select = Bind::F;
+        b.menu_back = Bind::Q;
+        b.menu_x = Bind::X;
+        assert_eq!(keycap_for_prompt_token("INPUTHC_0xc7b5340a", &b, menu, none), Some(KeycapId::F));
+        assert_eq!(keycap_for_prompt_token("INPUTHC_0x156f7119", &b, menu, none), Some(KeycapId::Q));
+        assert_eq!(keycap_for_icon(32, &b, menu, none), Some(KeycapId::X));
+    }
+
+    #[test]
     fn icon_keys_follow_rebinding_and_the_input_layer() {
         // L3 in menus follows the rebound key; the map key (which drives View there) could never
         // stand for L3.

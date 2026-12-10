@@ -1431,6 +1431,35 @@ pub fn bind_produces(b: &KeyBindings, ctx: PlayContext, prompts: PromptState, bi
     }
 }
 
+/// Stick deflection (of 32767) past which a physical controller's stick counts as used. Above
+/// XInput's own dead zones (7849 left, 8689 right), so a resting or drifting stick never counts.
+pub const PAD_STICK_ACTIVE: i16 = 12_000;
+/// Trigger pull (of 255) past which a physical controller's trigger counts as used.
+pub const PAD_TRIGGER_ACTIVE: u8 = 64;
+
+/// Whether an XInput controller report shows the player using the pad: any button down, a trigger
+/// pulled or a stick pushed. This is the physical controller, which keyboard input can't drive, so
+/// it may switch prompts to Xbox glyphs on any screen, including the pause menu and Photo Studio,
+/// where only buttons and the D-pad are used.
+pub fn xinput_shows_pad(pad: &viper::host::XInputGamepad) -> bool {
+    let stick = |v: i16| v.unsigned_abs() > PAD_STICK_ACTIVE as u16;
+    pad.buttons != 0
+        || pad.left_trigger > PAD_TRIGGER_ACTIVE
+        || pad.right_trigger > PAD_TRIGGER_ACTIVE
+        || stick(pad.thumb_lx)
+        || stick(pad.thumb_ly)
+        || stick(pad.thumb_rx)
+        || stick(pad.thumb_ry)
+}
+
+/// Whether the game's left stick input outside gameplay (menus) comes from a controller: pushed
+/// past 0.25 while no key that VIctory's keyboard fallback turns into stick input (WASD, arrows) is
+/// down.
+pub fn menu_stick_shows_pad(x: f32, y: f32, fallback_keys_down: bool) -> bool {
+    let push = |v: f32| v > 0.25 || v < -0.25;
+    !fallback_keys_down && (push(x) || push(y))
+}
+
 /// Whether pressing `bind` alone drives some pad button or trigger in `ctx`, but not `src`: then a
 /// prompt for `src` naming that key would be wrong. Keys that act only through semantic actions
 /// (unarmed attack, block) don't contradict anything.
@@ -2017,6 +2046,43 @@ pub(crate) mod runtime {
         KBM_ACTIVE.store(true, Ordering::Relaxed);
     }
 
+    /// XInput slots seen connected (bit per user index), the last packet number of each, and when
+    /// the disconnected slots were last probed (`XInputGetState` on an empty slot is slow, so those
+    /// are probed every `XINPUT_RESCAN_MS` only).
+    static XINPUT_CONNECTED: AtomicU32 = AtomicU32::new(0);
+    static XINPUT_PACKETS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+    static XINPUT_SCANNED_MS: AtomicU64 = AtomicU64::new(0);
+    const XINPUT_RESCAN_MS: u64 = 2000;
+
+    /// Switches prompts to Xbox glyphs when a physical XInput controller reports new input. The
+    /// game-side button writes can't tell a pad's A from VIctory's keyboard fallback pressing it, and
+    /// the pause menu and Photo Studio are driven by buttons and the D-pad only, so without this the
+    /// keycaps stayed there for a controller player.
+    fn poll_xinput_activity() {
+        let now = viper::__private::rt::sys::now_ms();
+        let rescan = now.saturating_sub(XINPUT_SCANNED_MS.load(Ordering::Relaxed)) >= XINPUT_RESCAN_MS;
+        if rescan {
+            XINPUT_SCANNED_MS.store(now, Ordering::Relaxed);
+        }
+        let mut connected = XINPUT_CONNECTED.load(Ordering::Relaxed);
+        for slot in 0..4u32 {
+            let bit = 1u32 << slot;
+            if connected & bit == 0 && !rescan {
+                continue;
+            }
+            let Some(st) = host::xinput_get_state(slot) else {
+                connected &= !bit;
+                continue;
+            };
+            connected |= bit;
+            let last = XINPUT_PACKETS[slot as usize].swap(st.packet_number, Ordering::Relaxed);
+            if last != st.packet_number && crate::kbm::xinput_shows_pad(&st.gamepad) {
+                note_pad_active("controller input");
+            }
+        }
+        XINPUT_CONNECTED.store(connected, Ordering::Relaxed);
+    }
+
     unsafe fn resolve_action_ids(base: usize) -> [Option<usize>; ACTION_COUNT] {
         let mut resolved = [None; ACTION_COUNT];
         for a in SemAction::all() {
@@ -2471,6 +2537,7 @@ pub(crate) mod runtime {
             read_prompt_state(base)
         };
         CURRENT_PROMPTS.store(prompts.encode(), Ordering::Relaxed);
+        poll_xinput_activity();
         if raw.any_pressed() {
             note_kbm_active();
         }
@@ -2651,6 +2718,14 @@ pub(crate) mod runtime {
             }
             (further(pad_x, kx), further(pad_y, ky))
         } else {
+            // Outside gameplay (pause menu, map, Photo Studio) the stick passes through untouched;
+            // a push there with no WASD / arrow key down is a controller's.
+            let fallback_keys_down = [b'W', b'A', b'S', b'D', 0x25, 0x26, 0x27, 0x28]
+                .iter()
+                .any(|&vk| host::async_key_down(i32::from(vk)));
+            if crate::kbm::menu_stick_shows_pad(x, y, fallback_keys_down) {
+                note_pad_active("left stick");
+            }
             (x, y)
         };
         let write: unsafe extern "system" fn(*mut u8, f32, f32) =
@@ -2934,6 +3009,29 @@ mod tests {
         assert!(!s.is_down(Bind::Ctrl), "a chord's Ctrl is not a dive");
         assert!(s.is_down(Bind::W));
         assert_eq!(InputState::from_binds(&[Bind::Ctrl]).without([0; 4]).is_down(Bind::Ctrl), true, "empty mask: unchanged");
+    }
+
+    #[test]
+    fn controller_activity_switches_glyphs_back_in_menus() {
+        use viper::host::XInputGamepad;
+        // A resting or drifting pad never counts; any button (D-pad, A, B, X...) does, and so do
+        // a pulled trigger or a pushed stick.
+        let idle = XInputGamepad::default();
+        assert!(!xinput_shows_pad(&idle));
+        let drift = XInputGamepad { thumb_lx: 9000, thumb_ry: -8000, left_trigger: 20, ..idle };
+        assert!(!xinput_shows_pad(&drift));
+        for buttons in [0x0001u16, 0x0002, 0x1000, 0x2000, 0x4000, 0x8000, 0x0010] {
+            assert!(xinput_shows_pad(&XInputGamepad { buttons, ..idle }), "button {buttons:#x}");
+        }
+        assert!(xinput_shows_pad(&XInputGamepad { right_trigger: 200, ..idle }));
+        assert!(xinput_shows_pad(&XInputGamepad { thumb_ly: -30000, ..idle }));
+        assert!(xinput_shows_pad(&XInputGamepad { thumb_rx: 20000, ..idle }));
+
+        // Menu left stick: a push counts unless a WASD / arrow key (VIctory's stick fallback) is down.
+        assert!(menu_stick_shows_pad(0.0, -0.9, false));
+        assert!(menu_stick_shows_pad(0.6, 0.0, false));
+        assert!(!menu_stick_shows_pad(0.0, -1.0, true));
+        assert!(!menu_stick_shows_pad(0.1, -0.2, false));
     }
 
     #[test]
