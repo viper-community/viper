@@ -1,7 +1,7 @@
 [package]
 name = "viper-trainer"
 description = "Example VIper mod: a trainer (spawn a vehicle, give weapons, clear the wanted level)."
-version = "0.1.0"
+version = "0.2.42"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false
@@ -15,6 +15,10 @@ crate-type = ["cdylib"]
 
 [dependencies]
 viper = { path = "../../../crates/viper" }
+
+# `viper_bundle` is set when the trainer is compiled into a bundle, which registers it itself.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(viper_bundle)"] }
 
 [profile.dev]
 panic = "abort"

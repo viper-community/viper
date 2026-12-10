@@ -7,20 +7,22 @@ log_file = true
 model_wait_ms = 5000
 
 [keys]
-# The trainer menu.
-menu = "F4"
-# Rebind any action: "F5", "Ctrl+Shift+K", "Numpad1", or "none".
-spawn_vehicle = "F5"
-give_weapons = "F6"
-clear_wanted = "F7"
-never_wanted = "F8"
-invincible = "F9"
-spawn_companion = "F10"
-spawn_prop = "F11"
+# The trainer menu (both F4 and M open the VIper Trainer by default).
+menu = "F4, M"
+# Optional quick-action hotkeys (unbound by default so F5–F12 stay free for other mods).
+# Rebind any action here or in VIper Launcher -> Key Bindings: "F5", "Ctrl+Shift+K", "Numpad1", or "none".
+spawn_vehicle = "none"
+give_weapons = "none"
+clear_wanted = "none"
+never_wanted = "none"
+invincible = "none"
+spawn_companion = "none"
+spawn_prop = "none"
 # Logs the nearest people, vehicles and objects (model, distance, speed, health) to viper.log.
-inspect = "F12"
+inspect = "none"
 # Shows what lies straight ahead of the player (a person, vehicle, object or the world).
-look = "Shift+F12"
+look = "none"
+teleport_waypoint = "none"
 
 [mod]
 # The vehicle to spawn: the name the game shows ("Banshee", or "Bravado Banshee") or its 64-bit model
@@ -32,8 +34,6 @@ look = "Shift+F12"
 # trainer copies the nearest ped (or the player) and the nearest prop.
 # companion = "0x95460BFDB3907738"
 # prop = "0x..."
-# Seat the player in a vehicle they spawn on foot (once it has settled, about 1.5 s).
-enter_spawned = true
 # Weapons to give (comma-separated names) and the ammo for each.
 # e.g. weapons = "0x63701876, 0x77080f3e" (names or 32-bit hashes)
 ammo = 250

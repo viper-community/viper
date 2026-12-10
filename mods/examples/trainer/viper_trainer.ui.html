@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>VIper Trainer Settings</title>
+<style>
+  :root {
+    --surface: rgba(255, 255, 255, 0.04);
+    --surface-hi: rgba(255, 255, 255, 0.07);
+    --border: rgba(255, 255, 255, 0.09);
+    --border-hi: rgba(255, 255, 255, 0.18);
+    --text: #f4f6fb;
+    --text-dim: #9aa4bf;
+    --text-muted: #687391;
+    --pink: #ff3e8a;
+    --amber: #ff9a44;
+    --cyan: #22d3ee;
+    --green: #34d399;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: transparent;
+    color: var(--text);
+    font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+    padding: 2px;
+  }
+  .stack { display: flex; flex-direction: column; gap: 12px; }
+  .section-title {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--cyan);
+    margin-bottom: 8px;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 13px 14px;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field label {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-dim);
+  }
+  input[type="text"], input[type="number"], select {
+    width: 100%;
+    background: rgba(10, 12, 19, 0.85);
+    border: 1px solid var(--border-hi);
+    border-radius: 8px;
+    color: var(--text);
+    padding: 7px 9px;
+    font-size: 12.5px;
+    font-family: inherit;
+    outline: none;
+    transition: border-color 0.15s ease;
+  }
+  input:focus, select:focus { border-color: var(--pink); }
+  .mono { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; }
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding-top: 2px;
+  }
+  .toggle-copy strong { display: block; font-size: 12.5px; font-weight: 600; }
+  .toggle-copy span { font-size: 11.5px; color: var(--text-dim); }
+  .switch { position: relative; display: inline-flex; align-items: center; cursor: pointer; }
+  .switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+  .track {
+    width: 38px; height: 21px; border-radius: 999px;
+    background: rgba(255, 255, 255, 0.14);
+    border: 1px solid var(--border-hi);
+    position: relative;
+    transition: background 0.18s ease;
+  }
+  .thumb {
+    position: absolute; top: 2px; left: 2px;
+    width: 15px; height: 15px; border-radius: 50%;
+    background: #fff;
+    transition: transform 0.18s ease;
+  }
+  .switch input:checked + .track {
+    background: linear-gradient(135deg, var(--pink), var(--amber));
+    border-color: transparent;
+  }
+  .switch input:checked + .track .thumb { transform: translateX(17px); }
+  details {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 10px 14px;
+  }
+  summary {
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-dim);
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  summary::-webkit-details-marker { display: none; }
+  summary::after { content: "+"; color: var(--cyan); font-size: 15px; }
+  details[open] summary::after { content: "−"; }
+  details[open] summary { margin-bottom: 10px; color: var(--text); }
+  .footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-top: 2px;
+  }
+  .status { font-size: 12px; color: var(--text-muted); }
+  .status.ok { color: var(--green); }
+  .actions { display: flex; gap: 8px; }
+  button {
+    border: none;
+    border-radius: 8px;
+    padding: 7px 14px;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    font-family: inherit;
+    transition: opacity 0.15s ease, transform 0.1s ease;
+  }
+  button:active { transform: translateY(1px); }
+  .btn-primary {
+    background: linear-gradient(135deg, var(--pink), var(--amber));
+    color: #fff;
+  }
+  .btn-ghost {
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid var(--border-hi);
+    color: var(--text-dim);
+  }
+  .btn-ghost:hover { color: var(--text); background: rgba(255, 255, 255, 0.1); }
+</style>
+</head>
+<body>
+  <div class="stack">
+    <div class="card">
+      <div class="section-title">Trainer Core</div>
+      <div class="grid">
+        <div class="field">
+          <label for="menu">Menu Hotkey</label>
+          <input id="menu" type="text" class="mono" value="F4, M" placeholder="F4, M" />
+        </div>
+        <div class="field">
+          <label for="ammo">Default Weapon Ammo</label>
+          <input id="ammo" type="number" min="0" max="99999" step="10" value="250" />
+        </div>
+        <div class="field">
+          <label for="vehiclePreset">Default Spawn Vehicle</label>
+          <select id="vehiclePreset">
+            <option value="">Nearest vehicle (auto)</option>
+            <option value="Banshee">Bravado Banshee</option>
+            <option value="Infernus">Pegassi Infernus</option>
+            <option value="Comet">Pfister Comet</option>
+            <option value="__custom__">Custom name or hash...</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="vehicleCustom">Vehicle Name / 64-bit Hash</label>
+          <input id="vehicleCustom" type="text" class="mono" placeholder="Leave blank for auto" />
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Write Trainer Log File</strong>
+          <span>Log spawned entities and inspect output to <code>viper.log</code></span>
+        </div>
+        <label class="switch">
+          <input id="log_file" type="checkbox" checked />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
+    </div>
+
+    <details>
+      <summary>Optional Action Hotkeys (unbound by default — also in Key Bindings)</summary>
+      <div class="grid-3">
+        <div class="field"><label for="spawn_vehicle">Spawn Vehicle</label><input id="spawn_vehicle" class="mono" type="text" value="none" placeholder="none" /></div>
+        <div class="field"><label for="fix_vehicle">Fix Vehicle</label><input id="fix_vehicle" class="mono" type="text" value="none" placeholder="none" /></div>
+        <div class="field"><label for="give_weapons">Give Weapons</label><input id="give_weapons" class="mono" type="text" value="none" placeholder="none" /></div>
+        <div class="field"><label for="clear_wanted">Clear Wanted</label><input id="clear_wanted" class="mono" type="text" value="none" placeholder="none" /></div>
+        <div class="field"><label for="never_wanted">Never Wanted</label><input id="never_wanted" class="mono" type="text" value="none" placeholder="none" /></div>
+        <div class="field"><label for="invincible">Invincible</label><input id="invincible" class="mono" type="text" value="none" placeholder="none" /></div>
+        <div class="field"><label for="spawn_companion">Spawn Companion</label><input id="spawn_companion" class="mono" type="text" value="none" placeholder="none" /></div>
+        <div class="field"><label for="spawn_prop">Spawn Prop</label><input id="spawn_prop" class="mono" type="text" value="none" placeholder="none" /></div>
+        <div class="field"><label for="inspect">Inspect Nearby</label><input id="inspect" class="mono" type="text" value="none" placeholder="none" /></div>
+        <div class="field"><label for="look">Look Ahead</label><input id="look" class="mono" type="text" value="none" placeholder="none" /></div>
+        <div class="field"><label for="teleport_waypoint">Teleport to Waypoint</label><input id="teleport_waypoint" class="mono" type="text" value="none" placeholder="none" /></div>
+      </div>
+    </details>
+
+    <div class="footer">
+      <span id="status" class="status">Saved to <code>mods/viper_trainer.toml</code></span>
+      <div class="actions">
+        <button type="button" class="btn-ghost" id="resetBtn">Reset Defaults</button>
+        <button type="button" class="btn-primary" id="saveBtn">Save Settings</button>
+      </div>
+    </div>
+  </div>
+
+<script>
+  const DEFAULTS = {
+    viper: { log_file: true },
+    keys: {
+      menu: "F4, M",
+      spawn_vehicle: "none",
+      fix_vehicle: "none",
+      give_weapons: "none",
+      clear_wanted: "none",
+      never_wanted: "none",
+      invincible: "none",
+      spawn_companion: "none",
+      spawn_prop: "none",
+      inspect: "none",
+      look: "none",
+      teleport_waypoint: "none"
+    },
+    mod: { vehicle: "", ammo: 250 }
+  };
+
+  const PRESET_VEHICLES = new Set(["", "Banshee", "Infernus", "Comet"]);
+  const $ = (id) => document.getElementById(id);
+
+  function applyState(parsed) {
+    const viper = { ...DEFAULTS.viper, ...(parsed.viper || {}) };
+    const keys = { ...DEFAULTS.keys, ...(parsed.keys || {}) };
+    const mod = { ...DEFAULTS.mod, ...(parsed.mod || {}) };
+
+    $("log_file").checked = Boolean(viper.log_file);
+    $("ammo").value = Number.isFinite(Number(mod.ammo)) ? Number(mod.ammo) : 250;
+
+    const veh = String(mod.vehicle || "");
+    if (PRESET_VEHICLES.has(veh)) {
+      $("vehiclePreset").value = veh;
+      $("vehicleCustom").value = veh;
+    } else {
+      $("vehiclePreset").value = "__custom__";
+      $("vehicleCustom").value = veh;
+    }
+
+    for (const k of Object.keys(DEFAULTS.keys)) {
+      if ($(k)) $(k).value = keys[k] ?? DEFAULTS.keys[k];
+    }
+  }
+
+  function collectParsed() {
+    const keys = {};
+    for (const k of Object.keys(DEFAULTS.keys)) {
+      keys[k] = ($(k).value || DEFAULTS.keys[k]).trim();
+    }
+    const mod = { ammo: Math.max(0, parseInt($("ammo").value, 10) || 0) };
+    const veh = $("vehicleCustom").value.trim();
+    if (veh) mod.vehicle = veh;
+    return {
+      viper: { log_file: $("log_file").checked },
+      keys,
+      mod
+    };
+  }
+
+  $("vehiclePreset").addEventListener("change", () => {
+    const v = $("vehiclePreset").value;
+    if (v !== "__custom__") $("vehicleCustom").value = v;
+    else $("vehicleCustom").focus();
+  });
+
+  $("vehicleCustom").addEventListener("input", () => {
+    const v = $("vehicleCustom").value.trim();
+    $("vehiclePreset").value = PRESET_VEHICLES.has(v) ? v : "__custom__";
+  });
+
+  $("saveBtn").addEventListener("click", () => {
+    window.viperMod.saveParsed(collectParsed());
+    const st = $("status");
+    st.textContent = "Settings applied!";
+    st.className = "status ok";
+    setTimeout(() => {
+      st.innerHTML = "Saved to <code>mods/viper_trainer.toml</code>";
+      st.className = "status";
+    }, 2200);
+  });
+
+  $("resetBtn").addEventListener("click", () => applyState(DEFAULTS));
+
+  window.viperMod.onConfig((_raw, parsed) => applyState(parsed));
+</script>
+</body>
+</html>
