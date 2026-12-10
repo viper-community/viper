@@ -22,7 +22,9 @@
 //! are added to the new mod's settings where it has no binding for that action yet (actions can be
 //! renamed on the way, see `signed::Replaced::keys`); the old settings file stays where it is, for
 //! the new mod to read the rest. A DLL by that name with any other SHA-256 is the user's own and
-//! left alone.
+//! left alone. Builds of a replaced mod may also be revoked, for launchers without `[[replaced]]`
+//! (they disable them); this one swaps them instead, also a copy such a launcher already moved to
+//! `mods/.disabled/`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -145,6 +147,15 @@ pub fn disable_revoked(dir: &Path, index: &StoreIndex, state: &mut State, log: f
         let Some(r) = index.revoked.iter().find(|r| r.sha256.eq_ignore_ascii_case(&sha)) else {
             continue;
         };
+        // A build of a replaced mod is revoked only for launchers that can't swap it: this one
+        // swaps it for its replacement instead (apply_replaced), keeping the feature.
+        if index
+            .replaced
+            .iter()
+            .any(|x| x.sha256s.iter().any(|h| h.eq_ignore_ascii_case(&sha)))
+        {
+            continue;
+        }
         let name = m.file_name().unwrap_or_default().to_owned();
         let to = mods::dir(dir).join(DISABLED_DIR).join(&name);
         std::fs::create_dir_all(to.parent().unwrap()).map_err(|e| format!("cannot create {}: {e}", to.display()))?;
@@ -288,10 +299,16 @@ fn replace_one(
     signed::check_mod_file(&r.file)?;
     let mods_dir = mods::dir(dir);
     let old = display(r);
-    let copies: Vec<(PathBuf, bool)> = [(mods_dir.join(&r.file), true), (disabled_path(&mods_dir, &r.file), false)]
-        .into_iter()
-        .filter(|(p, _)| p.is_file())
-        .collect();
+    // `mods/.disabled/<file>`: where a launcher without [[replaced]] put it when the build was
+    // also revoked; it was on until then.
+    let copies: Vec<(PathBuf, bool)> = [
+        (mods_dir.join(&r.file), true),
+        (disabled_path(&mods_dir, &r.file), false),
+        (mods_dir.join(DISABLED_DIR).join(&r.file), true),
+    ]
+    .into_iter()
+    .filter(|(p, _)| p.is_file())
+    .collect();
     if copies.is_empty() {
         if state.installed.remove(&r.id).is_some() {
             log(&format!("VIper: forgot {old}: it was replaced and is not installed"));
@@ -869,6 +886,36 @@ mod tests {
         assert_eq!(apply_replaced(&d, &index, &mut st, &rec, |_| {}).len(), 1);
         assert!(!m.join("viper_partner_slap.dll").exists());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_revoked_build_of_a_replaced_mod_is_swapped_not_disabled() {
+        let d = tmp("replaced-revoked");
+        let m = mods::dir(&d);
+        std::fs::write(m.join("viper_partner_slap.dll"), OLD).unwrap();
+        let mut index = merged(&serve(NEW), ABI_VERSION);
+        index.revoked.push(signed::Revoked {
+            sha256: sha256_hex(OLD),
+            reason: "now part of Partner Loot".into(),
+        });
+        let mut st = State::default();
+        assert!(
+            disable_revoked(&d, &index, &mut st, |_| {}).unwrap().is_empty(),
+            "left for the swap"
+        );
+        assert_eq!(apply_replaced(&d, &index, &mut st, &[], |_| {}).len(), 1);
+        assert_eq!(std::fs::read(m.join("viper_partner_loot.dll")).unwrap(), NEW);
+        assert!(!m.join("viper_partner_slap.dll").exists());
+        // A copy an older launcher already moved away (it was on): swapped for an enabled one.
+        let d2 = tmp("replaced-revoked-before");
+        let m2 = mods::dir(&d2);
+        std::fs::create_dir_all(m2.join(DISABLED_DIR)).unwrap();
+        std::fs::write(m2.join(DISABLED_DIR).join("viper_partner_slap.dll"), OLD).unwrap();
+        assert_eq!(apply_replaced(&d2, &index, &mut State::default(), &[], |_| {}).len(), 1);
+        assert_eq!(std::fs::read(m2.join("viper_partner_loot.dll")).unwrap(), NEW);
+        assert!(!m2.join(DISABLED_DIR).join("viper_partner_slap.dll").exists());
+        std::fs::remove_dir_all(&d).unwrap();
+        std::fs::remove_dir_all(&d2).unwrap();
     }
 
     #[test]
