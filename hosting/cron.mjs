@@ -4,13 +4,41 @@
 // `node cron.mjs` runs the suggestions bot's scheduled handler once. `mod-ci` publishes mod
 // releases built and attested by GitHub Actions (docs/mod-repos.md); `mod-ci-check` only
 // reports on the live catalog and store index.
+// By hand:
+//   node cron.mjs mod-retire '<json>' [--dry-run]   retire mods merged into another one;
+//       <json> (or @file.json) = [{"id":"partner-slap","replacedBy":"partner-loot",
+//       "reason":"...","keys":{"old_action":"new_action"}}]
+//   node cron.mjs mod-unretire <id>                 undo a retirement (the mod is not listed again)
+//   node cron.mjs mod-sync-meta <id> [<commit>]      name/description/license/thumbnail from the
+//       mod repo's viper-mod.toml, without a new version
 import "./runtime.mjs";
 import { loadEnv } from "./env.mjs";
 
 const env = loadEnv();
 const mode = process.argv[2] || "bot";
 
-if (mode === "mod-ci" || mode === "mod-ci-check") {
+if (["mod-retire", "mod-unretire", "mod-sync-meta"].includes(mode)) {
+  const ci = await import("./workers/marketplace/mod_ci.js");
+  const { readFileSync } = await import("node:fs");
+  const menv = { ...env.marketplace };
+  const args = process.argv.slice(3).filter((a) => a !== "--dry-run");
+  let out;
+  try {
+    if (mode === "mod-retire") {
+      const raw = args[0]?.startsWith("@") ? readFileSync(args[0].slice(1), "utf8") : args[0];
+      out = await ci.retireMods(menv, JSON.parse(raw || "[]"), { dryRun: process.argv.includes("--dry-run"), actor: "cli" });
+    } else if (mode === "mod-unretire") {
+      out = await ci.unretireMod(menv, args[0]);
+    } else {
+      out = await ci.syncMeta(menv, args[0], { ref: args[1] });
+    }
+  } catch (e) {
+    console.error(`${mode}: ${e.message}`);
+    process.exit(1);
+  }
+  console.log(JSON.stringify(out, null, 2));
+  if (out?.verifyErrors?.length) process.exit(2);
+} else if (mode === "mod-ci" || mode === "mod-ci-check") {
   const ci = await import("./workers/marketplace/mod_ci.js");
   const menv = { ...env.marketplace, DISCORD_WEBHOOK_URL: env.bot.DISCORD_WEBHOOK_URL };
   const out = mode === "mod-ci" ? await ci.runModCi(menv) : await ci.checkLive(menv);

@@ -177,6 +177,29 @@ for m in mods:
         "",
     ])
 
+# Mods merged into another one: `replaced` in mods.json -> [[replaced]] (skipped while the id or
+# its file is listed again).
+for r in catalog.get("replaced", []) or []:
+    rid = (r.get("id") or "").strip()
+    rfile = (r.get("file") or "").strip()
+    if not rid or rid in seen_ids or rfile.lower() in seen_files:
+        continue
+    shas = sorted({str(h).strip().lower() for h in (r.get("sha256s") or []) if str(h).strip()})
+    lines.extend([
+        "[[replaced]]",
+        f"id = {toml_str(rid)}",
+        f"name = {toml_str(r.get('name') or rid)}",
+        f"file = {toml_str(rfile)}",
+        f"replaced_by = {toml_str(r.get('replacedBy'))}",
+        "sha256s = [" + ", ".join(toml_str(h) for h in shas) + "]",
+        f"reason = {toml_str(r.get('reason'))}",
+    ])
+    renames = r.get("keys") or {}
+    if renames:
+        lines.append("keys = { " + ", ".join(f"{k} = {toml_str(v)}" for k, v in renames.items()) + " }")
+    lines.append("")
+    print(f"  REPLACED {rid:23s} -> {r.get('replacedBy')}")
+
 if failures:
     print("ERROR: refusing to sign store-v1.toml due to errors:", file=sys.stderr)
     for f in failures:

@@ -308,6 +308,32 @@ pub struct Revoked {
     pub reason: String,
 }
 
+/// A mod that is no longer in the store because another mod took it over (two mods merged into
+/// one): `[[replaced]]`. A copy the store published (one of `sha256s`) is swapped for `replaced_by`
+/// (see `store::apply_replaced`); a DLL with any other SHA-256 is the user's own and left alone.
+///
+/// Launchers from before this table ignore it (unknown tables and keys are skipped), so for them
+/// the mod just stops being listed and an installed copy keeps working as it was.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Replaced {
+    pub id: String,
+    /// Its store name, for the notice ("Partner Slap is now part of Partner Loot").
+    #[serde(default)]
+    pub name: String,
+    /// Its DLL's file name in `mods/`.
+    pub file: String,
+    /// The id of the listed mod that took it over.
+    pub replaced_by: String,
+    /// Every build of it the store published.
+    pub sha256s: Vec<String>,
+    #[serde(default)]
+    pub reason: String,
+    /// Its `[keys]` actions that have another name in `replaced_by` (old -> new; to `""`: not
+    /// carried over). Bindings of the other actions are carried over under their own names.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub keys: std::collections::BTreeMap<String, String>,
+}
+
 /// `store-v1.toml`: the mod store index.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreIndex {
@@ -321,6 +347,8 @@ pub struct StoreIndex {
     pub mods: Vec<StoreMod>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revoked: Vec<Revoked>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaced: Vec<Replaced>,
 }
 
 /// Parses and checks a signed update manifest, at time `now` (Unix seconds).
@@ -370,7 +398,7 @@ pub fn parse_store(doc: &[u8], sig: &[u8], keys: &[VerifyingKey], now: u64) -> R
     let mut ids = std::collections::BTreeSet::new();
     let mut files = std::collections::BTreeSet::new();
     for m in &s.mods {
-        if m.id.is_empty() || !m.id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+        if !is_mod_id(&m.id) {
             return Err(format!("store index: bad mod id `{}`", m.id));
         }
         check_mod_file(&m.file)?;
@@ -380,7 +408,26 @@ pub fn parse_store(doc: &[u8], sig: &[u8], keys: &[VerifyingKey], now: u64) -> R
             return Err(format!("store index: {} or its file is listed twice", m.id));
         }
     }
+    let mut gone = std::collections::BTreeSet::new();
+    for r in &s.replaced {
+        let what = format!("store index: replaced mod `{}`", r.id);
+        if !is_mod_id(&r.id) || !is_mod_id(&r.replaced_by) || r.id == r.replaced_by {
+            return Err(format!("{what}: bad id or replacement `{}`", r.replaced_by));
+        }
+        check_mod_file(&r.file)?;
+        // Its file is deleted on every copy: it must never be the file of a listed mod.
+        if ids.contains(&r.id) || files.contains(&r.file.to_ascii_lowercase()) || !gone.insert(r.id.clone()) {
+            return Err(format!("{what}: it or its file is still listed"));
+        }
+        if r.sha256s.is_empty() || r.sha256s.iter().any(|h| h.len() != 64 || unhex(h).is_err()) {
+            return Err(format!("{what}: bad sha256s"));
+        }
+    }
     Ok(s)
+}
+
+fn is_mod_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 fn check_entry(url: &str, sha: &str) -> Result<(), String> {
@@ -482,10 +529,16 @@ mod tests {
         };
         assert!(newer_manifest(&m("0.2.0", 1, 1), &m("0.1.9", 9, 9), Some(0)), "version first");
         assert!(!newer_manifest(&m("0.1.9", 9, 9), &m("0.2.0", 1, 1), Some(0)));
-        assert!(newer_manifest(&m("0.2.0", 2, 1), &m("0.2.0", 1, 9), Some(0)), "then the signed issue time");
+        assert!(
+            newer_manifest(&m("0.2.0", 2, 1), &m("0.2.0", 1, 9), Some(0)),
+            "then the signed issue time"
+        );
         assert!(newer_manifest(&m("0.2.0", 1, 2), &m("0.2.0", 1, 1), Some(0)), "then expiry");
         assert!(!newer_manifest(&m("0.2.0", 1, 1), &m("0.2.0", 1, 1), Some(0)), "equal is not newer");
-        assert!(newer_manifest(&m("0.2.0", 5, 5), &m("0.2.0", 0, 9), Some(0)), "older manifests have issued = 0");
+        assert!(
+            newer_manifest(&m("0.2.0", 5, 5), &m("0.2.0", 0, 9), Some(0)),
+            "older manifests have issued = 0"
+        );
         assert!(newer_manifest(&m("0.2.0", 1, 1), &m("0.1.9", 9, 9), None));
     }
 
@@ -662,6 +715,67 @@ size = 3
             let doc = with_tests(bad);
             assert!(parse_update(doc.as_bytes(), sign(&doc).as_bytes(), &keys(), NOW).is_err(), "{bad}");
         }
+    }
+
+    const LISTED: &str = "\n[[mod]]\nid = \"partner-loot\"\nname = \"Partner Loot\"\nversion = \"0.2.0\"\nauthor = \"a\"\ndescription = \"d\"\nfile = \"viper_partner_loot.dll\"\nurl = \"https://example.invalid/l.dll\"\nsha256 = \"1111111111111111111111111111111111111111111111111111111111111111\"\nsize = 1\nabi = 2\n";
+
+    fn replaced(file: &str, by: &str) -> String {
+        format!(
+            "{STORE}{LISTED}\n[[replaced]]\nid = \"partner-slap\"\nname = \"Partner Slap\"\nfile = \"{file}\"\nreplaced_by = \"{by}\"\nsha256s = [\"2222222222222222222222222222222222222222222222222222222222222222\"]\nreason = \"merged\"\nkeys = {{ menu = \"slap_menu\" }}\n"
+        )
+    }
+
+    #[test]
+    fn replaced_mods_parse_and_round_trip() {
+        let doc = replaced("viper_partner_slap.dll", "partner-loot");
+        let s = parse_store(doc.as_bytes(), sign(&doc).as_bytes(), &keys(), NOW).unwrap();
+        assert_eq!(s.replaced.len(), 1);
+        assert_eq!(
+            (s.replaced[0].id.as_str(), s.replaced[0].replaced_by.as_str()),
+            ("partner-slap", "partner-loot")
+        );
+        let again = toml::to_string(&s).unwrap();
+        assert_eq!(parse_store(again.as_bytes(), sign(&again).as_bytes(), &keys(), NOW).unwrap(), s);
+        // Without the table, nothing is written for it.
+        let plain = parse_store(STORE.as_bytes(), sign(STORE).as_bytes(), &keys(), NOW).unwrap();
+        assert!(!toml::to_string(&plain).unwrap().contains("replaced"));
+    }
+
+    #[test]
+    fn bad_replaced_entries_are_refused() {
+        for doc in [
+            replaced("viper_partner_loot.dll", "partner-loot"), // the listed mod's file
+            replaced("../x.dll", "partner-loot"),
+            replaced("viper_partner_slap.dll", "Partner Loot"),
+            replaced("viper_partner_slap.dll", "partner-slap"),
+            replaced("viper_partner_slap.dll", "partner-loot").replace("\"2222", "\"22"),
+            replaced("viper_partner_slap.dll", "partner-loot").replace("id = \"partner-slap\"", "id = \"partner-loot\""),
+        ] {
+            assert!(parse_store(doc.as_bytes(), sign(&doc).as_bytes(), &keys(), NOW).is_err(), "{doc}");
+        }
+    }
+
+    /// `StoreIndex` as every launcher up to 0.2.24 has it (no `replaced`): an index with
+    /// `[[replaced]]` (and extra keys anywhere) still parses there, and the mod is just not listed.
+    #[test]
+    fn launchers_without_replaced_ignore_it() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct OldIndex {
+            kind: String,
+            format: u32,
+            expires: u64,
+            serial: u64,
+            #[serde(default, rename = "mod")]
+            mods: Vec<StoreMod>,
+            #[serde(default)]
+            revoked: Vec<Revoked>,
+        }
+        let doc = replaced("viper_partner_slap.dll", "partner-loot").replace("[[replaced]]", "[[revoked]]\nsha256 = \"3333333333333333333333333333333333333333333333333333333333333333\"\nreason = \"r\"\nreplaced_by = \"x\"\n\n[[replaced]]");
+        let old: OldIndex = toml::from_str(&doc).unwrap();
+        assert_eq!(old.mods.len(), 1);
+        assert_eq!(old.revoked.len(), 1);
+        assert!(parse_store(doc.as_bytes(), sign(&doc).as_bytes(), &keys(), NOW).is_ok());
     }
 
     #[test]

@@ -406,6 +406,9 @@ struct Source {
     mods: Vec<SourceMod>,
     #[serde(default)]
     revoked: Vec<signed::Revoked>,
+    /// Mods merged into another one (`[[replaced]]`, see `signed::Replaced`).
+    #[serde(default)]
+    replaced: Vec<signed::Replaced>,
 }
 
 fn store_index(args: &[String]) {
@@ -455,6 +458,7 @@ fn store_index(args: &[String]) {
             serial: signed::now(),
             mods,
             revoked: src.revoked,
+            replaced: src.replaced,
         },
     );
 }

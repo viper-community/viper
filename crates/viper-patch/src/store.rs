@@ -14,6 +14,15 @@
 //! broken after it was listed. Every time the index is read, a DLL in `mods` that is one of them
 //! is moved to `mods/.disabled/` (out of what gets linked) and the reason is shown; the store
 //! never installs one.
+//!
+//! Mods merged into another one are listed as **replaced** (`[[replaced]]`, with every SHA-256 the
+//! store published for them). A copy of one of those builds is swapped for the mod that took it
+//! over: that mod is installed if it isn't yet (turned off if the old one was off), the old DLL is
+//! removed, and the player is told once. The old mod's hotkeys (`[keys]` in `mods/<old>.toml`)
+//! are added to the new mod's settings where it has no binding for that action yet (actions can be
+//! renamed on the way, see `signed::Replaced::keys`); the old settings file stays where it is, for
+//! the new mod to read the rest. A DLL by that name with any other SHA-256 is the user's own and
+//! left alone.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -23,7 +32,7 @@ use viper_layout::ABI_VERSION;
 
 use crate::fetch::write_atomic;
 use crate::mods;
-use crate::signed::{self, sha256_hex, StoreIndex, StoreMod, MAX_DOC};
+use crate::signed::{self, sha256_hex, Replaced, StoreIndex, StoreMod, MAX_DOC};
 
 /// Where the index is published.
 pub const INDEX_FILE: &str = "store-v1.toml";
@@ -45,6 +54,17 @@ pub struct Installed {
     pub sha256: String,
 }
 
+/// A replaced mod that was swapped for the mod that took it over, kept until the launcher has
+/// told the player (see [`take_notices`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notice {
+    /// The replaced mod.
+    pub id: String,
+    pub replaced_by: String,
+    /// "Partner Slap is now part of Partner Loot".
+    pub message: String,
+}
+
 /// `mods/.store.toml`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
@@ -53,6 +73,9 @@ pub struct State {
     pub serial: u64,
     #[serde(default)]
     pub installed: BTreeMap<String, Installed>,
+    /// Replacements not shown to the player yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<Notice>,
 }
 
 fn state_path(dir: &Path) -> PathBuf {
@@ -139,6 +162,221 @@ pub fn disable_revoked(dir: &Path, index: &StoreIndex, state: &mut State, log: f
     Ok(done)
 }
 
+/// Where a disabled mod's DLL is kept, next to the enabled name (`x.dll.disabled`): how the
+/// launcher turns a mod off.
+fn disabled_path(mods_dir: &Path, file: &str) -> PathBuf {
+    mods_dir.join(format!("{file}.disabled"))
+}
+
+/// Swaps every installed copy of a replaced mod for the mod that took it over (see the module
+/// docs). `also_ours` lists `(id, sha256)` of installs recorded elsewhere (the launcher's own
+/// marketplace records), which count as the store's copy too. A replacement that can't be done
+/// now (offline, a user's own build, the new mod needs a newer VIper) is logged and tried again
+/// next time. Returns the replacements made, which are also kept in `state.notices`.
+pub fn apply_replaced(dir: &Path, index: &StoreIndex, state: &mut State, also_ours: &[(String, String)], log: fn(&str)) -> Vec<Notice> {
+    let mut done = Vec::new();
+    for r in &index.replaced {
+        match replace_one(dir, index, r, state, also_ours, log) {
+            Ok(Some(n)) => done.push(n),
+            Ok(None) => {}
+            Err(e) => log(&format!("VIper: {e}")),
+        }
+    }
+    done
+}
+
+/// Fetches the index and swaps installed replaced mods (see [`apply_replaced`]), for the launcher
+/// when it shows the mods. Returns the index's replaced mods, so it can label any left in place;
+/// what was swapped is in [`take_notices`].
+pub fn check_replaced(dir: &Path, also_ours: &[(String, String)], log: fn(&str)) -> Result<Vec<Replaced>, String> {
+    let mut state = State::load(dir)?;
+    state.prune(dir);
+    let index = fetch_index(&index_url(), &mut state, log)?;
+    disable_revoked(dir, &index, &mut state, log)?;
+    apply_replaced(dir, &index, &mut state, also_ours, log);
+    state.save(dir)?;
+    Ok(index.replaced)
+}
+
+/// Swaps replaced mod `id` for the mod that took it over, now (the launcher's Migrate button).
+/// Returns the message for the player.
+pub fn migrate(dir: &Path, id: &str, also_ours: &[(String, String)], log: fn(&str)) -> Result<String, String> {
+    let mut state = State::load(dir)?;
+    state.prune(dir);
+    let index = fetch_index(&index_url(), &mut state, log)?;
+    let r = index
+        .replaced
+        .iter()
+        .find(|r| r.id == id)
+        .ok_or_else(|| format!("the store does not list `{id}` as replaced"))?;
+    let n = replace_one(dir, &index, r, &mut state, also_ours, log)?;
+    state.save(dir)?;
+    let n = n.ok_or_else(|| format!("{} is not installed", display(r)))?;
+    // Shown now: no notice for it later.
+    let _ = take_notices(dir);
+    Ok(n.message)
+}
+
+/// The replacements made since the last call, emptied (so each is shown once).
+pub fn take_notices(dir: &Path) -> Vec<Notice> {
+    let Ok(mut state) = State::load(dir) else { return Vec::new() };
+    let notices = std::mem::take(&mut state.notices);
+    if !notices.is_empty() {
+        let _ = state.save(dir);
+    }
+    notices
+}
+
+fn stem(file: &str) -> &str {
+    file.strip_suffix(".dll").or_else(|| file.strip_suffix(".DLL")).unwrap_or(file)
+}
+
+/// Adds the `[keys]` bindings of the settings file `old` to the settings file `new` for every
+/// action `new` doesn't bind yet, renaming actions by `rename` (old -> new name; an empty new name
+/// drops the action). Never changes a binding `new` has. Creates `new` if needed. Returns the
+/// actions added.
+pub fn carry_keys(old: &Path, new: &Path, rename: &BTreeMap<String, String>) -> Result<Vec<String>, String> {
+    use viper_rt::config::Config;
+    let Ok(old_text) = std::fs::read_to_string(old) else {
+        return Ok(Vec::new());
+    };
+    let new_text = match std::fs::read_to_string(new) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("cannot read {}: {e}", new.display())),
+    };
+    let (old_cfg, _) = Config::parse(&old_text);
+    let (mut cfg, problems) = Config::parse(&new_text);
+    if let Some(p) = problems.first() {
+        return Err(format!("{}: {p}; not adding hotkeys to it", new.display()));
+    }
+    let mut added = Vec::new();
+    for (action, key) in old_cfg.keys("keys") {
+        let target = rename.get(action).map_or(action, String::as_str).trim();
+        if target.is_empty() || key.trim().is_empty() || target.contains(['.', ' ', '=']) {
+            continue;
+        }
+        let full = format!("keys.{target}");
+        if cfg.get(&full).is_none() {
+            cfg.set(&full, key);
+            added.push(target.to_string());
+        }
+    }
+    if !added.is_empty() {
+        write_atomic(new, cfg.to_toml().as_bytes())?;
+    }
+    Ok(added)
+}
+
+fn display(r: &Replaced) -> &str {
+    if r.name.trim().is_empty() {
+        &r.id
+    } else {
+        r.name.trim()
+    }
+}
+
+/// [`apply_replaced`] for one entry. `Ok(None)`: no copy of it is installed.
+fn replace_one(
+    dir: &Path,
+    index: &StoreIndex,
+    r: &Replaced,
+    state: &mut State,
+    also_ours: &[(String, String)],
+    log: fn(&str),
+) -> Result<Option<Notice>, String> {
+    signed::check_mod_file(&r.file)?;
+    let mods_dir = mods::dir(dir);
+    let old = display(r);
+    let copies: Vec<(PathBuf, bool)> = [(mods_dir.join(&r.file), true), (disabled_path(&mods_dir, &r.file), false)]
+        .into_iter()
+        .filter(|(p, _)| p.is_file())
+        .collect();
+    if copies.is_empty() {
+        if state.installed.remove(&r.id).is_some() {
+            log(&format!("VIper: forgot {old}: it was replaced and is not installed"));
+        }
+        return Ok(None);
+    }
+    let recorded = state.installed.get(&r.id).map(|i| i.sha256.clone());
+    let ours = |p: &Path| {
+        std::fs::read(p).is_ok_and(|b| {
+            let sha = sha256_hex(&b);
+            r.sha256s.iter().chain(recorded.iter()).any(|h| h.eq_ignore_ascii_case(&sha))
+                || also_ours.iter().any(|(id, h)| *id == r.id && h.eq_ignore_ascii_case(&sha))
+        })
+    };
+    let ours: Vec<(PathBuf, bool)> = copies.iter().filter(|(p, _)| ours(p)).cloned().collect();
+    if ours.is_empty() {
+        return Err(format!(
+            "{} is not a build the store published, so it was left alone ({old} is now part of `{}`; delete it by hand if you want)",
+            copies[0].0.display(),
+            r.replaced_by
+        ));
+    }
+    let new = index.mods.iter().find(|m| m.id == r.replaced_by).ok_or_else(|| {
+        format!(
+            "{old} was replaced by `{}`, which the store does not list; keeping {old}",
+            r.replaced_by
+        )
+    })?;
+    if index.revoked.iter().any(|x| x.sha256.eq_ignore_ascii_case(&new.sha256)) {
+        return Err(format!(
+            "{old} was replaced by {} {}, which was withdrawn; keeping {old}",
+            new.name, new.version
+        ));
+    }
+    if new.abi != ABI_VERSION {
+        return Err(format!(
+            "{old} was replaced by {} {}, which needs a newer VIper; keeping {old}",
+            new.name, new.version
+        ));
+    }
+    let enabled = ours.iter().any(|(_, on)| *on);
+    let new_on = mods_dir.join(&new.file);
+    let new_off = disabled_path(&mods_dir, &new.file);
+    let mut message = format!("{old} is now part of {}", new.name);
+    if !new_on.exists() && !new_off.exists() {
+        install_from(dir, new, state, log)?;
+        if !enabled {
+            std::fs::rename(&new_on, &new_off).map_err(|e| format!("cannot turn off {}: {e}", new_on.display()))?;
+            message.push_str(&format!(" (installed turned off, as {old} was)"));
+        }
+    }
+    let carried = carry_keys(
+        &mods_dir.join(format!("{}.toml", stem(&r.file))),
+        &mods_dir.join(format!("{}.toml", stem(&new.file))),
+        &r.keys,
+    );
+    match carried {
+        Ok(a) if !a.is_empty() => log(&format!("VIper: carried {old}'s hotkeys over to {}: {}", new.name, a.join(", "))),
+        Ok(_) => {}
+        Err(e) => log(&format!("VIper: {e}")),
+    }
+    for (p, _) in &ours {
+        match std::fs::remove_file(p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot delete {}: {e}", p.display())),
+        }
+    }
+    if ours.len() == copies.len() {
+        let _ = std::fs::remove_file(mods_dir.join(format!("{}.ui.html", stem(&r.file))));
+    }
+    state.installed.remove(&r.id);
+    log(&format!("VIper: {message}; removed {}", r.file));
+    let n = Notice {
+        id: r.id.clone(),
+        replaced_by: new.id.clone(),
+        message,
+    };
+    state.notices.retain(|x| x.id != n.id);
+    state.notices.push(n.clone());
+    let excess = state.notices.len().saturating_sub(32);
+    state.notices.drain(..excess);
+    Ok(Some(n))
+}
+
 /// One row of [`list`].
 #[derive(Debug, Clone)]
 pub struct Listing {
@@ -193,7 +431,10 @@ pub fn install(dir: &Path, id: &str, log: fn(&str)) -> Result<String, String> {
         .mods
         .iter()
         .find(|m| m.id == id)
-        .ok_or_else(|| format!("the store has no mod `{id}`"))?;
+        .ok_or_else(|| match index.replaced.iter().find(|r| r.id == id) {
+            Some(r) => format!("{} is now part of `{}`: install that instead", display(r), r.replaced_by),
+            None => format!("the store has no mod `{id}`"),
+        })?;
     if index.revoked.iter().any(|r| r.sha256.eq_ignore_ascii_case(&m.sha256)) {
         return Err(format!("{} {} was withdrawn from the store", m.id, m.version));
     }
@@ -283,7 +524,10 @@ pub fn upgrade_all(dir: &Path, log: fn(&str)) -> Result<Vec<String>, String> {
         Err(e) => return Err(e),
     };
     disable_revoked(dir, &index, &mut state, log)?;
-    let mut done = Vec::new();
+    let mut done: Vec<String> = apply_replaced(dir, &index, &mut state, &[], log)
+        .into_iter()
+        .map(|n| n.replaced_by)
+        .collect();
     for (id, inst) in state.installed.clone() {
         let Some(m) = index.mods.iter().find(|m| m.id == id) else {
             continue;
@@ -311,6 +555,8 @@ pub fn upgrade_all(dir: &Path, log: fn(&str)) -> Result<Vec<String>, String> {
         }
     }
     state.save(dir)?;
+    done.sort();
+    done.dedup();
     Ok(done)
 }
 
@@ -412,6 +658,7 @@ mod tests {
             expires: u64::MAX,
             serial: 1,
             mods: Vec::new(),
+            replaced: Vec::new(),
             revoked: vec![signed::Revoked {
                 sha256: sha256_hex(b"malicious"),
                 reason: "steals saves".into(),
@@ -425,6 +672,200 @@ mod tests {
         assert!(st.installed.is_empty());
         let names: Vec<_> = mods::scan(&d).unwrap().into_iter().map(|m| m.name).collect();
         assert_eq!(names, ["good"], "a disabled mod is not linked");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Serves `data` over http on localhost to every request; returns its URL.
+    fn serve(data: &'static [u8]) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/m.dll", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let Ok(mut c) = c else { continue };
+                let mut buf = [0u8; 4096];
+                let _ = c.read(&mut buf);
+                let _ = c.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len()).as_bytes());
+                let _ = c.write_all(data);
+            }
+        });
+        url
+    }
+
+    const OLD: &[u8] = b"partner slap 0.1.0";
+    const NEW: &[u8] = b"partner loot 0.2.0 with slap";
+
+    fn merged(url: &str, abi: u32) -> StoreIndex {
+        StoreIndex {
+            kind: signed::KIND_STORE.into(),
+            format: signed::FORMAT,
+            expires: u64::MAX,
+            serial: 1,
+            mods: vec![StoreMod {
+                id: "partner-loot".into(),
+                name: "Partner Loot".into(),
+                version: "0.2.0".into(),
+                file: "viper_partner_loot.dll".into(),
+                url: url.into(),
+                sha256: sha256_hex(NEW),
+                size: NEW.len() as u64,
+                abi,
+                ..listed("x.dll", b"")
+            }],
+            revoked: Vec::new(),
+            replaced: vec![Replaced {
+                id: "partner-slap".into(),
+                name: "Partner Slap".into(),
+                file: "viper_partner_slap.dll".into(),
+                replaced_by: "partner-loot".into(),
+                sha256s: vec![sha256_hex(b"an older build"), sha256_hex(OLD)],
+                reason: "merged".into(),
+                keys: BTreeMap::from([("menu".to_string(), "slap_menu".to_string()), ("debug".to_string(), String::new())]),
+            }],
+        }
+    }
+
+    #[test]
+    fn a_replaced_mod_is_swapped_for_its_successor_once() {
+        let d = tmp("replaced");
+        let m = mods::dir(&d);
+        std::fs::write(m.join("viper_partner_slap.dll"), OLD).unwrap();
+        std::fs::write(m.join("viper_partner_slap.toml"), "[keys]\nslap = \"G\"\n").unwrap();
+        std::fs::write(m.join("viper_partner_slap.ui.html"), "<html></html>").unwrap();
+        let mut st = State::default();
+        let done = apply_replaced(&d, &merged(&serve(NEW), ABI_VERSION), &mut st, &[], |_| {});
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].message, "Partner Slap is now part of Partner Loot");
+        assert_eq!(std::fs::read(m.join("viper_partner_loot.dll")).unwrap(), NEW);
+        assert!(!m.join("viper_partner_slap.dll").exists());
+        assert!(!m.join("viper_partner_slap.ui.html").exists());
+        assert!(m.join("viper_partner_slap.toml").exists(), "settings stay for the new mod to read");
+        assert_eq!(st.installed["partner-loot"].version, "0.2.0");
+        st.save(&d).unwrap();
+        // Told once.
+        assert_eq!(take_notices(&d).len(), 1);
+        assert!(take_notices(&d).is_empty());
+        // Nothing left to do the next time.
+        let mut st = State::load(&d).unwrap();
+        assert!(apply_replaced(&d, &merged("https://example.invalid/x", ABI_VERSION), &mut st, &[], |_| {}).is_empty());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn hotkeys_are_carried_over_without_overwriting() {
+        let d = tmp("replaced-keys");
+        let m = mods::dir(&d);
+        std::fs::write(m.join("viper_partner_slap.dll"), OLD).unwrap();
+        std::fs::write(
+            m.join("viper_partner_slap.toml"),
+            "[keys]\nslap_partner = \"G\"\nmenu = \"F7\"\ndebug = \"F12\"\npartner_loot = \"K\"\n\n[mod]\nrange = \"3\"\n",
+        )
+        .unwrap();
+        // Already installed, with a binding of its own.
+        std::fs::write(m.join("viper_partner_loot.dll"), b"installed loot").unwrap();
+        std::fs::write(
+            m.join("viper_partner_loot.toml"),
+            "[keys]\npartner_loot = \"Alt+L\"\n\n[mod]\nlog = \"true\"\n",
+        )
+        .unwrap();
+        let mut st = State::default();
+        assert_eq!(
+            apply_replaced(&d, &merged("https://example.invalid/x", ABI_VERSION), &mut st, &[], |_| {}).len(),
+            1
+        );
+        let (cfg, problems) = viper_rt::config::Config::parse(&std::fs::read_to_string(m.join("viper_partner_loot.toml")).unwrap());
+        assert!(problems.is_empty());
+        assert_eq!(cfg.get("keys.partner_loot"), Some("Alt+L"), "a binding it has is never changed");
+        assert_eq!(cfg.get("keys.slap_partner"), Some("G"), "same action name: carried over");
+        assert_eq!(cfg.get("keys.slap_menu"), Some("F7"), "renamed action");
+        assert_eq!(cfg.get("keys.menu"), None, "the old name is not bound");
+        assert_eq!(cfg.get("keys.debug"), None, "renamed to nothing: dropped");
+        assert_eq!(cfg.get("mod.log"), Some("true"), "its other settings stay");
+        assert_eq!(cfg.get("mod.range"), None, "only hotkeys are carried");
+        assert!(m.join("viper_partner_slap.toml").exists());
+        // Nothing to add: the file is left as it is.
+        let before = std::fs::read(m.join("viper_partner_loot.toml")).unwrap();
+        let added = carry_keys(
+            &m.join("viper_partner_slap.toml"),
+            &m.join("viper_partner_loot.toml"),
+            &merged("", 2).replaced[0].keys,
+        )
+        .unwrap();
+        assert!(added.is_empty());
+        assert_eq!(std::fs::read(m.join("viper_partner_loot.toml")).unwrap(), before);
+        // A successor without settings gets a file with the hotkeys.
+        let fresh = m.join("fresh.toml");
+        assert_eq!(
+            carry_keys(&m.join("viper_partner_slap.toml"), &fresh, &BTreeMap::new())
+                .unwrap()
+                .len(),
+            4
+        );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_turned_off_mod_is_replaced_by_a_turned_off_one() {
+        let d = tmp("replaced-off");
+        let m = mods::dir(&d);
+        std::fs::write(m.join("viper_partner_slap.dll.disabled"), OLD).unwrap();
+        let mut st = State::default();
+        let done = apply_replaced(&d, &merged(&serve(NEW), ABI_VERSION), &mut st, &[], |_| {});
+        assert_eq!(done.len(), 1);
+        assert!(done[0].message.contains("turned off"), "{}", done[0].message);
+        assert!(!m.join("viper_partner_loot.dll").exists());
+        assert_eq!(std::fs::read(m.join("viper_partner_loot.dll.disabled")).unwrap(), NEW);
+        assert!(!m.join("viper_partner_slap.dll.disabled").exists());
+        let names: Vec<_> = mods::scan(&d).unwrap().into_iter().map(|m| m.name).collect();
+        assert!(names.is_empty(), "nothing is linked: {names:?}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn an_installed_successor_keeps_its_own_state() {
+        let d = tmp("replaced-have");
+        let m = mods::dir(&d);
+        std::fs::write(m.join("viper_partner_slap.dll"), OLD).unwrap();
+        std::fs::write(m.join("viper_partner_loot.dll.disabled"), b"the player turned this off").unwrap();
+        let mut st = State::default();
+        // No download happens: the URL would fail.
+        let done = apply_replaced(&d, &merged("https://example.invalid/x", ABI_VERSION), &mut st, &[], |_| {});
+        assert_eq!(done.len(), 1);
+        assert!(!m.join("viper_partner_slap.dll").exists());
+        assert!(!m.join("viper_partner_loot.dll").exists());
+        assert_eq!(
+            std::fs::read(m.join("viper_partner_loot.dll.disabled")).unwrap(),
+            b"the player turned this off"
+        );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_users_own_build_of_a_replaced_mod_is_left_alone() {
+        let d = tmp("replaced-own");
+        let m = mods::dir(&d);
+        std::fs::write(m.join("viper_partner_slap.dll"), b"built it myself").unwrap();
+        let mut st = State::default();
+        let index = merged(&serve(NEW), ABI_VERSION);
+        assert!(apply_replaced(&d, &index, &mut st, &[], |_| {}).is_empty());
+        assert_eq!(std::fs::read(m.join("viper_partner_slap.dll")).unwrap(), b"built it myself");
+        assert!(!m.join("viper_partner_loot.dll").exists());
+        assert!(st.notices.is_empty());
+        // A copy the launcher's own records say it installed counts as the store's.
+        let rec = [("partner-slap".to_string(), sha256_hex(b"built it myself"))];
+        assert_eq!(apply_replaced(&d, &index, &mut st, &rec, |_| {}).len(), 1);
+        assert!(!m.join("viper_partner_slap.dll").exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_successor_for_another_abi_keeps_the_old_mod() {
+        let d = tmp("replaced-abi");
+        let m = mods::dir(&d);
+        std::fs::write(m.join("viper_partner_slap.dll"), OLD).unwrap();
+        let mut st = State::default();
+        assert!(apply_replaced(&d, &merged("https://example.invalid/x", ABI_VERSION + 1), &mut st, &[], |_| {}).is_empty());
+        assert_eq!(std::fs::read(m.join("viper_partner_slap.dll")).unwrap(), OLD);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
