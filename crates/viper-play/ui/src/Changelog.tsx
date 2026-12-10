@@ -1,0 +1,321 @@
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+
+export interface ChangelogRelease {
+  version: string;
+  date: string;
+  channel: "stable" | "beta";
+  title: string;
+  highlights: string[];
+  notes: string;
+}
+
+interface ChangelogResponse {
+  version?: number;
+  generatedAt?: string;
+  releases?: unknown[];
+}
+
+const CHANGELOG_URL = "https://viper-mods.com/changelog.json";
+
+const HEADER_RE =
+  /^##\s+v?([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)(?:\s*[-–—]\s*([0-9]{4}-[0-9]{2}-[0-9]{2}))?(?:\s+(.*))?$/;
+
+/** Parses CHANGELOG.md into structured releases (newest first). */
+export function parseChangelogMarkdown(md: string): ChangelogRelease[] {
+  const releases: ChangelogRelease[] = [];
+  let current: {
+    version: string;
+    date: string;
+    channel: "stable" | "beta";
+    title: string;
+    rawLines: string[];
+  } | null = null;
+
+  const finalize = () => {
+    if (!current) return;
+    const highlights: string[] = [];
+    for (const raw of current.rawLines) {
+      const s = raw.trim();
+      if (!s) continue;
+      if (s.startsWith("- ") || s.startsWith("* ")) {
+        highlights.push(s.slice(2).trim());
+      } else if (highlights.length > 0) {
+        highlights[highlights.length - 1] = `${highlights[highlights.length - 1]} ${s}`;
+      } else {
+        highlights.push(s);
+      }
+    }
+    releases.push({
+      version: current.version,
+      date: current.date,
+      channel: current.channel,
+      title: current.title,
+      highlights,
+      notes: highlights.map((h) => `- ${h}`).join("\n"),
+    });
+  };
+
+  for (const line of md.split(/\r?\n/)) {
+    const m = line.trim().match(HEADER_RE);
+    if (m) {
+      finalize();
+      const version = m[1].trim();
+      const date = (m[2] ?? "").trim();
+      const extra = (m[3] ?? "").trim();
+      const channel: "stable" | "beta" = version.includes("-") ? "beta" : "stable";
+      current = {
+        version,
+        date,
+        channel,
+        title: extra || `VIper v${version}`,
+        rawLines: [],
+      };
+    } else if (current) {
+      current.rawLines.push(line);
+    }
+  }
+  finalize();
+  return releases;
+}
+
+function normalizeReleases(raw: unknown): ChangelogRelease[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === "object" && Array.isArray((raw as ChangelogResponse).releases)
+      ? (raw as ChangelogResponse).releases!
+      : [];
+
+  const out: ChangelogRelease[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const r = item as Record<string, unknown>;
+    const version = String(r.version ?? "").replace(/^v/i, "").trim();
+    if (!version) continue;
+    const channel: "stable" | "beta" =
+      r.channel === "beta" || (r.channel !== "stable" && version.includes("-"))
+        ? "beta"
+        : "stable";
+    const date = typeof r.date === "string" ? r.date.trim() : "";
+    const title =
+      typeof r.title === "string" && r.title.trim() ? r.title.trim() : `VIper v${version}`;
+    const highlights = Array.isArray(r.highlights)
+      ? r.highlights.map((h) => String(h ?? "").trim()).filter(Boolean)
+      : [];
+    const notes =
+      typeof r.notes === "string" && r.notes.trim()
+        ? r.notes.trim()
+        : highlights.map((h) => `- ${h}`).join("\n");
+    out.push({ version, date, channel, title, highlights, notes });
+  }
+  return out;
+}
+
+/** Renders inline **bold**, *italic*, and `code` tokens safely as React nodes. */
+function renderInlineMarkdown(text: string): ReactNode[] {
+  const nodes: ReactNode[] = [];
+  const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let key = 0;
+
+  while ((match = tokenRe.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(text.slice(lastIndex, match.index));
+    }
+    const token = match[0];
+    if (token.startsWith("**") && token.endsWith("**")) {
+      nodes.push(<strong key={key++}>{token.slice(2, -2)}</strong>);
+    } else if (token.startsWith("`") && token.endsWith("`")) {
+      nodes.push(
+        <code key={key++} className="cl-code">
+          {token.slice(1, -1)}
+        </code>,
+      );
+    } else if (token.startsWith("*") && token.endsWith("*")) {
+      nodes.push(<em key={key++}>{token.slice(1, -1)}</em>);
+    } else {
+      nodes.push(token);
+    }
+    lastIndex = tokenRe.lastIndex;
+  }
+
+  if (lastIndex < text.length) {
+    nodes.push(text.slice(lastIndex));
+  }
+  return nodes;
+}
+
+const EMBEDDED_FALLBACK: ChangelogRelease[] = parseChangelogMarkdown(
+  typeof __EMBEDDED_CHANGELOG_MD__ === "string" ? __EMBEDDED_CHANGELOG_MD__ : "",
+);
+
+interface ChangelogProps {
+  currentVersion: string;
+}
+
+type ChannelFilter = "all" | "stable" | "beta";
+
+export function Changelog({ currentVersion }: ChangelogProps) {
+  const [releases, setReleases] = useState<ChangelogRelease[]>(EMBEDDED_FALLBACK);
+  const [source, setSource] = useState<"live" | "embedded">("embedded");
+  const [loading, setLoading] = useState(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+  const [filter, setFilter] = useState<ChannelFilter>("all");
+
+  const normalizedCurrent = currentVersion.replace(/^v/i, "").trim();
+
+  const loadLive = useCallback(async (signal?: AbortSignal) => {
+    setLoading(true);
+    setFetchError(null);
+    try {
+      const res = await fetch(CHANGELOG_URL, {
+        cache: "no-store",
+        signal,
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const data = await res.json();
+      const parsed = normalizeReleases(data);
+      if (parsed.length > 0) {
+        setReleases(parsed);
+        setSource("live");
+      }
+    } catch (err) {
+      if (signal?.aborted) return;
+      const msg = err instanceof Error ? err.message : "Network error";
+      setFetchError(msg);
+    } finally {
+      if (!signal?.aborted) {
+        setLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const ac = new AbortController();
+    void loadLive(ac.signal);
+    return () => ac.abort();
+  }, [loadLive]);
+
+  const latestStableVersion = useMemo(
+    () => releases.find((r) => r.channel === "stable")?.version ?? null,
+    [releases],
+  );
+
+  const visibleReleases = useMemo(() => {
+    if (filter === "all") return releases;
+    return releases.filter((r) => r.channel === filter);
+  }, [releases, filter]);
+
+  const counts = useMemo(() => {
+    let stable = 0;
+    let beta = 0;
+    for (const r of releases) {
+      if (r.channel === "beta") beta++;
+      else stable++;
+    }
+    return { all: releases.length, stable, beta };
+  }, [releases]);
+
+  return (
+    <div className="view cl-view">
+      <div className="view-header">
+        <div>
+          <h2>Changelog</h2>
+          <p className="view-sub">
+            Release history for VIper Launcher &amp; Runtime
+            {" · "}
+            {source === "live" ? (
+              <span className="cl-sync-live">Live from viper-mods.com</span>
+            ) : (
+              <span className="cl-sync-offline">
+                Offline snapshot{fetchError ? ` (${fetchError})` : ""}
+              </span>
+            )}
+          </p>
+        </div>
+
+        <div className="cl-header-actions">
+          <div className="cl-filter-group" role="tablist" aria-label="Release channel filter">
+            {(["all", "stable", "beta"] as const).map((ch) => (
+              <button
+                key={ch}
+                type="button"
+                role="tab"
+                aria-selected={filter === ch}
+                className={`cl-filter-pill ${filter === ch ? "active" : ""}`}
+                onClick={() => setFilter(ch)}
+              >
+                {ch === "all" ? "All" : ch === "stable" ? "Stable" : "Beta"}
+                <span className="cl-filter-count">{counts[ch]}</span>
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            className="btn-ghost btn-sm"
+            onClick={() => void loadLive()}
+            disabled={loading}
+          >
+            {loading ? "Refreshing..." : "Refresh"}
+          </button>
+        </div>
+      </div>
+
+      {visibleReleases.length === 0 ? (
+        <div className="kb-empty">No releases match this filter yet.</div>
+      ) : (
+        <div className="cl-list">
+          {visibleReleases.map((rel) => {
+            const isCurrent = rel.version === normalizedCurrent;
+            const isLatestStable = rel.version === latestStableVersion;
+            const items =
+              rel.highlights.length > 0
+                ? rel.highlights
+                : rel.notes
+                    .split(/\r?\n/)
+                    .map((l) => l.replace(/^\s*[-*]\s*/, "").trim())
+                    .filter(Boolean);
+
+            return (
+              <article
+                key={rel.version}
+                className={`cl-card ${isCurrent ? "is-current" : ""} ${
+                  rel.channel === "beta" ? "is-beta" : ""
+                }`}
+              >
+                <div className="cl-card-head">
+                  <div className="cl-card-title-row">
+                    <span className="cl-version-tag">v{rel.version}</span>
+                    {rel.channel === "beta" ? (
+                      <span className="cl-badge cl-badge-beta">Beta</span>
+                    ) : (
+                      <span className="cl-badge cl-badge-stable">Stable</span>
+                    )}
+                    {isLatestStable && (
+                      <span className="cl-badge cl-badge-latest">Latest</span>
+                    )}
+                    {isCurrent && (
+                      <span className="cl-badge cl-badge-current">Installed</span>
+                    )}
+                  </div>
+                  {rel.date && <time className="cl-date">{rel.date}</time>}
+                </div>
+
+                {items.length > 0 && (
+                  <ul className="cl-highlights">
+                    {items.map((line, idx) => (
+                      <li key={idx}>{renderInlineMarkdown(line)}</li>
+                    ))}
+                  </ul>
+                )}
+              </article>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}

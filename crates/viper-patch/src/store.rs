@@ -158,9 +158,10 @@ pub fn disable_revoked(dir: &Path, index: &StoreIndex, state: &mut State, log: f
         }
         let name = m.file_name().unwrap_or_default().to_owned();
         let to = mods::dir(dir).join(DISABLED_DIR).join(&name);
-        std::fs::create_dir_all(to.parent().unwrap()).map_err(|e| format!("cannot create {}: {e}", to.display()))?;
+        let parent = to.parent().unwrap();
+        std::fs::create_dir_all(parent).map_err(|e| crate::fetch::format_io_error("cannot create", parent, &e))?;
         let _ = std::fs::remove_file(&to);
-        std::fs::rename(&m, &to).map_err(|e| format!("cannot disable {}: {e}", m.display()))?;
+        std::fs::rename(&m, &to).map_err(|e| crate::fetch::format_io_error("cannot disable", &m, &e))?;
         log(&format!(
             "VIper: DISABLED {}: this build was withdrawn from the store ({}). It was moved to {}.",
             name.to_string_lossy(),

@@ -86,20 +86,65 @@ enum Msg {
     Switch(Option<Switch>),
     /// An available VIper update to display with a large "Update & Play" + smaller "Play" button.
     UpdateAvailable(Option<Offer>),
-    /// Saved VIctory / custom runtimes and selected id, persisted in `dir`.
-    Runtimes(Option<String>, Vec<RuntimeEntry>, PathBuf),
+    /// Saved VIctory / custom runtimes, selected id, program dir, and auto-detected recommendation.
+    Runtimes(
+        Option<String>,
+        Vec<RuntimeEntry>,
+        PathBuf,
+        crate::runtime_detect::RuntimeRecommendation,
+    ),
+    /// Background fetch of upstream release tags for a managed runtime finished.
+    RuntimeReleasesLoaded(crate::runtime::ManagedRuntime, Vec<crate::emulator::VictoryRelease>),
     /// Initial state of the "Become Beta Tester" toggle and the VIper folder where it is saved.
     Beta(bool, PathBuf),
+    /// Initial state of the "Show Console" toggle.
+    ShowConsole(bool),
+    /// Initial state of the "Offline Mode" toggle.
+    OfflineMode(bool),
+    /// Initial state of Performance Mode & detected hardware summary.
+    Performance {
+        enabled: bool,
+        preload_jobs: u32,
+        ram_gb: Option<u64>,
+        vram_gb: Option<u64>,
+        recommended: bool,
+        recommended_jobs: u32,
+    },
+    /// Initial custom runtime env vars and extra CLI launch args.
+    CustomRuntime { env_vars: String, launch_args: String },
+    /// Initial state of the "Share Saves Across Runtimes" toggle.
+    ShareSaves(bool),
+    /// Background save-folder scan finished.
+    SavesScanned {
+        active_path: Option<String>,
+        sources: Vec<crate::saves::DetectedSaveSource>,
+    },
+    /// Background save import finished.
+    ImportSavesDone {
+        toast: String,
+        active_path: Option<String>,
+        sources: Vec<crate::saves::DetectedSaveSource>,
+    },
     /// Background store refresh finished.
     StoreLoaded(Result<Vec<UiStoreMod>, String>),
     /// Background store action (install / remove / upgrade) finished.
     StoreActionDone(Option<String>),
+    /// Background shader cache clear finished.
+    ClearShadersDone(String),
+    /// Manual shader baking launched/finished.
+    BakeShadersDone(String),
     /// Background mod suggestion upload finished.
     SuggestionDone(Result<String, String>),
+    /// My Mods: the developer account (`/api/dev/me`) loaded.
+    DevLoaded(Result<serde_json::Value, String>),
+    /// My Mods: an edit / withdraw finished (toast); the account is reloaded after.
+    DevActionDone(Result<String, String>),
     /// Background update check after toggling "Become Beta Tester" finished.
     BetaCheckDone { enabled: bool, result: Result<Option<Offer>, String> },
     /// Native file picker returned a selected path for a UI field.
     FilePicked { target: String, path: String },
+    /// Async reply to a sandboxed mod UI RPC (`listFiles` / `readFile` / `importFile`).
+    ModReply { req_id: String, ok: bool, payload_json: String },
     /// JSON action posted by the React UI via `window.ipc.postMessage`.
     Ipc(String),
 }
@@ -116,6 +161,7 @@ pub struct Switch {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Choice {
     Play,
+    QuickPlay,
     UpdateAndPlay,
     UpdateOnly,
     WithoutMods,
@@ -138,7 +184,7 @@ const ID_BETA: usize = 107;
 const AX_URL: &str = "https://github.com/LooperSalty/AnyXboxX";
 const VICTORY_NVIDIA_URL: &str = "https://github.com/trustno1-coder/VIctory-NVIDIA";
 const VICTORY_URL: &str = "https://github.com/Marvisak/VIctory";
-const REPO_URL: &str = "https://github.com/viper-community/viper";
+const REPO_URL: &str = "https://gitlab.com/viper-mods-group/viper";
 const DISCORD_URL: &str = "https://discord.gg/4hbkVNgXy";
 
 #[derive(Serialize)]
@@ -169,6 +215,20 @@ struct UiRuntimeItem<'a> {
     name: &'a str,
     kind: &'static str,
     value: &'a str,
+    version: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UiManagedRuntimeInfo<'a> {
+    id: &'static str,
+    name: &'static str,
+    description: &'static str,
+    legacy: bool,
+    experimental: bool,
+    installed_version: Option<&'a str>,
+    releases: &'a [crate::emulator::VictoryRelease],
+    supports_shader_tools: bool,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -201,6 +261,17 @@ impl<'de> Deserialize<'de> for UiAuthor {
     }
 }
 
+/// An extra file a marketplace mod ships (3D models, textures), installed under `mods/`.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UiStoreAsset {
+    /// Path relative to the mods folder, e.g. `models/duck.glb`.
+    path: String,
+    url: String,
+    sha256: String,
+    size: u64,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UiStoreMod {
@@ -225,10 +296,21 @@ struct UiStoreMod {
     license: String,
     #[serde(default)]
     min_viper_version: Option<String>,
+    /// Downloads so far (the marketplace counts them; the catalog comes most downloaded first).
+    #[serde(default)]
+    downloads: u64,
+    #[serde(default)]
+    assets: Vec<UiStoreAsset>,
     #[serde(default)]
     installed: Option<String>,
     #[serde(default = "default_true")]
     compatible: bool,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    maintenance_notes: Option<String>,
+    #[serde(default)]
+    warning: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -263,8 +345,26 @@ struct UiState<'a> {
     failed: bool,
     update_available: Option<UiUpdateAvailable<'a>>,
     selected_runtime: Option<&'a str>,
+    default_victory_version: Option<&'a str>,
+    victory_releases: &'a [crate::emulator::VictoryRelease],
+    managed_runtimes: Vec<UiManagedRuntimeInfo<'a>>,
+    runtime_recommendation: Option<&'a crate::runtime_detect::RuntimeRecommendation>,
     runtimes: Vec<UiRuntimeItem<'a>>,
     beta_enabled: bool,
+    show_console: bool,
+    offline_mode: bool,
+    performance_mode: bool,
+    preload_jobs: u32,
+    ram_gb: Option<u64>,
+    vram_gb: Option<u64>,
+    perf_recommended: bool,
+    perf_recommended_jobs: u32,
+    has_settings_backup: bool,
+    custom_env_vars: &'a str,
+    custom_launch_args: &'a str,
+    share_saves: bool,
+    active_saves_path: Option<&'a str>,
+    detected_saves: &'a [crate::saves::DetectedSaveSource],
     beta_visible: bool,
     switch_offer: Option<UiSwitchOffer>,
     game_dir: Option<String>,
@@ -276,6 +376,13 @@ struct UiState<'a> {
     suggestion_submitting: bool,
     suggestion_result: Option<&'a str>,
     suggestion_error: Option<&'a str>,
+    dev_signed_in: bool,
+    dev_loading: bool,
+    dev_busy: bool,
+    dev_error: Option<&'a str>,
+    dev_account: Option<&'a serde_json::Value>,
+    /// The token, only while the developer asked to see it (to move it to another PC).
+    dev_token_shown: Option<&'a str>,
     toast: Option<&'a str>,
 }
 
@@ -284,12 +391,27 @@ struct UiState<'a> {
 enum IpcAction {
     Ready,
     Play,
+    QuickPlay,
+    ClearShaders,
+    BakeShaders,
     UpdateAndPlay,
     UpdateOnly,
     NoMods,
     ModsFolder,
     ToggleBeta { enabled: bool },
+    ToggleConsole { enabled: bool },
+    ToggleOffline { enabled: bool },
+    TogglePerformance { enabled: bool },
+    SetPreloadJobs { jobs: u32 },
+    SetCustomRuntime { env_vars: String, launch_args: String },
+    SetShareSaves { enabled: bool },
+    OpenSavesFolder,
+    ScanSaves,
+    ImportSaves { source_path: String },
+    BrowseImportSaves,
+    RestoreSettings,
     SelectRuntime { id: Option<String> },
+    FetchRuntimeReleases { runtime: String },
     AddRuntime { kind: String, name: String, value: String },
     BrowseVictory,
     PickFile { target: String },
@@ -306,6 +428,12 @@ enum IpcAction {
     ModToggle { name: String, enabled: bool },
     ModUninstall { name: String },
     ModSaveConfig { name: String, config: String },
+    ModSetKeybind { name: String, action: String, binding: String },
+    ModResetKeybind { name: String, action: String },
+    AutoAssignKeybinds,
+    ModListFiles { req_id: String, subdir: String },
+    ModReadFile { req_id: String, path: String },
+    ModImportFile { req_id: String, subdir: String },
     SubmitSuggestion {
         name: String,
         version: String,
@@ -328,7 +456,29 @@ enum IpcAction {
         ui_path: String,
         #[serde(default)]
         thumbnail_path: String,
+        /// A new version of this live mod (My Mods); empty for a new mod.
+        #[serde(default)]
+        updates_mod_id: String,
     },
+    DevRefresh,
+    DevSignIn { token: String },
+    DevSignOut,
+    DevShowToken { show: bool },
+    DevEdit {
+        id: String,
+        name: String,
+        description: String,
+        #[serde(default)]
+        author_name: String,
+        #[serde(default)]
+        source: String,
+        #[serde(default)]
+        license: String,
+        #[serde(default)]
+        thumbnail_path: String,
+    },
+    DevWithdraw { id: String },
+    DevDismissRejected { id: String },
 }
 
 /// Fallback Win32 child controls (used only if WebView2 fails to initialize).
@@ -352,8 +502,29 @@ struct Shared {
     /// The VIper folder where settings (beta, runtimes) are saved.
     program_dir: Option<PathBuf>,
     beta_enabled: bool,
+    show_console: bool,
+    offline_mode: bool,
+    performance_mode: bool,
+    preload_jobs: u32,
+    ram_gb: Option<u64>,
+    vram_gb: Option<u64>,
+    perf_recommended: bool,
+    perf_recommended_jobs: u32,
+    has_settings_backup: bool,
+    custom_env_vars: String,
+    custom_launch_args: String,
+    share_saves: bool,
+    active_saves_path: Option<String>,
+    detected_saves: Vec<crate::saves::DetectedSaveSource>,
     selected_runtime: Option<String>,
+    default_victory_version: Option<String>,
+    victory_releases: Vec<crate::emulator::VictoryRelease>,
+    managed_versions: std::collections::HashMap<crate::runtime::ManagedRuntime, String>,
+    managed_releases: std::collections::HashMap<crate::runtime::ManagedRuntime, Vec<crate::emulator::VictoryRelease>>,
+    managed_releases_fetched: std::collections::HashSet<crate::runtime::ManagedRuntime>,
+    runtime_recommendation: Option<crate::runtime_detect::RuntimeRecommendation>,
     runtimes: Vec<RuntimeEntry>,
+    runtime_versions: std::collections::HashMap<String, String>,
     update_available: Option<Offer>,
     switch_offer: Option<Switch>,
     /// The player chose to switch from the problem screen.
@@ -375,6 +546,13 @@ struct Shared {
     suggestion_submitting: bool,
     suggestion_result: Option<String>,
     suggestion_error: Option<String>,
+    /// The marketplace developer token (Windows Credential Manager), never sent to the UI unasked.
+    dev_token: Option<String>,
+    dev_loading: bool,
+    dev_busy: bool,
+    dev_error: Option<String>,
+    dev_account: Option<serde_json::Value>,
+    dev_token_shown: bool,
     toast: Option<String>,
     failed: bool,
     ready_since: Option<Instant>,
@@ -383,7 +561,6 @@ struct Shared {
     /// Told when the window is gone.
     closed: Option<Sender<()>>,
     log: PathBuf,
-    dpi: i32,
 }
 
 // SAFETY: the handles are only used on the window's thread; the rest is plain data.
@@ -395,10 +572,12 @@ thread_local! {
     static WEBVIEW: RefCell<Option<WebView>> = const { RefCell::new(None) };
 }
 
-/// What label painting needs for the Win32 fallback, kept outside the lock.
+/// What painting and re-entrant window messages need, kept outside the `STATE` lock so COM STA
+/// message pumping during WebView2 calls can never self-deadlock on `STATE`.
 static PAINT_BG: AtomicIsize = AtomicIsize::new(0);
 static PAINT_STATUS: AtomicIsize = AtomicIsize::new(0);
 static PAINT_FAILED: AtomicBool = AtomicBool::new(false);
+static WINDOW_DPI: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(96);
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -479,6 +658,9 @@ struct MarketplaceRecord {
     name: String,
     version: String,
     sha256: String,
+    /// Asset files installed with the mod (paths relative to the mods folder).
+    #[serde(default)]
+    assets: Vec<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -508,15 +690,61 @@ fn file_sha256_hex(path: &Path) -> Option<String> {
 fn default_display_name(stem: &str) -> String {
     if stem.eq_ignore_ascii_case("viper_trainer") {
         "Default Mod".to_string()
+    } else if stem.eq_ignore_ascii_case("viper_model_replacement") {
+        "Model Swapper".to_string()
     } else {
         stem.to_string()
     }
+}
+
+fn extract_html_title(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let start = lower.find("<title>")? + "<title>".len();
+    let end = start + lower[start..].find("</title>")?;
+    let title = html[start..end].trim();
+    if title.is_empty() || title.len() > 64 {
+        None
+    } else {
+        Some(title.to_string())
+    }
+}
+
+fn safe_mods_subpath(mods_dir: &Path, rel: &str) -> Option<PathBuf> {
+    let mut out = mods_dir.to_path_buf();
+    for seg in rel.replace('\\', "/").split('/') {
+        let seg = seg.trim();
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || seg.contains(':') || seg.contains('\0') {
+            return None;
+        }
+        out.push(seg);
+    }
+    Some(out)
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TAB: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TAB[((n >> 18) & 63) as usize] as char);
+        out.push(TAB[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TAB[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TAB[(n & 63) as usize] as char } else { '=' });
+    }
+    out
 }
 
 /// Scans `game_dir/mods` for enabled (`.dll`) and disabled (`.dll.disabled`) mods, their TOML
 /// configs, version info against the Marketplace catalog, and optional custom UI HTML.
 fn scan_installed_mods(game_dir: &Path, store_mods: &[UiStoreMod]) -> Vec<UiInstalledMod> {
     let mods_dir = viper_patch::mods::dir(game_dir);
+    let _ = crate::keybinds::ensure_auto_assigned_menu_keys(&mods_dir);
     let store_state = viper_patch::store::State::load(game_dir).unwrap_or_default();
     let mp_state = MarketplaceState::load(&mods_dir);
     let Ok(entries) = std::fs::read_dir(&mods_dir) else {
@@ -568,6 +796,7 @@ fn scan_installed_mods(game_dir: &Path, store_mods: &[UiStoreMod]) -> Vec<UiInst
         let display_name = catalog_match
             .map(|m| m.name.clone())
             .or_else(|| mp_match.map(|(_, r)| r.name.clone()).filter(|n| !n.is_empty()))
+            .or_else(|| custom_ui_html.as_deref().and_then(extract_html_title))
             .unwrap_or_else(|| default_display_name(&stem));
         let latest_version = catalog_match.map(|m| m.version.clone());
         let installed_version = catalog_match
@@ -611,6 +840,65 @@ fn is_safe_mod_file(file: &str) -> bool {
         && file.to_ascii_lowercase().ends_with(".dll")
 }
 
+/// Asset types a marketplace mod may ship next to its DLL (never code).
+const ASSET_EXTS: &[&str] = &["glb", "tex", "png", "jpg", "jpeg", "json", "txt", "bin"];
+/// Largest single asset accepted.
+const MAX_ASSET: u64 = 64 << 20;
+
+fn asset_path_ok(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    !rel.trim().is_empty()
+        && !rel.starts_with('/')
+        && !rel.starts_with('\\')
+        && !rel.contains("..")
+        && !rel.contains(':')
+        && lower.rsplit_once('.').is_some_and(|(_, ext)| ASSET_EXTS.contains(&ext))
+}
+
+/// Downloads `m`'s assets into `mods_dir` (skipping files already there with the right SHA-256).
+/// Returns their relative paths.
+fn install_mod_assets(mods_dir: &Path, m: &UiStoreMod) -> Result<Vec<String>, String> {
+    let mut done = Vec::new();
+    for a in &m.assets {
+        if !asset_path_ok(&a.path) || a.url.is_empty() || a.sha256.is_empty() || a.size > MAX_ASSET {
+            return Err(format!("{}: invalid asset `{}`", m.name, a.path));
+        }
+        let dest = safe_mods_subpath(mods_dir, &a.path).ok_or_else(|| format!("invalid asset path `{}`", a.path))?;
+        let have = file_sha256_hex(&dest).is_some_and(|h| h.eq_ignore_ascii_case(&a.sha256));
+        if !have {
+            let data = viper_patch::fetch::get_checked(&a.url, a.size, &a.sha256)?;
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| viper_patch::fetch::format_io_error("cannot create", parent, &e))?;
+            }
+            viper_patch::fetch::write_atomic(&dest, &data)?;
+        }
+        done.push(a.path.clone());
+    }
+    Ok(done)
+}
+
+/// Removes asset files recorded for a marketplace mod.
+fn remove_mod_assets(mods_dir: &Path, assets: &[String]) {
+    for rel in assets {
+        if asset_path_ok(rel) {
+            if let Some(p) = safe_mods_subpath(mods_dir, rel) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
+/// Removes a previous marketplace DLL (and its UI) when a mod's file name changed between versions.
+fn remove_renamed_mod_file(mods_dir: &Path, old_file: &str, new_file: &str) {
+    if old_file.eq_ignore_ascii_case(new_file) || !is_safe_mod_file(old_file) {
+        return;
+    }
+    let _ = std::fs::remove_file(mods_dir.join(old_file));
+    let _ = std::fs::remove_file(mods_dir.join(format!("{old_file}.disabled")));
+    let _ = std::fs::remove_file(mods_dir.join(format!("{}.ui.html", mod_stem(old_file))));
+}
+
 fn fetch_cloudflare_catalog() -> Result<Vec<UiStoreMod>, String> {
     #[derive(Deserialize)]
     struct CfCatalog {
@@ -641,30 +929,61 @@ fn install_mod_ui(mods_dir: &Path, file: &str, ui_url: Option<&str>) {
 }
 
 fn install_from_cloudflare(game_dir: &Path, id: &str, cached: Option<UiStoreMod>) -> Result<String, String> {
-    let m = match cached {
+    let from_cache = cached
+        .as_ref()
+        .is_some_and(|m| !m.url.is_empty() && !m.sha256.is_empty());
+    let mut m = match cached {
         Some(m) if !m.url.is_empty() && !m.sha256.is_empty() => m,
         _ => fetch_cloudflare_catalog()?
             .into_iter()
             .find(|m| m.id == id)
             .ok_or_else(|| format!("marketplace has no mod `{id}`"))?,
     };
-    if !is_safe_mod_file(&m.file) {
-        return Err(format!("invalid mod filename `{}`", m.file));
-    }
-    if let Some(min_v) = m.min_viper_version.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if viper_patch::signed::is_newer(min_v, env!("CARGO_PKG_VERSION")) {
-            return Err(format!(
-                "{} requires VIper v{min_v} or newer (you have v{}) — please update VIper first",
-                m.name,
-                env!("CARGO_PKG_VERSION")
-            ));
+    let validate_mod = |m: &UiStoreMod| -> Result<(), String> {
+        if !is_safe_mod_file(&m.file) {
+            return Err(format!("invalid mod filename `{}`", m.file));
         }
-    }
-    if m.url.is_empty() || m.sha256.is_empty() {
-        return Err(format!("`{id}` is missing download URL or SHA-256"));
-    }
-    let data = viper_patch::fetch::get_checked(&m.url, m.size, &m.sha256)?;
+        if let Some(min_v) = m.min_viper_version.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if viper_patch::signed::is_newer(min_v, env!("CARGO_PKG_VERSION")) {
+                return Err(format!(
+                    "{} requires VIper v{min_v} or newer (you have v{}) — please update VIper first",
+                    m.name,
+                    env!("CARGO_PKG_VERSION")
+                ));
+            }
+        }
+        if m.url.is_empty() || m.sha256.is_empty() {
+            return Err(format!("`{id}` is missing download URL or SHA-256"));
+        }
+        Ok(())
+    };
+    validate_mod(&m)?;
+    let data = match viper_patch::fetch::get_checked(&m.url, m.size, &m.sha256) {
+        Ok(d) => d,
+        Err(first_err) if from_cache => {
+            // The mod may have been updated in-place on the marketplace after the launcher cached
+            // mods.json; refresh the catalog once and retry with the latest hash/URL.
+            if let Ok(fresh) = fetch_cloudflare_catalog().and_then(|list| {
+                list.into_iter()
+                    .find(|x| x.id == id)
+                    .ok_or_else(|| format!("marketplace has no mod `{id}`"))
+            }) {
+                if fresh.url != m.url || fresh.size != m.size || !fresh.sha256.eq_ignore_ascii_case(&m.sha256) {
+                    validate_mod(&fresh)?;
+                    m = fresh;
+                    viper_patch::fetch::get_checked(&m.url, m.size, &m.sha256)?
+                } else {
+                    return Err(first_err);
+                }
+            } else {
+                return Err(first_err);
+            }
+        }
+        Err(e) => return Err(e),
+    };
     let mods_dir = viper_patch::mods::dir(game_dir);
+    // Assets first: the DLL only goes in once everything it needs is there.
+    let assets = install_mod_assets(&mods_dir, &m)?;
     let dest = mods_dir.join(&m.file);
     viper_patch::fetch::write_atomic(&dest, &data)?;
     let disabled = mods_dir.join(format!("{}.disabled", m.file));
@@ -673,6 +992,11 @@ fn install_from_cloudflare(game_dir: &Path, id: &str, cached: Option<UiStoreMod>
     }
     install_mod_ui(&mods_dir, &m.file, m.ui_url.as_deref());
     let mut mp_state = MarketplaceState::load(&mods_dir);
+    if let Some(prev) = mp_state.installed.get(&m.id) {
+        remove_renamed_mod_file(&mods_dir, &prev.file, &m.file);
+        let stale: Vec<String> = prev.assets.iter().filter(|a| !assets.contains(a)).cloned().collect();
+        remove_mod_assets(&mods_dir, &stale);
+    }
     mp_state.installed.insert(
         m.id.clone(),
         MarketplaceRecord {
@@ -680,6 +1004,7 @@ fn install_from_cloudflare(game_dir: &Path, id: &str, cached: Option<UiStoreMod>
             name: m.name.clone(),
             version: m.version.clone(),
             sha256: m.sha256.clone(),
+            assets,
         },
     );
     mp_state.save(&mods_dir);
@@ -705,13 +1030,15 @@ fn remove_from_cloudflare(game_dir: &Path, id: &str, cached: Option<UiStoreMod>)
         match std::fs::remove_file(p) {
             Ok(()) => removed = true,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("cannot delete {}: {e}", p.display())),
+            Err(e) => return Err(viper_patch::fetch::format_io_error("cannot delete", p, &e)),
         }
     }
     let ui_path = mods_dir.join(format!("{}.ui.html", mod_stem(&m.file)));
     let _ = std::fs::remove_file(&ui_path);
     let mut mp_state = MarketplaceState::load(&mods_dir);
-    mp_state.installed.remove(id);
+    if let Some(rec) = mp_state.installed.remove(id) {
+        remove_mod_assets(&mods_dir, &rec.assets);
+    }
     mp_state.save(&mods_dir);
     if !removed {
         return Err(format!("`{id}` is not installed"));
@@ -852,14 +1179,82 @@ impl Progress {
         self.post(Msg::UpdateAvailable(offer));
     }
 
-    /// Sets the saved VIctory / custom runtimes and currently selected runtime id.
-    pub fn set_runtimes(&self, selected: Option<&str>, saved: &[RuntimeEntry], dir: &Path) {
-        self.post(Msg::Runtimes(selected.map(str::to_owned), saved.to_vec(), dir.to_owned()));
+    /// Sets the saved VIctory / custom runtimes, currently selected runtime id, and hardware recommendation.
+    pub fn set_runtimes(
+        &self,
+        selected: Option<&str>,
+        saved: &[RuntimeEntry],
+        dir: &Path,
+        recommendation: crate::runtime_detect::RuntimeRecommendation,
+    ) {
+        self.post(Msg::Runtimes(
+            selected.map(str::to_owned),
+            saved.to_vec(),
+            dir.to_owned(),
+            recommendation,
+        ));
     }
 
     /// Shows the "Become Beta Tester" toggle with its current state, persisted in `dir`.
     pub fn set_beta(&self, enabled: bool, dir: &Path) {
         self.post(Msg::Beta(enabled, dir.to_owned()));
+    }
+    /// Shows the "Show Console" toggle with its current state.
+    pub fn set_show_console(&self, enabled: bool) {
+        self.post(Msg::ShowConsole(enabled));
+    }
+    /// Shows the "Offline Mode" toggle with its current state.
+    pub fn set_offline_mode(&self, enabled: bool) {
+        self.post(Msg::OfflineMode(enabled));
+    }
+    /// Runs the VIper update check on a background thread so Play is never blocked on startup.
+    pub fn check_update_async(&self, dir: &Path) {
+        let hwnd_raw = self.hwnd;
+        if hwnd_raw == 0 {
+            return;
+        }
+        let dir = dir.to_owned();
+        std::thread::spawn(move || {
+            let opts = viper_patch::update::Options::default();
+            match viper_patch::update::check_offer(&dir, &opts) {
+                Ok(Some(offer)) => {
+                    println!("update available: {} -> {}", offer.current, offer.version);
+                    post_msg(hwnd_raw as HWND, Msg::UpdateAvailable(Some(offer)));
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("VIper: update check skipped: {e}"),
+            }
+        });
+    }
+    /// Initializes Performance Mode state and detected hardware summary in the UI.
+    pub fn set_performance(
+        &self,
+        enabled: bool,
+        preload_jobs: u32,
+        ram_gb: Option<u64>,
+        vram_gb: Option<u64>,
+        recommended: bool,
+        recommended_jobs: u32,
+    ) {
+        self.post(Msg::Performance {
+            enabled,
+            preload_jobs,
+            ram_gb,
+            vram_gb,
+            recommended,
+            recommended_jobs,
+        });
+    }
+    /// Initializes custom runtime env vars and extra CLI launch args in the UI.
+    pub fn set_custom_runtime(&self, env_vars: &str, launch_args: &str) {
+        self.post(Msg::CustomRuntime {
+            env_vars: env_vars.to_owned(),
+            launch_args: launch_args.to_owned(),
+        });
+    }
+    /// Initializes unified saves state in the UI.
+    pub fn set_share_saves(&self, enabled: bool) {
+        self.post(Msg::ShareSaves(enabled));
     }
 
     /// Shows the problem and waits until the window is closed. If this window is gone already
@@ -900,6 +1295,7 @@ fn window_thread(title: &str, steps: Vec<(String, State)>, log: PathBuf, ready: 
         // Sharp text on high-DPI screens, for this thread's window only (the game is left alone).
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let dpi = GetDpiForSystem().max(96) as i32;
+        WINDOW_DPI.store(dpi, Ordering::Relaxed);
         let px = |v: i32| v * dpi / 96;
 
         let icc = INITCOMMONCONTROLSEX {
@@ -975,14 +1371,36 @@ fn window_thread(title: &str, steps: Vec<(String, State)>, log: PathBuf, ready: 
             Some(build_win32_fallback(hwnd, instance, steps.len() as i32, px))
         };
 
+        let has_webview = fallback.is_none();
         let fresh = Shared {
             steps,
             status_text: String::new(),
             fallback,
             program_dir: None,
             beta_enabled: false,
+            show_console: false,
+            offline_mode: false,
+            performance_mode: false,
+            preload_jobs: 0,
+            ram_gb: None,
+            vram_gb: None,
+            perf_recommended: false,
+            perf_recommended_jobs: 4,
+            has_settings_backup: false,
+            custom_env_vars: String::new(),
+            custom_launch_args: String::new(),
+            share_saves: true,
+            active_saves_path: crate::saves::shared_saves_dir().map(|p| p.display().to_string()),
+            detected_saves: Vec::new(),
             selected_runtime: None,
+            default_victory_version: None,
+            victory_releases: Vec::new(),
+            managed_versions: std::collections::HashMap::new(),
+            managed_releases: std::collections::HashMap::new(),
+            managed_releases_fetched: std::collections::HashSet::new(),
+            runtime_recommendation: None,
             runtimes: Vec::new(),
+            runtime_versions: std::collections::HashMap::new(),
             update_available: None,
             switch_offer: None,
             switch_chosen: false,
@@ -999,26 +1417,33 @@ fn window_thread(title: &str, steps: Vec<(String, State)>, log: PathBuf, ready: 
             suggestion_submitting: false,
             suggestion_result: None,
             suggestion_error: None,
+            dev_token: crate::dev_account::load_token(),
+            dev_loading: false,
+            dev_busy: false,
+            dev_error: None,
+            dev_account: None,
+            dev_token_shown: false,
             toast: None,
             failed: false,
             ready_since: None,
             game_pid: 0,
             closed: Some(closed),
             log,
-            dpi,
         };
         PAINT_FAILED.store(false, Ordering::Relaxed);
         if let Err(m) = STATE.set(Mutex::new(fresh)) {
             *state() = m.into_inner().unwrap_or_else(|e| e.into_inner());
         }
-        redraw(&state());
+        redraw_state();
         ShowWindow(hwnd, SW_SHOWNORMAL);
         SetForegroundWindow(hwnd);
         let _ = ready.send(hwnd as isize);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            if IsDialogMessageW(hwnd, &msg) == 0 {
+            // Never feed WebView2 messages through IsDialogMessageW: walking cross-process
+            // Chromium child HWNDs for WS_TABSTOP can hang the UI thread.
+            if has_webview || IsDialogMessageW(hwnd, &msg) == 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -1137,7 +1562,44 @@ unsafe fn build_win32_fallback(
 }
 
 /// Pushes the current state to the React WebView (or updates Win32 fallback controls).
-fn redraw(s: &Shared) {
+///
+/// IMPORTANT: Never hold `STATE` while calling `wv.evaluate_script`, because WebView2's COM STA
+/// cross-process call pumps Win32 messages on this thread and can re-enter `wnd_proc`, which would
+/// self-deadlock on the non-reentrant `Mutex`.
+fn redraw_state() {
+    let has_wv = WEBVIEW.with(|slot| slot.borrow().is_some());
+    if has_wv {
+        let script = {
+            let s = state();
+            build_ui_script(&s)
+        };
+        if let Some(script) = script {
+            WEBVIEW.with(|slot| {
+                if let Some(wv) = slot.borrow().as_ref() {
+                    let _ = wv.evaluate_script(&script);
+                }
+            });
+        }
+        return;
+    }
+
+    let s = state();
+    redraw_win32_fallback(&s);
+}
+
+fn detect_runtime_versions(runtimes: &[RuntimeEntry]) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    for r in runtimes {
+        if let RuntimeKind::Victory { path } = &r.kind {
+            if let Some(ver) = crate::emulator::detect_exe_version(Path::new(path)) {
+                out.insert(r.id.clone(), ver);
+            }
+        }
+    }
+    out
+}
+
+fn build_ui_script(s: &Shared) -> Option<String> {
     let n = s.steps.len().max(1);
     let done = s
         .steps
@@ -1146,72 +1608,116 @@ fn redraw(s: &Shared) {
         .count();
     let pos = if s.ready_since.is_some() { 100 } else { done * 100 / n };
 
-    let pushed = WEBVIEW.with(|slot| {
-        let borrow = slot.borrow();
-        let Some(wv) = borrow.as_ref() else {
-            return false;
-        };
-        let ui_state = UiState {
-            version: env!("CARGO_PKG_VERSION"),
-            steps: s
-                .steps
-                .iter()
-                .map(|(name, st)| UiStep {
-                    name: name.as_str(),
-                    state: st.as_str(),
-                })
-                .collect(),
-            progress: pos,
-            status: s.status_text.as_str(),
-            choosing: s.choosing.is_some(),
-            waiting_for_game: s.waiting_for_game.is_some(),
-            failed: s.failed,
-            update_available: s.update_available.as_ref().map(|u| UiUpdateAvailable {
-                version: u.version.as_str(),
-                notes: u.notes.as_str(),
-            }),
-            selected_runtime: s.selected_runtime.as_deref(),
-            runtimes: s
-                .runtimes
-                .iter()
-                .map(|r| match &r.kind {
-                    RuntimeKind::Victory { path } => UiRuntimeItem {
-                        id: r.id.as_str(),
-                        name: r.name.as_str(),
-                        kind: "victory",
-                        value: path.as_str(),
-                    },
-                    RuntimeKind::Custom { command } => UiRuntimeItem {
-                        id: r.id.as_str(),
-                        name: r.name.as_str(),
-                        kind: "custom",
-                        value: command.as_str(),
-                    },
-                })
-                .collect(),
-            beta_enabled: s.beta_enabled,
-            beta_visible: s.program_dir.is_some() && !s.steps.is_empty() && s.ready_since.is_none(),
-            switch_offer: s.switch_offer.as_ref().map(|o| split_switch_link(&o.link)),
-            game_dir: s.game_dir.as_ref().map(|p| p.display().to_string()),
-            store_mods: &s.store_mods,
-            store_loading: s.store_loading,
-            store_error: s.store_error.as_deref(),
-            store_busy_id: s.store_busy_id.as_deref(),
-            installed_mods: &s.installed_mods,
-            suggestion_submitting: s.suggestion_submitting,
-            suggestion_result: s.suggestion_result.as_deref(),
-            suggestion_error: s.suggestion_error.as_deref(),
-            toast: s.toast.as_deref(),
-        };
-        if let Ok(json) = serde_json::to_string(&ui_state) {
-            let script = format!("window.__VIPER_STATE__={json};window.__viperUpdate&&window.__viperUpdate({json});");
-            let _ = wv.evaluate_script(&script);
-        }
-        true
-    });
-    if pushed {
-        return;
-    }
+    let ui_state = UiState {
+        version: env!("CARGO_PKG_VERSION"),
+        steps: s
+            .steps
+            .iter()
+            .map(|(name, st)| UiStep {
+                name: name.as_str(),
+                state: st.as_str(),
+            })
+            .collect(),
+        progress: pos,
+        status: s.status_text.as_str(),
+        choosing: s.choosing.is_some(),
+        waiting_for_game: s.waiting_for_game.is_some(),
+        failed: s.failed,
+        update_available: s.update_available.as_ref().map(|u| UiUpdateAvailable {
+            version: u.version.as_str(),
+            notes: u.notes.as_str(),
+        }),
+        selected_runtime: s.selected_runtime.as_deref(),
+        default_victory_version: s.default_victory_version.as_deref(),
+        victory_releases: &s.victory_releases,
+        managed_runtimes: crate::runtime::ManagedRuntime::ALL
+            .iter()
+            .map(|&rt| {
+                let spec = rt.spec();
+                UiManagedRuntimeInfo {
+                    id: spec.id,
+                    name: spec.display_name,
+                    description: spec.short_desc,
+                    legacy: spec.legacy,
+                    experimental: spec.experimental,
+                    installed_version: s.managed_versions.get(&rt).map(String::as_str),
+                    releases: s
+                        .managed_releases
+                        .get(&rt)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]),
+                    supports_shader_tools: spec.supports_shader_tools,
+                }
+            })
+            .collect(),
+        runtime_recommendation: s.runtime_recommendation.as_ref(),
+        runtimes: s
+            .runtimes
+            .iter()
+            .map(|r| match &r.kind {
+                RuntimeKind::Victory { path } => UiRuntimeItem {
+                    id: r.id.as_str(),
+                    name: r.name.as_str(),
+                    kind: "victory",
+                    value: path.as_str(),
+                    version: s.runtime_versions.get(&r.id).map(String::as_str),
+                },
+                RuntimeKind::Custom { command } => UiRuntimeItem {
+                    id: r.id.as_str(),
+                    name: r.name.as_str(),
+                    kind: "custom",
+                    value: command.as_str(),
+                    version: None,
+                },
+            })
+            .collect(),
+        beta_enabled: s.beta_enabled,
+        show_console: s.show_console,
+        offline_mode: s.offline_mode,
+        performance_mode: s.performance_mode,
+        preload_jobs: s.preload_jobs,
+        ram_gb: s.ram_gb,
+        vram_gb: s.vram_gb,
+        perf_recommended: s.perf_recommended,
+        perf_recommended_jobs: s.perf_recommended_jobs,
+        has_settings_backup: s.has_settings_backup,
+        custom_env_vars: &s.custom_env_vars,
+        custom_launch_args: &s.custom_launch_args,
+        share_saves: s.share_saves,
+        active_saves_path: s.active_saves_path.as_deref(),
+        detected_saves: &s.detected_saves,
+        beta_visible: s.program_dir.is_some() && !s.steps.is_empty() && s.ready_since.is_none(),
+        switch_offer: s.switch_offer.as_ref().map(|o| split_switch_link(&o.link)),
+        game_dir: s.game_dir.as_ref().map(|p| p.display().to_string()),
+        store_mods: &s.store_mods,
+        store_loading: s.store_loading,
+        store_error: s.store_error.as_deref(),
+        store_busy_id: s.store_busy_id.as_deref(),
+        installed_mods: &s.installed_mods,
+        suggestion_submitting: s.suggestion_submitting,
+        suggestion_result: s.suggestion_result.as_deref(),
+        suggestion_error: s.suggestion_error.as_deref(),
+        dev_signed_in: s.dev_token.is_some(),
+        dev_loading: s.dev_loading,
+        dev_busy: s.dev_busy,
+        dev_error: s.dev_error.as_deref(),
+        dev_account: s.dev_account.as_ref(),
+        dev_token_shown: s.dev_token.as_deref().filter(|_| s.dev_token_shown),
+        toast: s.toast.as_deref(),
+    };
+    serde_json::to_string(&ui_state)
+        .ok()
+        .map(|json| format!("window.__VIPER_STATE__={json};window.__viperUpdate&&window.__viperUpdate({json});"))
+}
+
+fn redraw_win32_fallback(s: &Shared) {
+    let n = s.steps.len().max(1);
+    let done = s
+        .steps
+        .iter()
+        .filter(|(_, st)| matches!(st, State::Done | State::Skipped))
+        .count();
+    let pos = if s.ready_since.is_some() { 100 } else { done * 100 / n };
 
     let Some(fb) = &s.fallback else {
         return;
@@ -1289,7 +1795,7 @@ fn spawn_file_picker(hwnd: HWND, target: String) {
             "HTML files (*.html;*.htm)\0*.html;*.htm\0All files (*.*)\0*.*\0\0",
             "html",
         ),
-        "suggestion_thumb" => (
+        "suggestion_thumb" | "dev_thumb" => (
             "VIper: select thumbnail image",
             "Images (*.png;*.jpg;*.jpeg;*.webp)\0*.png;*.jpg;*.jpeg;*.webp\0All files (*.*)\0*.*\0\0",
             "png",
@@ -1410,6 +1916,94 @@ fn pick_native_file(title: &str, filter_double_null: &str, def_ext: &str) -> Opt
     Some(OsString::from_wide(&file[..len]).into())
 }
 
+fn pick_native_folder(title: &str) -> Option<PathBuf> {
+    use std::ffi::{c_void, OsString};
+    use std::os::windows::ffi::OsStringExt;
+
+    #[repr(C)]
+    struct BrowseInfoW {
+        hwnd_owner: *mut c_void,
+        pidl_root: *const c_void,
+        psz_display_name: *mut u16,
+        lpsz_title: *const u16,
+        ul_flags: u32,
+        lpfn: *const c_void,
+        lparam: isize,
+        i_image: i32,
+    }
+
+    const BIF_RETURNONLYFSDIRS: u32 = 0x0001;
+    const BIF_NEWDIALOGSTYLE: u32 = 0x0040;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHBrowseForFolderW(lpbi: *mut BrowseInfoW) -> *mut c_void;
+        fn SHGetPathFromIDListW(pidl: *const c_void, psz_path: *mut u16) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, model: u32) -> i32;
+        fn CoTaskMemFree(pv: *mut c_void);
+    }
+
+    let title_w = wide(title);
+    let mut display_name = vec![0u16; 260];
+    let mut bi = BrowseInfoW {
+        hwnd_owner: null_mut(),
+        pidl_root: null(),
+        psz_display_name: display_name.as_mut_ptr(),
+        lpsz_title: title_w.as_ptr(),
+        ul_flags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+        lpfn: null(),
+        lparam: 0,
+        i_image: 0,
+    };
+    unsafe {
+        CoInitializeEx(null_mut(), 0x2);
+        let pidl = SHBrowseForFolderW(&mut bi);
+        if pidl.is_null() {
+            return None;
+        }
+        let mut path_buf = vec![0u16; 32 * 1024];
+        let ok = SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr());
+        CoTaskMemFree(pidl);
+        if ok == 0 {
+            return None;
+        }
+        let len = path_buf.iter().position(|&c| c == 0).unwrap_or(path_buf.len());
+        if len == 0 {
+            return None;
+        }
+        Some(OsString::from_wide(&path_buf[..len]).into())
+    }
+}
+
+fn compute_saves_snapshot(
+    share_saves: bool,
+    selected_runtime: Option<&str>,
+    runtimes: &[RuntimeEntry],
+    game_dir: Option<&Path>,
+    program_dir: Option<&Path>,
+) -> (Option<String>, Vec<crate::saves::DetectedSaveSource>) {
+    let fallback_dir = PathBuf::from(".");
+    let prog = program_dir.unwrap_or(&fallback_dir);
+    let active = crate::saves::active_saves_dir(share_saves, selected_runtime, runtimes, game_dir, prog);
+    let sources = crate::saves::scan_save_sources(active.as_deref(), runtimes, game_dir, prog);
+    (active.map(|p| p.display().to_string()), sources)
+}
+
+fn refresh_saves_in_state(s: &mut Shared) {
+    let (active_path, sources) = compute_saves_snapshot(
+        s.share_saves,
+        s.selected_runtime.as_deref(),
+        &s.runtimes,
+        s.game_dir.as_deref(),
+        s.program_dir.as_deref(),
+    );
+    s.active_saves_path = active_path;
+    s.detected_saves = sources;
+}
+
 fn spawn_store_refresh(hwnd: HWND, game_dir: Option<PathBuf>) {
     let hwnd_raw = hwnd as isize;
     std::thread::spawn(move || {
@@ -1418,28 +2012,89 @@ fn spawn_store_refresh(hwnd: HWND, game_dir: Option<PathBuf>) {
     });
 }
 
+/// Loads the developer account for My Mods in the background.
+fn spawn_dev_refresh(hwnd: HWND, token: String) {
+    let hwnd_raw = hwnd as isize;
+    std::thread::spawn(move || {
+        let res = crate::dev_account::call("GET", &format!("{}/me", crate::dev_account::API), &token, &[]);
+        post_msg(hwnd_raw as HWND, Msg::DevLoaded(res));
+    });
+}
+
+/// Starts a My Mods action with the saved token; `f` runs in the background and gives the toast.
+fn spawn_dev_action(hwnd: HWND, f: impl FnOnce(&str) -> Result<String, String> + Send + 'static) {
+    let token = {
+        let mut s = state();
+        let Some(t) = s.dev_token.clone() else { return };
+        s.dev_busy = true;
+        t
+    };
+    redraw_state();
+    let hwnd_raw = hwnd as isize;
+    std::thread::spawn(move || post_msg(hwnd_raw as HWND, Msg::DevActionDone(f(&token))));
+}
+
 fn handle_ipc(hwnd: HWND, body: &str) {
     let Ok(action) = serde_json::from_str::<IpcAction>(body) else {
         return;
     };
     match action {
         IpcAction::Ready => {
-            let s = state();
-            redraw(&s);
+            redraw_state();
         }
-        IpcAction::Play | IpcAction::UpdateAndPlay | IpcAction::UpdateOnly | IpcAction::NoMods => {
+        IpcAction::Play
+        | IpcAction::QuickPlay
+        | IpcAction::UpdateAndPlay
+        | IpcAction::UpdateOnly
+        | IpcAction::NoMods => {
             let choice = match action {
                 IpcAction::Play => Choice::Play,
+                IpcAction::QuickPlay => Choice::QuickPlay,
                 IpcAction::UpdateAndPlay => Choice::UpdateAndPlay,
                 IpcAction::UpdateOnly => Choice::UpdateOnly,
                 IpcAction::NoMods => Choice::WithoutMods,
                 _ => unreachable!(),
             };
-            let mut s = state();
-            if let Some(tx) = s.choosing.take() {
-                let _ = tx.send(choice);
+            {
+                let mut s = state();
+                if let Some(tx) = s.choosing.take() {
+                    let _ = tx.send(choice);
+                }
             }
-            redraw(&s);
+            redraw_state();
+        }
+        IpcAction::ClearShaders => {
+            let (program_dir, selected_victory) = {
+                let mut s = state();
+                s.toast = Some("Clearing shader cache...".into());
+                let sel = resolve_active_shader_exe(&s);
+                (s.program_dir.clone(), sel)
+            };
+            redraw_state();
+            let hwnd_raw = hwnd as isize;
+            std::thread::spawn(move || {
+                let msg = clear_victory_shaders(program_dir.as_deref(), selected_victory.as_deref());
+                post_msg(hwnd_raw as HWND, Msg::ClearShadersDone(msg));
+            });
+        }
+        IpcAction::BakeShaders => {
+            let (program_dir, selected_victory, game_dir, preload_jobs) = {
+                let mut s = state();
+                s.toast = Some("Starting VIctory shader baker...".into());
+                let sel = resolve_active_shader_exe(&s);
+                (s.program_dir.clone(), sel, s.game_dir.clone(), s.preload_jobs)
+            };
+            redraw_state();
+            let hwnd_raw = hwnd as isize;
+            std::thread::spawn(move || {
+                let msg = bake_victory_shaders(
+                    program_dir.as_deref(),
+                    selected_victory.as_deref(),
+                    game_dir.as_deref(),
+                    Some(preload_jobs),
+                );
+                post_msg(hwnd_raw as HWND, Msg::BakeShadersDone(msg));
+            });
         }
         IpcAction::ModsFolder => {
             if let Some(dir) = state().mods_dir.clone() {
@@ -1454,9 +2109,9 @@ fn handle_ipc(hwnd: HWND, body: &str) {
                 if enabled {
                     s.toast = Some("Checking for beta updates...".into());
                 }
-                redraw(&s);
                 s.program_dir.clone()
             };
+            redraw_state();
             if let Some(dir) = dir {
                 match viper_patch::update::set_beta_tester(&dir, enabled) {
                     Ok(()) => println!("beta tester: {}", if enabled { "on" } else { "off" }),
@@ -1473,16 +2128,350 @@ fn handle_ipc(hwnd: HWND, body: &str) {
                 });
             }
         }
-        IpcAction::SelectRuntime { id } => {
+        IpcAction::ToggleConsole { enabled } => {
             let dir = {
                 let mut s = state();
-                s.selected_runtime = id.clone();
-                redraw(&s);
+                s.show_console = enabled;
                 s.program_dir.clone()
             };
+            redraw_state();
+            if let Some(dir) = dir {
+                match viper_patch::update::set_show_console(&dir, enabled) {
+                    Ok(()) => println!("show console: {}", if enabled { "on" } else { "off" }),
+                    Err(e) => eprintln!("VIper: could not save show console setting: {e}"),
+                }
+            }
+        }
+        IpcAction::ToggleOffline { enabled } => {
+            let dir = {
+                let mut s = state();
+                s.offline_mode = enabled;
+                s.toast = Some(if enabled {
+                    "Offline Mode ON — update checks skipped.".into()
+                } else {
+                    "Offline Mode OFF — background update checks enabled.".into()
+                });
+                s.program_dir.clone()
+            };
+            redraw_state();
+            if let Some(dir) = dir {
+                match viper_patch::update::set_offline_mode(&dir, enabled) {
+                    Ok(()) => println!("offline mode: {}", if enabled { "on" } else { "off" }),
+                    Err(e) => eprintln!("VIper: could not save offline mode setting: {e}"),
+                }
+            }
+        }
+        IpcAction::TogglePerformance { enabled } => {
+            let backed_up = if enabled { backup_victory_settings() } else { false };
+            let dir = {
+                let mut s = state();
+                s.performance_mode = enabled;
+                if backed_up || victory_settings_backup_path().is_some_and(|p| p.is_file()) {
+                    s.has_settings_backup = true;
+                }
+                s.toast = Some(if enabled {
+                    "Performance Mode ON (Series S 720p · 30 FPS · lighter preload)".into()
+                } else {
+                    "Performance Mode OFF".into()
+                });
+                s.program_dir.clone()
+            };
+            redraw_state();
+            if let Some(dir) = dir {
+                if let Err(e) = viper_patch::update::set_performance_mode(&dir, enabled) {
+                    eprintln!("VIper: could not save performance mode: {e}");
+                }
+            }
+        }
+        IpcAction::SetPreloadJobs { jobs } => {
+            let clamped = jobs.min(16);
+            let dir = {
+                let mut s = state();
+                s.preload_jobs = clamped;
+                s.toast = Some(if clamped == 0 {
+                    "Shader preload workers: Auto".into()
+                } else {
+                    format!("Shader preload workers capped to {clamped}")
+                });
+                s.program_dir.clone()
+            };
+            redraw_state();
+            if let Some(dir) = dir {
+                if let Err(e) = viper_patch::update::set_preload_jobs(&dir, clamped) {
+                    eprintln!("VIper: could not save preload jobs: {e}");
+                }
+            }
+        }
+        IpcAction::SetCustomRuntime { env_vars, launch_args } => {
+            let dir = {
+                let mut s = state();
+                s.custom_env_vars = env_vars.clone();
+                s.custom_launch_args = launch_args.clone();
+                s.toast = Some(
+                    if env_vars.trim().is_empty() && launch_args.trim().is_empty() {
+                        "Cleared custom runtime settings.".into()
+                    } else {
+                        "Saved custom runtime settings.".into()
+                    },
+                );
+                s.program_dir.clone()
+            };
+            redraw_state();
+            if let Some(dir) = dir {
+                if let Err(e) = viper_patch::update::set_custom_env_vars(&dir, &env_vars) {
+                    eprintln!("VIper: could not save custom env vars: {e}");
+                }
+                if let Err(e) = viper_patch::update::set_custom_launch_args(&dir, &launch_args) {
+                    eprintln!("VIper: could not save custom launch args: {e}");
+                }
+            }
+        }
+        IpcAction::SetShareSaves { enabled } => {
+            let dir = {
+                let mut s = state();
+                s.share_saves = enabled;
+                refresh_saves_in_state(&mut s);
+                s.toast = Some(if enabled {
+                    "Shared saves ON — all runtimes use one save folder.".into()
+                } else {
+                    "Shared saves OFF — each runtime uses its own save folder.".into()
+                });
+                s.program_dir.clone()
+            };
+            redraw_state();
+            if let Some(dir) = dir {
+                if let Err(e) = viper_patch::update::set_share_saves(&dir, enabled) {
+                    eprintln!("VIper: could not save share_saves setting: {e}");
+                }
+            }
+        }
+        IpcAction::OpenSavesFolder => {
+            let active = {
+                let s = state();
+                let fallback_dir = PathBuf::from(".");
+                let prog = s.program_dir.as_deref().unwrap_or(&fallback_dir);
+                crate::saves::active_saves_dir(
+                    s.share_saves,
+                    s.selected_runtime.as_deref(),
+                    &s.runtimes,
+                    s.game_dir.as_deref(),
+                    prog,
+                )
+            };
+            if let Some(dir) = active {
+                if let Err(e) = crate::saves::open_folder(&dir) {
+                    state().toast = Some(format!("Could not open saves folder: {e}"));
+                    redraw_state();
+                }
+            } else {
+                state().toast = Some("Could not determine active saves folder.".into());
+                redraw_state();
+            }
+        }
+        IpcAction::ScanSaves => {
+            let (share, selected, runtimes, game_dir, program_dir) = {
+                let s = state();
+                (
+                    s.share_saves,
+                    s.selected_runtime.clone(),
+                    s.runtimes.clone(),
+                    s.game_dir.clone(),
+                    s.program_dir.clone(),
+                )
+            };
+            let hwnd_raw = hwnd as isize;
+            std::thread::spawn(move || {
+                let (active_path, sources) = compute_saves_snapshot(
+                    share,
+                    selected.as_deref(),
+                    &runtimes,
+                    game_dir.as_deref(),
+                    program_dir.as_deref(),
+                );
+                post_msg(hwnd_raw as HWND, Msg::SavesScanned { active_path, sources });
+            });
+        }
+        IpcAction::ImportSaves { source_path } => {
+            let (share, selected, runtimes, game_dir, program_dir) = {
+                let mut s = state();
+                s.toast = Some("Importing saves...".into());
+                (
+                    s.share_saves,
+                    s.selected_runtime.clone(),
+                    s.runtimes.clone(),
+                    s.game_dir.clone(),
+                    s.program_dir.clone(),
+                )
+            };
+            redraw_state();
+            let hwnd_raw = hwnd as isize;
+            std::thread::spawn(move || {
+                let fallback_dir = PathBuf::from(".");
+                let prog = program_dir.as_deref().unwrap_or(&fallback_dir);
+                let dst = crate::saves::active_saves_dir(
+                    share,
+                    selected.as_deref(),
+                    &runtimes,
+                    game_dir.as_deref(),
+                    prog,
+                );
+                let toast = match dst {
+                    Some(dst_dir) => match crate::saves::import_saves_from(Path::new(&source_path), &dst_dir) {
+                        Ok(summary) => match summary.backup_path {
+                            Some(b) => format!(
+                                "Imported {} save file(s). Previous saves backed up to {}",
+                                summary.files_copied,
+                                b.display()
+                            ),
+                            None => format!("Imported {} save file(s).", summary.files_copied),
+                        },
+                        Err(e) => format!("Import failed: {e}"),
+                    },
+                    None => "Could not determine active saves folder.".into(),
+                };
+                let (active_path, sources) = compute_saves_snapshot(
+                    share,
+                    selected.as_deref(),
+                    &runtimes,
+                    game_dir.as_deref(),
+                    program_dir.as_deref(),
+                );
+                post_msg(
+                    hwnd_raw as HWND,
+                    Msg::ImportSavesDone {
+                        toast,
+                        active_path,
+                        sources,
+                    },
+                );
+            });
+        }
+        IpcAction::BrowseImportSaves => {
+            let (share, selected, runtimes, game_dir, program_dir) = {
+                let s = state();
+                (
+                    s.share_saves,
+                    s.selected_runtime.clone(),
+                    s.runtimes.clone(),
+                    s.game_dir.clone(),
+                    s.program_dir.clone(),
+                )
+            };
+            let hwnd_raw = hwnd as isize;
+            std::thread::spawn(move || {
+                let Some(picked) = pick_native_folder("VIper: select save folder to import") else {
+                    return;
+                };
+                let fallback_dir = PathBuf::from(".");
+                let prog = program_dir.as_deref().unwrap_or(&fallback_dir);
+                let dst = crate::saves::active_saves_dir(
+                    share,
+                    selected.as_deref(),
+                    &runtimes,
+                    game_dir.as_deref(),
+                    prog,
+                );
+                let toast = match dst {
+                    Some(dst_dir) => match crate::saves::import_saves_from(&picked, &dst_dir) {
+                        Ok(summary) => match summary.backup_path {
+                            Some(b) => format!(
+                                "Imported {} save file(s). Previous saves backed up to {}",
+                                summary.files_copied,
+                                b.display()
+                            ),
+                            None => format!("Imported {} save file(s).", summary.files_copied),
+                        },
+                        Err(e) => format!("Import failed: {e}"),
+                    },
+                    None => "Could not determine active saves folder.".into(),
+                };
+                let (active_path, sources) = compute_saves_snapshot(
+                    share,
+                    selected.as_deref(),
+                    &runtimes,
+                    game_dir.as_deref(),
+                    program_dir.as_deref(),
+                );
+                post_msg(
+                    hwnd_raw as HWND,
+                    Msg::ImportSavesDone {
+                        toast,
+                        active_path,
+                        sources,
+                    },
+                );
+            });
+        }
+        IpcAction::RestoreSettings => {
+            let restored_file = restore_victory_settings();
+            let dir = {
+                let mut s = state();
+                s.performance_mode = false;
+                s.preload_jobs = 0;
+                s.has_settings_backup = victory_settings_backup_path().is_some_and(|p| p.is_file());
+                s.toast = Some(if restored_file {
+                    "Restored previous VIctory settings & reset Performance Mode.".into()
+                } else {
+                    "Reset Performance Mode & preload workers to defaults.".into()
+                });
+                s.program_dir.clone()
+            };
+            redraw_state();
+            if let Some(dir) = dir {
+                let _ = viper_patch::update::set_performance_mode(&dir, false);
+                let _ = viper_patch::update::set_preload_jobs(&dir, 0);
+            }
+        }
+        IpcAction::SelectRuntime { id } => {
+            let (dir, fetch_rt) = {
+                let mut s = state();
+                let normalized = match id.as_deref() {
+                    None | Some("") | Some(viper_patch::update::AUTO_RUNTIME_ID) => None,
+                    Some(other) => Some(other.to_string()),
+                };
+                s.selected_runtime = normalized.clone();
+                refresh_saves_in_state(&mut s);
+                let rec = s
+                    .runtime_recommendation
+                    .as_ref()
+                    .map(|r| r.runtime)
+                    .unwrap_or(crate::runtime::ManagedRuntime::Darner);
+                let fetch_rt = crate::runtime::RuntimeSelection::parse(normalized.as_deref())
+                    .resolve_managed(rec)
+                    .map(|(rt, _)| rt)
+                    .filter(|rt| s.managed_releases_fetched.insert(*rt));
+                (s.program_dir.clone(), fetch_rt)
+            };
+            redraw_state();
             if let Some(dir) = dir {
                 if let Err(e) = viper_patch::update::select_runtime(&dir, id.as_deref()) {
                     eprintln!("VIper: could not save runtime selection: {e}");
+                }
+                if let Some(rt) = fetch_rt {
+                    let hwnd_raw = hwnd as isize;
+                    std::thread::spawn(move || {
+                        let releases = crate::emulator::fetch_releases_for(&dir, rt);
+                        post_msg(hwnd_raw as HWND, Msg::RuntimeReleasesLoaded(rt, releases));
+                    });
+                }
+            }
+        }
+        IpcAction::FetchRuntimeReleases { runtime } => {
+            if let Some(rt) = crate::runtime::ManagedRuntime::from_id(&runtime) {
+                let dir = {
+                    let mut s = state();
+                    if s.managed_releases_fetched.insert(rt) {
+                        s.program_dir.clone()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(dir) = dir {
+                    let hwnd_raw = hwnd as isize;
+                    std::thread::spawn(move || {
+                        let releases = crate::emulator::fetch_releases_for(&dir, rt);
+                        post_msg(hwnd_raw as HWND, Msg::RuntimeReleasesLoaded(rt, releases));
+                    });
                 }
             }
         }
@@ -1496,16 +2485,22 @@ fn handle_ipc(hwnd: HWND, body: &str) {
                 };
                 match viper_patch::update::add_runtime(&dir, &name, rt_kind) {
                     Ok(entry) => {
-                        let mut s = state();
-                        s.runtimes = viper_patch::update::saved_runtimes(&dir);
-                        s.selected_runtime = Some(entry.id);
-                        s.toast = Some(format!("Added {}", entry.name));
-                        redraw(&s);
+                        {
+                            let mut s = state();
+                            s.runtimes = viper_patch::update::saved_runtimes(&dir);
+                            s.runtime_versions = detect_runtime_versions(&s.runtimes);
+                            s.selected_runtime = Some(entry.id);
+                            refresh_saves_in_state(&mut s);
+                            s.toast = Some(format!("Added {}", entry.name));
+                        }
+                        redraw_state();
                     }
                     Err(e) => {
-                        let mut s = state();
-                        s.toast = Some(format!("Could not add runtime: {e}"));
-                        redraw(&s);
+                        {
+                            let mut s = state();
+                            s.toast = Some(format!("Could not add runtime: {e}"));
+                        }
+                        redraw_state();
                     }
                 }
             }
@@ -1548,9 +2543,9 @@ fn handle_ipc(hwnd: HWND, body: &str) {
                 let mut s = state();
                 s.store_loading = true;
                 s.store_error = None;
-                redraw(&s);
                 s.game_dir.clone()
             };
+            redraw_state();
             spawn_store_refresh(hwnd, game_dir);
         }
         IpcAction::StoreInstall { id } => {
@@ -1558,9 +2553,9 @@ fn handle_ipc(hwnd: HWND, body: &str) {
                 let mut s = state();
                 s.store_busy_id = Some(id.clone());
                 let cached = s.store_mods.iter().find(|m| m.id == id).cloned();
-                redraw(&s);
                 (s.game_dir.clone(), cached)
             };
+            redraw_state();
             if let Some(dir) = game_dir {
                 let hwnd_raw = hwnd as isize;
                 std::thread::spawn(move || {
@@ -1585,9 +2580,9 @@ fn handle_ipc(hwnd: HWND, body: &str) {
                 let mut s = state();
                 s.store_busy_id = Some(id.clone());
                 let cached = s.store_mods.iter().find(|m| m.id == id).cloned();
-                redraw(&s);
                 (s.game_dir.clone(), cached)
             };
+            redraw_state();
             if let Some(dir) = game_dir {
                 let hwnd_raw = hwnd as isize;
                 std::thread::spawn(move || {
@@ -1606,9 +2601,9 @@ fn handle_ipc(hwnd: HWND, body: &str) {
             let (game_dir, cached_mods) = {
                 let mut s = state();
                 s.store_loading = true;
-                redraw(&s);
                 (s.game_dir.clone(), s.store_mods.clone())
             };
+            redraw_state();
             if let Some(dir) = game_dir {
                 let hwnd_raw = hwnd as isize;
                 std::thread::spawn(move || {
@@ -1642,75 +2637,355 @@ fn handle_ipc(hwnd: HWND, body: &str) {
             }
         }
         IpcAction::ModsRefresh => {
-            let mut s = state();
-            if let Some(dir) = s.game_dir.clone() {
-                s.installed_mods = scan_installed_mods(&dir, &s.store_mods);
-                redraw(&s);
+            let changed = {
+                let mut s = state();
+                if let Some(dir) = s.game_dir.clone() {
+                    s.installed_mods = scan_installed_mods(&dir, &s.store_mods);
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                redraw_state();
             }
         }
         IpcAction::ModToggle { name, enabled } => {
-            let mut s = state();
-            if let Some(dir) = s.game_dir.clone() {
-                let mods_dir = viper_patch::mods::dir(&dir);
-                let active = mods_dir.join(format!("{name}.dll"));
-                let disabled = mods_dir.join(format!("{name}.dll.disabled"));
-                let res = if enabled {
-                    std::fs::rename(&disabled, &active)
+            let changed = {
+                let mut s = state();
+                if let Some(dir) = s.game_dir.clone() {
+                    let mods_dir = viper_patch::mods::dir(&dir);
+                    let active = mods_dir.join(format!("{name}.dll"));
+                    let disabled = mods_dir.join(format!("{name}.dll.disabled"));
+                    let res = if enabled {
+                        std::fs::rename(&disabled, &active)
+                    } else {
+                        std::fs::rename(&active, &disabled)
+                    };
+                    if let Err(e) = res {
+                        let target = if enabled { &active } else { &disabled };
+                        s.toast = Some(viper_patch::fetch::format_io_error(
+                            &format!("Could not toggle {name} at"),
+                            target,
+                            &e,
+                        ));
+                    }
+                    s.installed_mods = scan_installed_mods(&dir, &s.store_mods);
+                    true
                 } else {
-                    std::fs::rename(&active, &disabled)
-                };
-                if let Err(e) = res {
-                    s.toast = Some(format!("Could not toggle {name}: {e}"));
+                    false
                 }
-                s.installed_mods = scan_installed_mods(&dir, &s.store_mods);
-                redraw(&s);
+            };
+            if changed {
+                redraw_state();
             }
         }
         IpcAction::ModUninstall { name } => {
-            let mut s = state();
-            if let Some(dir) = s.game_dir.clone() {
-                let mods_dir = viper_patch::mods::dir(&dir);
-                let dll_name = format!("{name}.dll");
-                let active = mods_dir.join(&dll_name);
-                let disabled = mods_dir.join(format!("{name}.dll.disabled"));
-                let ui_path = mods_dir.join(format!("{name}.ui.html"));
-                let _ = std::fs::remove_file(&active);
-                let _ = std::fs::remove_file(&disabled);
-                let _ = std::fs::remove_file(&ui_path);
-                let mut mp_state = MarketplaceState::load(&mods_dir);
-                mp_state.installed.retain(|_, r| !r.file.eq_ignore_ascii_case(&dll_name));
-                mp_state.save(&mods_dir);
-                if let Some(id) = s
-                    .store_mods
-                    .iter()
-                    .find(|m| m.file.eq_ignore_ascii_case(&dll_name))
-                    .map(|m| m.id.clone())
-                {
-                    let _ = viper_patch::store::remove(&dir, &id);
-                }
-                for m in &mut s.store_mods {
-                    if m.file.eq_ignore_ascii_case(&dll_name) {
-                        m.installed = None;
+            let changed = {
+                let mut s = state();
+                if let Some(dir) = s.game_dir.clone() {
+                    let mods_dir = viper_patch::mods::dir(&dir);
+                    let dll_name = format!("{name}.dll");
+                    let active = mods_dir.join(&dll_name);
+                    let disabled = mods_dir.join(format!("{name}.dll.disabled"));
+                    let ui_path = mods_dir.join(format!("{name}.ui.html"));
+                    let _ = std::fs::remove_file(&active);
+                    let _ = std::fs::remove_file(&disabled);
+                    let _ = std::fs::remove_file(&ui_path);
+                    let mut mp_state = MarketplaceState::load(&mods_dir);
+                    for r in mp_state.installed.values().filter(|r| r.file.eq_ignore_ascii_case(&dll_name)) {
+                        remove_mod_assets(&mods_dir, &r.assets);
                     }
+                    mp_state.installed.retain(|_, r| !r.file.eq_ignore_ascii_case(&dll_name));
+                    mp_state.save(&mods_dir);
+                    if let Some(id) = s
+                        .store_mods
+                        .iter()
+                        .find(|m| m.file.eq_ignore_ascii_case(&dll_name))
+                        .map(|m| m.id.clone())
+                    {
+                        let _ = viper_patch::store::remove(&dir, &id);
+                    }
+                    for m in &mut s.store_mods {
+                        if m.file.eq_ignore_ascii_case(&dll_name) {
+                            m.installed = None;
+                        }
+                    }
+                    s.toast = Some(format!("Uninstalled {}", default_display_name(&name)));
+                    s.installed_mods = scan_installed_mods(&dir, &s.store_mods);
+                    true
+                } else {
+                    false
                 }
-                s.toast = Some(format!("Uninstalled {}", default_display_name(&name)));
-                s.installed_mods = scan_installed_mods(&dir, &s.store_mods);
-                redraw(&s);
+            };
+            if changed {
+                redraw_state();
             }
         }
         IpcAction::ModSaveConfig { name, config } => {
-            let mut s = state();
-            if let Some(dir) = s.game_dir.clone() {
-                let mods_dir = viper_patch::mods::dir(&dir);
-                let _ = std::fs::create_dir_all(&mods_dir);
-                let path = mods_dir.join(format!("{name}.toml"));
-                match std::fs::write(&path, config.as_bytes()) {
-                    Ok(()) => s.toast = Some(format!("Saved mods/{name}.toml")),
-                    Err(e) => s.toast = Some(format!("Could not save config: {e}")),
+            let changed = {
+                let mut s = state();
+                if let Some(dir) = s.game_dir.clone() {
+                    let mods_dir = viper_patch::mods::dir(&dir);
+                    let _ = std::fs::create_dir_all(&mods_dir);
+                    let path = mods_dir.join(format!("{name}.toml"));
+                    match std::fs::write(&path, config.as_bytes()) {
+                        Ok(()) => s.toast = Some(format!("Saved mods/{name}.toml")),
+                        Err(e) => s.toast = Some(viper_patch::fetch::format_io_error("Could not save config", &path, &e)),
+                    }
+                    s.installed_mods = scan_installed_mods(&dir, &s.store_mods);
+                    true
+                } else {
+                    false
                 }
-                s.installed_mods = scan_installed_mods(&dir, &s.store_mods);
-                redraw(&s);
+            };
+            if changed {
+                redraw_state();
             }
+        }
+        IpcAction::ModSetKeybind { name, action, binding } => {
+            let changed = {
+                let mut s = state();
+                if let Some(dir) = s.game_dir.clone() {
+                    let mods_dir = viper_patch::mods::dir(&dir);
+                    match crate::keybinds::set_mod_key_binding(&mods_dir, &name, &action, &binding) {
+                        Ok(norm) => {
+                            let label = default_display_name(&name);
+                            if norm == "none" {
+                                s.toast = Some(format!("Unbound {label} ({action})"));
+                            } else {
+                                s.toast = Some(format!("Bound {label} ({action}) to {norm}"));
+                            }
+                        }
+                        Err(e) => s.toast = Some(e),
+                    }
+                    s.installed_mods = scan_installed_mods(&dir, &s.store_mods);
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                redraw_state();
+            }
+        }
+        IpcAction::ModResetKeybind { name, action } => {
+            let changed = {
+                let mut s = state();
+                if let Some(dir) = s.game_dir.clone() {
+                    let mods_dir = viper_patch::mods::dir(&dir);
+                    match crate::keybinds::reset_mod_key_binding(&mods_dir, &name, &action) {
+                        Ok(norm) => {
+                            let label = default_display_name(&name);
+                            if norm == "none" {
+                                s.toast = Some(format!("Reset {label} ({action}) to unbound"));
+                            } else {
+                                s.toast = Some(format!("Reset {label} ({action}) to {norm}"));
+                            }
+                        }
+                        Err(e) => s.toast = Some(e),
+                    }
+                    s.installed_mods = scan_installed_mods(&dir, &s.store_mods);
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                redraw_state();
+            }
+        }
+        IpcAction::AutoAssignKeybinds => {
+            let changed = {
+                let mut s = state();
+                if let Some(dir) = s.game_dir.clone() {
+                    let mods_dir = viper_patch::mods::dir(&dir);
+                    let assigned = crate::keybinds::ensure_auto_assigned_menu_keys(&mods_dir);
+                    if assigned.is_empty() {
+                        s.toast = Some("All enabled mods already have menu keys configured.".into());
+                    } else {
+                        let summary: Vec<String> = assigned
+                            .iter()
+                            .map(|(stem, k)| format!("{} -> {k}", default_display_name(stem)))
+                            .collect();
+                        s.toast = Some(format!("Auto-assigned: {}", summary.join(", ")));
+                    }
+                    s.installed_mods = scan_installed_mods(&dir, &s.store_mods);
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                redraw_state();
+            }
+        }
+        IpcAction::ModListFiles { req_id, subdir } => {
+            let game_dir = state().game_dir.clone();
+            let hwnd_raw = hwnd as isize;
+            std::thread::spawn(move || {
+                let res: Result<Vec<String>, String> = (|| {
+                    let dir = game_dir.ok_or_else(|| "game directory not set".to_string())?;
+                    let mods_dir = viper_patch::mods::dir(&dir);
+                    let target = safe_mods_subpath(&mods_dir, &subdir)
+                        .ok_or_else(|| "invalid path".to_string())?;
+                    let mut names = Vec::new();
+                    if let Ok(entries) = std::fs::read_dir(&target) {
+                        for e in entries.flatten() {
+                            if e.path().is_file() {
+                                names.push(e.file_name().to_string_lossy().into_owned());
+                            }
+                        }
+                    }
+                    names.sort();
+                    Ok(names)
+                })();
+                let (ok, payload_json) = match res {
+                    Ok(v) => (true, serde_json::to_string(&v).unwrap_or_else(|_| "[]".into())),
+                    Err(e) => (false, serde_json::to_string(&e).unwrap_or_else(|_| "\"error\"".into())),
+                };
+                post_msg(hwnd_raw as HWND, Msg::ModReply { req_id, ok, payload_json });
+            });
+        }
+        IpcAction::ModReadFile { req_id, path } => {
+            let game_dir = state().game_dir.clone();
+            let hwnd_raw = hwnd as isize;
+            std::thread::spawn(move || {
+                const MAX_READ: u64 = 24 * 1024 * 1024;
+                let res: Result<String, String> = (|| {
+                    let dir = game_dir.ok_or_else(|| "game directory not set".to_string())?;
+                    let mods_dir = viper_patch::mods::dir(&dir);
+                    let target = safe_mods_subpath(&mods_dir, &path)
+                        .ok_or_else(|| "invalid path".to_string())?;
+                    let meta = std::fs::metadata(&target).map_err(|e| e.to_string())?;
+                    if !meta.is_file() || meta.len() > MAX_READ {
+                        return Err("file missing or too large".into());
+                    }
+                    let bytes = std::fs::read(&target).map_err(|e| e.to_string())?;
+                    Ok(base64_encode(&bytes))
+                })();
+                let (ok, payload_json) = match res {
+                    Ok(b64) => (true, serde_json::to_string(&b64).unwrap_or_else(|_| "\"\"".into())),
+                    Err(e) => (false, serde_json::to_string(&e).unwrap_or_else(|_| "\"error\"".into())),
+                };
+                post_msg(hwnd_raw as HWND, Msg::ModReply { req_id, ok, payload_json });
+            });
+        }
+        IpcAction::ModImportFile { req_id, subdir } => {
+            let game_dir = state().game_dir.clone();
+            let hwnd_raw = hwnd as isize;
+            std::thread::spawn(move || {
+                let res: Result<Option<String>, String> = (|| {
+                    let dir = game_dir.ok_or_else(|| "game directory not set".to_string())?;
+                    let mods_dir = viper_patch::mods::dir(&dir);
+                    let dest_dir = safe_mods_subpath(&mods_dir, &subdir)
+                        .ok_or_else(|| "invalid path".to_string())?;
+                    let Some(src) = pick_native_file(
+                        "VIper: import 3D model (.glb)",
+                        "glTF Binary (*.glb)\0*.glb\0All files (*.*)\0*.*\0\0",
+                        "glb",
+                    ) else {
+                        return Ok(None);
+                    };
+                    let fname = src
+                        .file_name()
+                        .ok_or_else(|| "invalid file name".to_string())?
+                        .to_string_lossy()
+                        .into_owned();
+                    let _ = std::fs::create_dir_all(&dest_dir);
+                    let dest_file = dest_dir.join(&fname);
+                    std::fs::copy(&src, &dest_file)
+                        .map_err(|e| viper_patch::fetch::format_io_error("cannot write", &dest_file, &e))?;
+                    Ok(Some(fname))
+                })();
+                let (ok, payload_json) = match res {
+                    Ok(v) => (true, serde_json::to_string(&v).unwrap_or_else(|_| "null".into())),
+                    Err(e) => (false, serde_json::to_string(&e).unwrap_or_else(|_| "\"error\"".into())),
+                };
+                post_msg(hwnd_raw as HWND, Msg::ModReply { req_id, ok, payload_json });
+            });
+        }
+        IpcAction::DevRefresh => {
+            let token = {
+                let mut s = state();
+                let t = s.dev_token.clone();
+                s.dev_loading = t.is_some();
+                t
+            };
+            redraw_state();
+            if let Some(t) = token {
+                spawn_dev_refresh(hwnd, t);
+            }
+        }
+        IpcAction::DevSignIn { token } => {
+            let token = token.trim().to_string();
+            match crate::dev_account::save_token(&token) {
+                Ok(()) => {
+                    {
+                        let mut s = state();
+                        s.dev_token = Some(token.clone());
+                        s.dev_account = None;
+                        s.dev_error = None;
+                        s.dev_loading = true;
+                    }
+                    redraw_state();
+                    spawn_dev_refresh(hwnd, token);
+                }
+                Err(e) => {
+                    state().dev_error = Some(e);
+                    redraw_state();
+                }
+            }
+        }
+        IpcAction::DevSignOut => {
+            crate::dev_account::clear_token();
+            {
+                let mut s = state();
+                s.dev_token = None;
+                s.dev_account = None;
+                s.dev_error = None;
+                s.dev_token_shown = false;
+                s.toast = Some("Signed out. Paste your developer token to sign in again.".into());
+            }
+            redraw_state();
+        }
+        IpcAction::DevShowToken { show } => {
+            state().dev_token_shown = show;
+            redraw_state();
+        }
+        IpcAction::DevEdit { id, name, description, author_name, source, license, thumbnail_path } => {
+            spawn_dev_action(hwnd, move |token| {
+                use crate::dev_account::Field;
+                let mut form = vec![
+                    Field::Text("name", name.trim().into()),
+                    Field::Text("description", description.trim().into()),
+                    Field::Text("source", source.trim().into()),
+                    Field::Text("license", license.trim().into()),
+                ];
+                if !author_name.trim().is_empty() {
+                    form.push(Field::Text("authorName", author_name.trim().into()));
+                }
+                if !thumbnail_path.trim().is_empty() {
+                    form.push(Field::File("thumbnail", PathBuf::from(thumbnail_path.trim())));
+                }
+                let url = format!("{}/mods/{}", crate::dev_account::API, crate::dev_account::url_component(&id));
+                crate::dev_account::call("POST", &url, token, &form)?;
+                Ok(format!("Saved {}: live on the marketplace now.", name.trim()))
+            });
+        }
+        IpcAction::DevWithdraw { id } => {
+            spawn_dev_action(hwnd, move |token| {
+                let url = format!("{}/suggestions/{}", crate::dev_account::API, crate::dev_account::url_component(&id));
+                crate::dev_account::call("DELETE", &url, token, &[])?;
+                Ok("Upload withdrawn.".into())
+            });
+        }
+        IpcAction::DevDismissRejected { id } => {
+            spawn_dev_action(hwnd, move |token| {
+                let url = format!("{}/rejected/{}", crate::dev_account::API, crate::dev_account::url_component(&id));
+                crate::dev_account::call("DELETE", &url, token, &[])?;
+                Ok("Rejection notice dismissed.".into())
+            });
         }
         IpcAction::SubmitSuggestion {
             name,
@@ -1726,14 +3001,16 @@ fn handle_ipc(hwnd: HWND, body: &str) {
             dll_path,
             ui_path,
             thumbnail_path,
+            updates_mod_id,
         } => {
-            {
+            let dev_token = {
                 let mut s = state();
                 s.suggestion_submitting = true;
                 s.suggestion_result = None;
                 s.suggestion_error = None;
-                redraw(&s);
-            }
+                s.dev_token.clone()
+            };
+            redraw_state();
             let hwnd_raw = hwnd as isize;
             std::thread::spawn(move || {
                 let res = (|| -> Result<String, String> {
@@ -1755,63 +3032,33 @@ fn handle_ipc(hwnd: HWND, body: &str) {
                         socials.insert("website", author_website.trim());
                     }
                     let socials_json = serde_json::to_string(&socials).unwrap_or_else(|_| "{}".into());
-                    let mut cmd = std::process::Command::new("curl");
-                    #[cfg(windows)]
-                    cmd.arg("--ssl-revoke-best-effort");
-                    cmd.args(["-sS", "-X", "POST", SUGGESTIONS_URL])
-                        .args(["-F", &format!("name={}", name.trim())])
-                        .args(["-F", &format!("version={}", version.trim())])
-                        .args(["-F", &format!("description={}", description.trim())])
-                        .args(["-F", &format!("authorName={}", author_name.trim())])
-                        .args(["-F", &format!("authorSocials={socials_json}")])
-                        .args(["-F", &format!("dll=@{}", dll.display())]);
-                    if !video_url.trim().is_empty() {
-                        cmd.args(["-F", &format!("videoUrl={}", video_url.trim())]);
-                    }
-                    if !source.trim().is_empty() {
-                        cmd.args(["-F", &format!("source={}", source.trim())]);
-                    }
-                    if !ui_path.trim().is_empty() {
-                        let p = PathBuf::from(ui_path.trim());
-                        if !p.is_file() {
-                            return Err(format!("UI HTML file not found: {}", p.display()));
+                    use crate::dev_account::Field;
+                    let mut form = vec![
+                        Field::Text("name", name.trim().into()),
+                        Field::Text("version", version.trim().into()),
+                        Field::Text("description", description.trim().into()),
+                        Field::Text("authorName", author_name.trim().into()),
+                        Field::Text("authorSocials", socials_json),
+                        Field::File("dll", dll),
+                    ];
+                    for (k, v) in [("videoUrl", &video_url), ("source", &source), ("updatesModId", &updates_mod_id)] {
+                        if !v.trim().is_empty() {
+                            form.push(Field::Text(k, v.trim().into()));
                         }
-                        cmd.args(["-F", &format!("ui=@{}", p.display())]);
                     }
-                    if !thumbnail_path.trim().is_empty() {
-                        let p = PathBuf::from(thumbnail_path.trim());
-                        if !p.is_file() {
-                            return Err(format!("Thumbnail file not found: {}", p.display()));
+                    for (k, v) in [("ui", &ui_path), ("thumbnail", &thumbnail_path)] {
+                        if !v.trim().is_empty() {
+                            form.push(Field::File(k, PathBuf::from(v.trim())));
                         }
-                        cmd.args(["-F", &format!("thumbnail=@{}", p.display())]);
                     }
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::process::CommandExt;
-                        cmd.creation_flags(0x0800_0000);
+                    // Without a token the server creates a developer account and returns its token.
+                    let v = crate::dev_account::call("POST", SUGGESTIONS_URL, dev_token.as_deref().unwrap_or(""), &form)
+                        .map_err(|e| format!("Upload failed: {e}"))?;
+                    if let Some(token) = v.get("devToken").and_then(|t| t.as_str()) {
+                        crate::dev_account::save_token(token)?;
                     }
-                    let out = cmd.output().map_err(|e| format!("failed to run curl: {e}"))?;
-                    let body = String::from_utf8_lossy(&out.stdout).into_owned();
-                    if !out.status.success() {
-                        return Err(format!("upload failed: {}", String::from_utf8_lossy(&out.stderr)));
-                    }
-                    let v: serde_json::Value = serde_json::from_str(&body)
-                        .map_err(|_| format!("unexpected server response: {body}"))?;
-                    if v.get("ok").and_then(|b| b.as_bool()) == Some(true) {
-                        let id = v
-                            .get("suggestion")
-                            .and_then(|s| s.get("id"))
-                            .and_then(|s| s.as_str())
-                            .unwrap_or("submitted");
-                        Ok(format!("Submitted `{}` under Suggestion tag (id: {id})", name.trim()))
-                    } else {
-                        let err = v
-                            .get("message")
-                            .or_else(|| v.get("error"))
-                            .and_then(|s| s.as_str())
-                            .unwrap_or("unknown error");
-                        Err(format!("Server rejected submission: {err}"))
-                    }
+                    let what = if updates_mod_id.trim().is_empty() { "new mod" } else { "new version" };
+                    Ok(format!("Uploaded {} ({what}). It shows in My Mods and goes live once reviewed.", name.trim()))
                 })();
                 post_msg(hwnd_raw as HWND, Msg::SuggestionDone(res));
             });
@@ -1825,7 +3072,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
     }
     match msg {
         WM_GETMINMAXINFO => {
-            let dpi = state().dpi;
+            let dpi = WINDOW_DPI.load(Ordering::Relaxed);
             let px = |v: i32| v * dpi / 96;
             let info = unsafe { &mut *(l as *mut MINMAXINFO) };
             info.ptMinTrackSize.x = px(820);
@@ -1843,6 +3090,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     if let Some(wv) = slot.borrow().as_ref() {
                         if let (Ok(t), Ok(p)) = (serde_json::to_string(&target), serde_json::to_string(&path)) {
                             let script = format!("window.__viperFilePicked&&window.__viperFilePicked({t},{p});");
+                            let _ = wv.evaluate_script(&script);
+                        }
+                    }
+                });
+                return 0;
+            }
+            if let Msg::ModReply { req_id, ok, payload_json } = m {
+                WEBVIEW.with(|slot| {
+                    if let Some(wv) = slot.borrow().as_ref() {
+                        if let Ok(id_js) = serde_json::to_string(&req_id) {
+                            let script = format!(
+                                "window.__viperModReply&&window.__viperModReply({id_js},{ok},{payload_json});"
+                            );
                             let _ = wv.evaluate_script(&script);
                         }
                     }
@@ -1869,6 +3129,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     s.status_text = t;
                 }
                 Msg::Choose(text, reply) => {
+                    for (_, st) in s.steps.iter_mut() {
+                        if *st == State::Now {
+                            *st = State::Done;
+                        }
+                    }
                     s.status_text = text;
                     s.choosing = Some(reply);
                 }
@@ -1898,6 +3163,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                                 s.mods_dir = Some(viper_patch::mods::dir(&dir));
                                 s.game_dir = Some(dir.clone());
                                 s.installed_mods = scan_installed_mods(&dir, &s.store_mods);
+                                refresh_saves_in_state(&mut s);
+                                for (j, (_, st)) in s.steps.iter_mut().enumerate() {
+                                    if j <= 1 && *st != State::Skipped {
+                                        *st = State::Done;
+                                    }
+                                }
                                 s.status_text = format!(
                                     "Ready: {}",
                                     abs.file_name().unwrap_or_default().to_string_lossy()
@@ -1921,6 +3192,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     s.installed_mods = scan_installed_mods(&dir, &s.store_mods);
                     s.mods_dir = Some(viper_patch::mods::dir(&dir));
                     s.game_dir = Some(dir.clone());
+                    refresh_saves_in_state(&mut s);
                     if s.store_mods.is_empty() && !s.store_loading {
                         s.store_loading = true;
                         spawn_store_refresh(hwnd, Some(dir));
@@ -1936,14 +3208,97 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 Msg::UpdateAvailable(offer) => {
                     s.update_available = offer;
                 }
-                Msg::Runtimes(selected, saved, dir) => {
+                Msg::Runtimes(selected, saved, dir, recommendation) => {
+                    s.default_victory_version = crate::emulator::installed_version(&dir);
+                    s.runtime_versions = detect_runtime_versions(&saved);
+                    for &rt in &crate::runtime::ManagedRuntime::ALL {
+                        if let Some(v) = crate::emulator::installed_version_for(&dir, rt) {
+                            s.managed_versions.insert(rt, v);
+                        } else {
+                            s.managed_versions.remove(&rt);
+                        }
+                        if !s.managed_releases.contains_key(&rt) {
+                            let cached = crate::emulator::cached_releases_for(&dir, rt);
+                            if !cached.is_empty() {
+                                if rt == crate::runtime::ManagedRuntime::VictoryNvidia {
+                                    s.victory_releases = cached.clone();
+                                }
+                                s.managed_releases.insert(rt, cached);
+                            }
+                        }
+                    }
+                    let active_rt = crate::runtime::RuntimeSelection::parse(selected.as_deref())
+                        .resolve_managed(recommendation.runtime)
+                        .map(|(rt, _)| rt)
+                        .unwrap_or(recommendation.runtime);
+                    if s.managed_releases_fetched.insert(active_rt) {
+                        let hwnd_raw = hwnd as isize;
+                        let fetch_dir = dir.clone();
+                        std::thread::spawn(move || {
+                            let releases = crate::emulator::fetch_releases_for(&fetch_dir, active_rt);
+                            post_msg(
+                                hwnd_raw as HWND,
+                                Msg::RuntimeReleasesLoaded(active_rt, releases),
+                            );
+                        });
+                    }
+                    s.runtime_recommendation = Some(recommendation);
                     s.program_dir = Some(dir);
                     s.selected_runtime = selected;
                     s.runtimes = saved;
+                    refresh_saves_in_state(&mut s);
+                }
+                Msg::RuntimeReleasesLoaded(rt, releases) => {
+                    if !releases.is_empty() {
+                        if rt == crate::runtime::ManagedRuntime::VictoryNvidia {
+                            s.victory_releases = releases.clone();
+                        }
+                        s.managed_releases.insert(rt, releases);
+                    }
                 }
                 Msg::Beta(enabled, dir) => {
                     s.program_dir = Some(dir);
                     s.beta_enabled = enabled;
+                }
+                Msg::ShowConsole(enabled) => {
+                    s.show_console = enabled;
+                }
+                Msg::OfflineMode(enabled) => {
+                    s.offline_mode = enabled;
+                }
+                Msg::Performance {
+                    enabled,
+                    preload_jobs,
+                    ram_gb,
+                    vram_gb,
+                    recommended,
+                    recommended_jobs,
+                } => {
+                    s.performance_mode = enabled;
+                    s.preload_jobs = preload_jobs;
+                    s.ram_gb = ram_gb;
+                    s.vram_gb = vram_gb;
+                    s.perf_recommended = recommended;
+                    s.perf_recommended_jobs = recommended_jobs;
+                    s.has_settings_backup =
+                        victory_settings_backup_path().is_some_and(|p| p.is_file());
+                }
+                Msg::CustomRuntime { env_vars, launch_args } => {
+                    s.custom_env_vars = env_vars;
+                    s.custom_launch_args = launch_args;
+                }
+                Msg::ShareSaves(enabled) => {
+                    s.share_saves = enabled;
+                    refresh_saves_in_state(&mut s);
+                }
+                Msg::SavesScanned { active_path, sources } => {
+                    s.active_saves_path = active_path;
+                    s.detected_saves = sources;
+                }
+                Msg::ImportSavesDone { toast, active_path, sources } => {
+                    s.active_saves_path = active_path;
+                    s.detected_saves = sources;
+                    s.toast = Some(toast);
                 }
                 Msg::StoreLoaded(res) => {
                     s.store_loading = false;
@@ -1968,7 +3323,46 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                         spawn_store_refresh(hwnd, Some(dir));
                     }
                 }
+                Msg::ClearShadersDone(toast) | Msg::BakeShadersDone(toast) => {
+                    s.toast = Some(toast);
+                }
+                Msg::DevLoaded(res) => {
+                    s.dev_loading = false;
+                    match res {
+                        Ok(v) => {
+                            s.dev_account = Some(v);
+                            s.dev_error = None;
+                        }
+                        Err(e) => s.dev_error = Some(e),
+                    }
+                }
+                Msg::DevActionDone(res) => {
+                    s.dev_busy = false;
+                    match res {
+                        Ok(msg) => s.toast = Some(msg),
+                        Err(e) => {
+                            s.dev_error = Some(e.clone());
+                            s.toast = Some(e);
+                        }
+                    }
+                    if let Some(t) = s.dev_token.clone() {
+                        s.dev_loading = true;
+                        spawn_dev_refresh(hwnd, t);
+                    }
+                    if let Some(dir) = s.game_dir.clone() {
+                        s.store_loading = true;
+                        spawn_store_refresh(hwnd, Some(dir));
+                    }
+                }
                 Msg::SuggestionDone(res) => {
+                    // A first upload saved a new developer token: My Mods is signed in from now on.
+                    if s.dev_token.is_none() {
+                        s.dev_token = crate::dev_account::load_token();
+                    }
+                    if let Some(t) = s.dev_token.clone() {
+                        s.dev_loading = true;
+                        spawn_dev_refresh(hwnd, t);
+                    }
                     s.suggestion_submitting = false;
                     match res {
                         Ok(msg) => {
@@ -2026,15 +3420,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                             *st = State::Failed;
                         }
                     }
+                    drop(s);
                     unsafe {
                         KillTimer(hwnd, TIMER_GAME_WINDOW);
                         ShowWindow(hwnd, SW_SHOW);
                         SetForegroundWindow(hwnd);
                     }
+                    redraw_state();
+                    return 0;
                 }
-                Msg::FilePicked { .. } | Msg::Ipc(_) => unreachable!(),
+                Msg::FilePicked { .. } | Msg::ModReply { .. } | Msg::Ipc(_) => unreachable!(),
             }
-            redraw(&s);
+            drop(s);
+            redraw_state();
             0
         }
         WM_SIZE => {
@@ -2087,18 +3485,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         WM_COMMAND => {
             match w & 0xFFFF {
                 id @ (ID_PLAY | ID_NO_MODS) => {
-                    let mut s = state();
-                    let choice = if id == ID_NO_MODS {
-                        Choice::WithoutMods
-                    } else if s.update_available.is_some() {
-                        Choice::UpdateAndPlay
-                    } else {
-                        Choice::Play
-                    };
-                    if let Some(tx) = s.choosing.take() {
-                        let _ = tx.send(choice);
+                    {
+                        let mut s = state();
+                        let choice = if id == ID_NO_MODS {
+                            Choice::WithoutMods
+                        } else if s.update_available.is_some() {
+                            Choice::UpdateAndPlay
+                        } else {
+                            Choice::Play
+                        };
+                        if let Some(tx) = s.choosing.take() {
+                            let _ = tx.send(choice);
+                        }
                     }
-                    redraw(&s);
+                    redraw_state();
                 }
                 ID_MODS_FOLDER => {
                     if let Some(dir) = state().mods_dir.clone() {
@@ -2142,7 +3542,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             PAINT_BG.load(Ordering::Relaxed) as LRESULT
         }
         WM_CLOSE => {
-            if state().failed {
+            if PAINT_FAILED.load(Ordering::Relaxed) {
                 unsafe { DestroyWindow(hwnd) };
             } else {
                 std::process::exit(1);
@@ -2211,4 +3611,191 @@ pub fn log_to_file() -> PathBuf {
 pub fn attach_console() {
     use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
+
+fn resolve_active_shader_exe(s: &Shared) -> Option<PathBuf> {
+    let rec = s
+        .runtime_recommendation
+        .as_ref()
+        .map(|r| r.runtime)
+        .unwrap_or(crate::runtime::ManagedRuntime::Darner);
+    match crate::runtime::RuntimeSelection::parse(s.selected_runtime.as_deref()) {
+        crate::runtime::RuntimeSelection::Saved(id) => {
+            s.runtimes.iter().find(|r| r.id == id).and_then(|r| match &r.kind {
+                RuntimeKind::Victory { path } => Some(PathBuf::from(path)),
+                _ => None,
+            })
+        }
+        other => {
+            let (rt, _) = other.resolve_managed(rec)?;
+            s.program_dir.as_deref().map(|dir| rt.exe_path(dir))
+        }
+    }
+}
+
+/// Clears VIctory's compiled shader and pipeline cache while preserving saves, settings, logs,
+/// and `known-pipelines.bin`. Uses `victory.exe clear-shaders` when available, with a safe
+/// filesystem fallback for `%LOCALAPPDATA%\victory\cache`.
+fn bake_victory_shaders(
+    program_dir: Option<&Path>,
+    selected_victory: Option<&Path>,
+    game_dir: Option<&Path>,
+    preload_jobs: Option<u32>,
+) -> String {
+    use std::os::windows::process::CommandExt;
+    let Some(game_dir) = game_dir.filter(|p| p.is_dir()) else {
+        return "Select your GTA VI game folder first before baking shaders.".into();
+    };
+    let candidate = selected_victory
+        .filter(|p| p.is_file())
+        .map(PathBuf::from)
+        .or_else(|| {
+            program_dir
+                .map(|d| d.join(crate::emulator::EXE_NAME))
+                .filter(|p| p.is_file())
+        });
+    let Some(exe) = candidate else {
+        return "VIctory runtime not found yet — click Play once to download it.".into();
+    };
+
+    let target = {
+        let xsx = game_dir.join("game_xsx.exe");
+        if xsx.is_file() { xsx } else { game_dir.to_path_buf() }
+    };
+    let exe_str = exe.to_string_lossy().replace('"', "");
+    let target_str = target.to_string_lossy().replace('"', "");
+    let cmdline = format!(
+        "\"\"{exe_str}\" preload \"{target_str}\" >CON 2>&1 & echo. & echo Shader baking finished. Press any key to close... & pause >nul <CON\""
+    );
+    let mut cmd = std::process::Command::new("cmd.exe");
+    cmd.raw_arg("/C")
+        .raw_arg(&cmdline)
+        .current_dir(game_dir)
+        .creation_flags(0x0000_0010); // CREATE_NEW_CONSOLE
+    if let Some(jobs) = preload_jobs.filter(|&j| j > 0) {
+        cmd.env("VICTORY_PRELOAD_JOBS", jobs.to_string());
+    }
+    match cmd.spawn() {
+        Ok(_) => "Shader Baker opened in a console window.".into(),
+        Err(e) => format!("Could not start Shader Baker: {e}"),
+    }
+}
+
+fn clear_victory_shaders(program_dir: Option<&Path>, selected_victory: Option<&Path>) -> String {
+    use std::os::windows::process::CommandExt;
+    let candidate = selected_victory
+        .filter(|p| p.is_file())
+        .map(PathBuf::from)
+        .or_else(|| {
+            program_dir
+                .map(|d| d.join(crate::emulator::EXE_NAME))
+                .filter(|p| p.is_file())
+        });
+
+    if let Some(exe) = candidate {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("clear-shaders")
+            .stdin(std::process::Stdio::null())
+            .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(line) = text.lines().rev().find(|l| !l.trim().is_empty()) {
+                    return format!("Shader cache cleared: {}", line.trim());
+                }
+                return "Shader cache cleared (saves and settings kept).".into();
+            }
+        }
+    }
+
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+        return "Could not locate %LOCALAPPDATA%\\victory\\cache.".into();
+    };
+    let cache = PathBuf::from(local).join("victory").join("cache");
+    if !cache.is_dir() {
+        return "Shader cache is already empty.".into();
+    }
+
+    let mut freed: u64 = 0;
+    let mut removed: u64 = 0;
+    let shaders_dir = cache.join("shaders");
+    if shaders_dir.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&shaders_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if let Ok(meta) = entry.metadata() {
+                    if meta.is_file() {
+                        if std::fs::remove_file(&p).is_ok() {
+                            freed += meta.len();
+                            removed += 1;
+                        }
+                    } else if meta.is_dir() && std::fs::remove_dir_all(&p).is_ok() {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+    }
+    let pipelines_dir = cache.join("pipelines");
+    if pipelines_dir.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&pipelines_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_lc = name.to_string_lossy().to_ascii_lowercase();
+                if name_lc.starts_with("known-pipelines") {
+                    continue;
+                }
+                let p = entry.path();
+                if let Ok(meta) = entry.metadata() {
+                    if meta.is_file() && std::fs::remove_file(&p).is_ok() {
+                        freed += meta.len();
+                        removed += 1;
+                    } else if meta.is_dir() && std::fs::remove_dir_all(&p).is_ok() {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+    }
+    if removed == 0 {
+        "Shader cache is already empty.".into()
+    } else {
+        let mb = freed as f64 / (1024.0 * 1024.0);
+        format!("Shader cache cleared ({mb:.1} MB freed; saves and settings kept).")
+    }
+}
+
+fn victory_settings_path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|b| PathBuf::from(b).join("victory").join("victory-settings.txt"))
+}
+
+fn victory_settings_backup_path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|b| PathBuf::from(b).join("victory").join("victory-settings.viper-backup.txt"))
+}
+
+fn backup_victory_settings() -> bool {
+    let (Some(src), Some(dst)) = (victory_settings_path(), victory_settings_backup_path()) else {
+        return false;
+    };
+    if !src.is_file() || dst.is_file() {
+        return false;
+    }
+    std::fs::copy(&src, &dst).is_ok()
+}
+
+fn restore_victory_settings() -> bool {
+    let (Some(dst), Some(src)) = (victory_settings_path(), victory_settings_backup_path()) else {
+        return false;
+    };
+    if !src.is_file() {
+        return false;
+    }
+    if std::fs::copy(&src, &dst).is_ok() {
+        let _ = std::fs::remove_file(&src);
+        true
+    } else {
+        false
+    }
 }

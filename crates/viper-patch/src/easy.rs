@@ -119,7 +119,7 @@ pub fn ensure_patched(game: &Path) -> Result<PathBuf, String> {
     }
     // Write beside it, then replace, so a failed write never leaves half a game.
     let tmp = out.with_extension("viper.tmp");
-    std::fs::write(&tmp, &bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &out).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    std::fs::write(&tmp, &bytes).map_err(|e| crate::fetch::format_io_error("cannot write", &tmp, &e))?;
+    std::fs::rename(&tmp, &out).map_err(|e| crate::fetch::format_io_error("cannot write", &out, &e))?;
     Ok(out)
 }

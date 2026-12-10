@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import viperLogo from "./assets/viper-logo.jpg";
+import { DownloadIcon, MyMods, type DevAccount } from "./MyMods";
+import { KeyBindings, isDefaultTrainer, parseKeysSection } from "./KeyBindings";
+import { Changelog } from "./Changelog";
 
 export type StepState = "todo" | "now" | "waiting" | "done" | "skipped" | "failed";
-export type TabId = "play" | "marketplace" | "installed" | "create" | "upload";
+export type TabId = "play" | "marketplace" | "installed" | "keybinds" | "changelog" | "mymods" | "create" | "upload";
 
-const REPO_URL = "https://github.com/viper-community/viper";
+const REPO_URL = "https://gitlab.com/viper-mods-group/viper";
 const DISCORD_URL = "https://discord.gg/4hbkVNgXy";
 const SITE_URL = "https://viper-mods.com";
 const MODS_SITE_URL = "https://bit.ly/viper-mods";
@@ -40,8 +43,12 @@ export interface StoreModItem {
   source: string;
   license: string;
   minViperVersion?: string | null;
+  downloads?: number;
   installed: string | null;
   compatible: boolean;
+  status?: string | null;
+  maintenanceNotes?: string | null;
+  warning?: string | null;
 }
 
 export interface InstalledModItem {
@@ -63,12 +70,62 @@ export interface RuntimeItem {
   name: string;
   kind: "victory" | "custom";
   value: string;
+  version?: string | null;
 }
+
+export interface VictoryRelease {
+  tag: string;
+  publishedAt: string;
+}
+
+const VICTORY_RELEASE_PREFIX = "victory-release:";
 
 export interface UpdateAvailable {
   version: string;
   notes: string;
 }
+
+export type ManagedRuntimeId =
+  | "darner"
+  | "larp"
+  | "larp-amd"
+  | "victory-nvidia"
+  | "revictory"
+  | "victory-xmem"
+  | "foxhound";
+
+export interface ManagedRuntimeInfo {
+  id: ManagedRuntimeId;
+  name: string;
+  description: string;
+  legacy?: boolean;
+  experimental?: boolean;
+  installedVersion?: string | null;
+  releases: VictoryRelease[];
+  supportsShaderTools: boolean;
+}
+
+export interface RuntimeRecommendation {
+  runtime: ManagedRuntimeId;
+  reason: string;
+  hint?: string | null;
+  confidence: "high" | "fallback";
+  detectedGpu?: string | null;
+  detectedVendor?: string | null;
+  detectedVramGb?: number | null;
+  isWineOrProton: boolean;
+}
+
+export interface DetectedSaveSource {
+  label: string;
+  path: string;
+  fileCount: number;
+  totalBytes: number;
+  modifiedEpoch: number;
+  isActive: boolean;
+}
+
+const MANAGED_RUNTIME_PREFIX = "managed:";
 
 export interface LauncherState {
   version: string;
@@ -80,9 +137,27 @@ export interface LauncherState {
   failed: boolean;
   updateAvailable: UpdateAvailable | null;
   selectedRuntime: string | null;
+  defaultVictoryVersion?: string | null;
+  victoryReleases?: VictoryRelease[];
+  managedRuntimes?: ManagedRuntimeInfo[];
+  runtimeRecommendation?: RuntimeRecommendation | null;
   runtimes: RuntimeItem[];
   betaEnabled: boolean;
   betaVisible: boolean;
+  showConsole?: boolean;
+  offlineMode?: boolean;
+  performanceMode?: boolean;
+  preloadJobs?: number;
+  ramGb?: number | null;
+  vramGb?: number | null;
+  perfRecommended?: boolean;
+  perfRecommendedJobs?: number;
+  hasSettingsBackup?: boolean;
+  customEnvVars?: string;
+  customLaunchArgs?: string;
+  shareSaves?: boolean;
+  activeSavesPath?: string | null;
+  detectedSaves?: DetectedSaveSource[];
   switchOffer: SwitchOffer | null;
   gameDir: string | null;
   storeMods: StoreModItem[];
@@ -93,6 +168,12 @@ export interface LauncherState {
   suggestionSubmitting?: boolean;
   suggestionResult?: string | null;
   suggestionError?: string | null;
+  devSignedIn?: boolean;
+  devLoading?: boolean;
+  devBusy?: boolean;
+  devError?: string | null;
+  devAccount?: DevAccount | null;
+  devTokenShown?: string | null;
   toast: string | null;
 }
 
@@ -140,7 +221,7 @@ const DEMO_CUSTOM_UI = `<!doctype html>
 </body>
 </html>`;
 
-const DEMO_STATE: LauncherState = {
+export const DEMO_STATE: LauncherState = {
   version: "0.2.0",
   steps: [
     { name: "Checking for updates", state: "done" },
@@ -159,9 +240,122 @@ const DEMO_STATE: LauncherState = {
     notes: "Launcher UI refresh, custom VIctory runtimes, and performance fixes.",
   },
   selectedRuntime: null,
+  defaultVictoryVersion: "v2026.11.28.03",
+  victoryReleases: [
+    { tag: "v2026.11.29.04", publishedAt: "2026-11-29" },
+    { tag: "v2026.11.28.03", publishedAt: "2026-11-28" },
+  ],
+  managedRuntimes: [
+    {
+      id: "darner",
+      name: "Darner",
+      description: "Best for NVIDIA RTX GPUs (supersedes VIctory-NVIDIA)",
+      legacy: false,
+      installedVersion: "v2026.12.01.02",
+      releases: [{ tag: "v2026.12.01.02", publishedAt: "2026-12-03" }],
+      supportsShaderTools: true,
+    },
+    {
+      id: "larp",
+      name: "LARP",
+      description: "Community enhanced fork with DLSS, FSR, DualSense & F10 menu",
+      legacy: false,
+      installedVersion: null,
+      releases: [{ tag: "v1.2.3", publishedAt: "2026-12-07" }],
+      supportsShaderTools: false,
+    },
+    {
+      id: "larp-amd",
+      name: "LARP (AMD)",
+      description: "AMD Radeon fork with RX 6000/9000 crash fixes, FSR & XeSS FG",
+      legacy: false,
+      installedVersion: null,
+      releases: [{ tag: "v2026.12.06-amd-4.5.1", publishedAt: "2026-12-06" }],
+      supportsShaderTools: false,
+    },
+    {
+      id: "revictory",
+      name: "ReVIctory (AMD)",
+      description: "Best for AMD Radeon GPUs (native Wave64 & FSR)",
+      legacy: false,
+      installedVersion: null,
+      releases: [{ tag: "v0.2.0", publishedAt: "2026-12-03" }],
+      supportsShaderTools: true,
+    },
+    {
+      id: "foxhound",
+      name: "FoxHound",
+      description: "Alternative runtime with automatic profile.toml adaptation",
+      legacy: false,
+      experimental: false,
+      installedVersion: null,
+      releases: [{ tag: "v0.8.3", publishedAt: "2026-12-02" }],
+      supportsShaderTools: false,
+    },
+    {
+      id: "victory-xmem",
+      name: "VIctory-xmem",
+      description: "Experimental AMD unified-memory build (best on Linux + RADV)",
+      legacy: false,
+      experimental: true,
+      installedVersion: null,
+      releases: [{ tag: "v0.1.0-exp", publishedAt: "2026-12-01" }],
+      supportsShaderTools: true,
+    },
+    {
+      id: "victory-nvidia",
+      name: "VIctory-NVIDIA (Legacy)",
+      description: "Legacy NVIDIA runtime (superseded by Darner)",
+      legacy: true,
+      installedVersion: "v2026.12.01.01-test",
+      releases: [{ tag: "v2026.12.01.01-test", publishedAt: "2026-12-01" }],
+      supportsShaderTools: true,
+    },
+  ],
+  runtimeRecommendation: {
+    runtime: "darner",
+    reason: "NVIDIA GeForce RTX 4070 detected — Darner supersedes VIctory-NVIDIA with RTX & DLSS tuning",
+    hint: null,
+    confidence: "high",
+    detectedGpu: "NVIDIA GeForce RTX 4070",
+    detectedVendor: "NVIDIA",
+    detectedVramGb: 12,
+    isWineOrProton: false,
+  },
   runtimes: [],
   betaEnabled: false,
   betaVisible: true,
+  showConsole: false,
+  offlineMode: false,
+  performanceMode: false,
+  preloadJobs: 0,
+  ramGb: 16,
+  vramGb: 8,
+  perfRecommended: true,
+  perfRecommendedJobs: 2,
+  hasSettingsBackup: false,
+  customEnvVars: "",
+  customLaunchArgs: "",
+  shareSaves: true,
+  activeSavesPath: "%LOCALAPPDATA%\\victory\\data",
+  detectedSaves: [
+    {
+      label: "VIctory / Shared",
+      path: "%LOCALAPPDATA%\\victory\\data",
+      fileCount: 4,
+      totalBytes: 262144,
+      modifiedEpoch: 1796600000,
+      isActive: true,
+    },
+    {
+      label: "Darner",
+      path: "%LOCALAPPDATA%\\darner\\data",
+      fileCount: 2,
+      totalBytes: 131072,
+      modifiedEpoch: 1796510000,
+      isActive: false,
+    },
+  ],
   switchOffer: null,
   gameDir: null,
   storeLoading: false,
@@ -176,7 +370,7 @@ const DEMO_STATE: LauncherState = {
       author: {
         name: "VIper",
         socials: {
-          github: "https://github.com/viper-community/viper",
+          github: "https://gitlab.com/viper-mods-group/viper",
           discord: "https://discord.gg/4hbkVNgXy",
         },
       },
@@ -184,7 +378,7 @@ const DEMO_STATE: LauncherState = {
       file: "viper_trainer.dll",
       size: 365568,
       thumbnailUrl: viperLogo,
-      source: "https://github.com/viper-community/viper/tree/main/mods/examples/trainer",
+      source: "https://gitlab.com/viper-mods-group/viper/-/tree/main/mods/examples/trainer",
       license: "GPL-3.0-or-later",
       installed: "0.2.0",
       compatible: true,
@@ -201,7 +395,7 @@ const DEMO_STATE: LauncherState = {
       file: "viper_everyone_is_mandy.dll",
       size: 327680,
       thumbnailUrl: "https://viper-mods.com/thumbnails/everyone-is-mandy.jpg",
-      source: "https://github.com/viper-community/viper",
+      source: "https://gitlab.com/viper-mods-group/viper",
       license: "GPL-3.0-or-later",
       installed: null,
       compatible: true,
@@ -218,7 +412,7 @@ const DEMO_STATE: LauncherState = {
       file: "viper_spotify_radio.dll",
       size: 279040,
       thumbnailUrl: "https://viper-mods.com/thumbnails/spotify-fm.jpeg",
-      source: "https://github.com/viper-community/viper/tree/main/mods/examples/spotify-radio",
+      source: "https://gitlab.com/viper-mods-group/viper/-/tree/main/mods/examples/spotify-radio",
       license: "GPL-3.0-or-later",
       installed: null,
       compatible: true,
@@ -235,7 +429,7 @@ const DEMO_STATE: LauncherState = {
       file: "viper_first_person_toggle.dll",
       size: 285184,
       thumbnailUrl: "https://viper-mods.com/thumbnails/first-person-toggle.jpeg",
-      source: "https://github.com/viper-community/viper/tree/main/mods/examples/first-person-toggle",
+      source: "https://gitlab.com/viper-mods-group/viper/-/tree/main/mods/examples/first-person-toggle",
       license: "GPL-3.0-or-later",
       installed: null,
       compatible: true,
@@ -252,7 +446,7 @@ const DEMO_STATE: LauncherState = {
       file: "viper_criminal_profile_selector.dll",
       size: 287232,
       thumbnailUrl: "https://viper-mods.com/thumbnails/criminal-profile-selector.jpeg",
-      source: "https://github.com/viper-community/viper/tree/main/mods/examples/criminal-profile-selector",
+      source: "https://gitlab.com/viper-mods-group/viper/-/tree/main/mods/examples/criminal-profile-selector",
       license: "GPL-3.0-or-later",
       installed: null,
       compatible: true,
@@ -269,7 +463,7 @@ const DEMO_STATE: LauncherState = {
       file: "viper_unlimited_weapons.dll",
       size: 300544,
       thumbnailUrl: "https://viper-mods.com/thumbnails/unlimited-weapons.jpeg",
-      source: "https://github.com/viper-community/viper/tree/main/mods/examples/unlimited-weapons",
+      source: "https://gitlab.com/viper-mods-group/viper/-/tree/main/mods/examples/unlimited-weapons",
       license: "GPL-3.0-or-later",
       installed: null,
       compatible: true,
@@ -286,7 +480,7 @@ const DEMO_STATE: LauncherState = {
       file: "viper_unlock_map.dll",
       size: 304128,
       thumbnailUrl: "https://viper-mods.com/thumbnails/unlock-map.jpeg",
-      source: "https://github.com/viper-community/viper/tree/main/mods/examples/unlock-map",
+      source: "https://gitlab.com/viper-mods-group/viper/-/tree/main/mods/examples/unlock-map",
       license: "GPL-3.0-or-later",
       installed: null,
       compatible: true,
@@ -303,7 +497,7 @@ const DEMO_STATE: LauncherState = {
       storeVersion: "0.2.0",
       latestVersion: "0.2.0",
       hasUpdate: false,
-      configText: "[keys]\nmenu = \"F4\"\n\n[mod]\nammo = 250\n",
+      configText: "[keys]\nmenu = \"F4, M\"\n\n[mod]\nammo = 250\n",
       customUiHtml: DEMO_CUSTOM_UI,
     },
     {
@@ -316,13 +510,13 @@ const DEMO_STATE: LauncherState = {
       storeVersion: "0.1.0",
       latestVersion: "0.2.0",
       hasUpdate: true,
-      configText: "[keys]\nmenu = \"F8\"\n\n[mod]\nenabled = false\nfrom = \"*-jason\"\nto = \"mandy\"\nmodel_outfit = \"default\"\n",
+      configText: "[keys]\nmenu = \"F5\"\n\n[mod]\nenabled = false\nfrom = \"*-jason\"\nto = \"mandy\"\nmodel_outfit = \"default\"\n",
       customUiHtml: null,
     },
   ],
 };
 
-function send(payload: Record<string, unknown>) {
+export function send(payload: Record<string, unknown>) {
   window.ipc?.postMessage(JSON.stringify(payload));
 }
 
@@ -356,6 +550,10 @@ function formatSize(bytes: number): string {
 
 function isComingSoon(m: StoreModItem): boolean {
   return /-soon$/i.test(m.version || "") || (m.license || "").trim().toLowerCase() === "coming soon";
+}
+
+function isMaintenanceRequired(m: StoreModItem): boolean {
+  return (m.status || "").trim().toLowerCase() === "maintenance_required";
 }
 
 interface ParsedEntry {
@@ -414,7 +612,15 @@ function serializeSimpleToml(entries: ParsedEntry[]): string {
   return lines.join("\n");
 }
 
-function modMonogram(name: string): string {
+/// 1234 -> "1.2k", 15300 -> "15k".
+export function formatCount(n: number | undefined): string {
+  const v = Number(n) || 0;
+  if (v >= 1e6) return (v / 1e6).toFixed(v >= 1e7 ? 0 : 1).replace(/\.0$/, "") + "M";
+  if (v >= 1e3) return (v / 1e3).toFixed(v >= 1e4 ? 0 : 1).replace(/\.0$/, "") + "k";
+  return String(v);
+}
+
+export function modMonogram(name: string): string {
   const words = name.trim().split(/[\s_-]+/).filter(Boolean);
   if (words.length >= 2) return (words[0][0] + words[1][0]).toUpperCase();
   return name.slice(0, 2).toUpperCase() || "VM";
@@ -427,6 +633,21 @@ function injectViperModApi(html: string, modName: string): string {
   let currentConfig = null;
   const listeners = [];
   const waiters = [];
+  const rpcWaiters = {};
+  let rpcSeq = 1;
+  function callRpc(kind, payload) {
+    return new Promise(function(resolve, reject) {
+      const reqId = "rpc_" + (rpcSeq++) + "_" + Date.now();
+      rpcWaiters[reqId] = { resolve: resolve, reject: reject };
+      window.parent.postMessage({ type: "viper_mod_rpc", kind: kind, reqId: reqId, payload: payload || {} }, "*");
+    });
+  }
+  function b64ToBytes(b64) {
+    const bin = atob(b64 || "");
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
   function parseToml(text) {
     const out = {};
     let sec = "mod";
@@ -477,6 +698,13 @@ function injectViperModApi(html: string, modName: string): string {
     return lines.join("\\n");
   }
   window.addEventListener("message", function(e) {
+    if (e.data && e.data.type === "viper_mod_reply" && e.data.reqId && rpcWaiters[e.data.reqId]) {
+      const w = rpcWaiters[e.data.reqId];
+      delete rpcWaiters[e.data.reqId];
+      if (e.data.ok) w.resolve(e.data.payload);
+      else w.reject(new Error(String(e.data.payload || "RPC failed")));
+      return;
+    }
     if (e.data && e.data.type === "viper_mod_config" && typeof e.data.config === "string") {
       currentConfig = e.data.config;
       const parsed = parseToml(currentConfig);
@@ -516,6 +744,15 @@ function injectViperModApi(html: string, modName: string): string {
       } else {
         window.parent.postMessage({ type: "viper_mod_get_config" }, "*");
       }
+    },
+    listFiles: function(subdir) {
+      return callRpc("list_files", { subdir: String(subdir || "") });
+    },
+    readFile: function(relPath) {
+      return callRpc("read_file", { path: String(relPath || "") }).then(b64ToBytes);
+    },
+    importFile: function(subdir) {
+      return callRpc("import_file", { subdir: String(subdir || "") });
     }
   };
 })();</script>`;
@@ -584,7 +821,7 @@ interface FilePickerFieldProps {
   onChange: (value: string) => void;
 }
 
-function FilePickerField({
+export function FilePickerField({
   label,
   target,
   accept,
@@ -683,8 +920,17 @@ export default function App() {
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [addModal, setAddModal] = useState<null | "victory" | "custom">(null);
+  const [runtimeModalOpen, setRuntimeModalOpen] = useState(false);
   const [rtName, setRtName] = useState("");
   const [rtValue, setRtValue] = useState("");
+  useEffect(() => {
+    if (!runtimeModalOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setRuntimeModalOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [runtimeModalOpen]);
   const [sugName, setSugName] = useState("");
   const [sugVersion, setSugVersion] = useState("0.1.0");
   const [sugDesc, setSugDesc] = useState("");
@@ -698,6 +944,12 @@ export default function App() {
   const [sugDll, setSugDll] = useState("");
   const [sugUi, setSugUi] = useState("");
   const [sugThumb, setSugThumb] = useState("");
+  // My Mods: "Upload New Version" of this live mod (null: a new mod).
+  const [sugUpdatesId, setSugUpdatesId] = useState<string | null>(null);
+  const [devThumb, setDevThumb] = useState("");
+  useEffect(() => {
+    if (state.suggestionResult) setSugUpdatesId(null);
+  }, [state.suggestionResult]);
   const [updating, setUpdating] = useState(false);
   const [highlightGameDir, setHighlightGameDir] = useState(false);
   const gameDirBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -727,6 +979,17 @@ export default function App() {
     setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 2000);
   };
 
+  const [customEnvDraft, setCustomEnvDraft] = useState(state.customEnvVars ?? "");
+  const [customArgsDraft, setCustomArgsDraft] = useState(state.customLaunchArgs ?? "");
+
+  useEffect(() => {
+    setCustomEnvDraft(state.customEnvVars ?? "");
+  }, [state.customEnvVars]);
+
+  useEffect(() => {
+    setCustomArgsDraft(state.customLaunchArgs ?? "");
+  }, [state.customLaunchArgs]);
+
   useEffect(() => {
     window.__viperUpdate = (next: LauncherState) => {
       setState(next);
@@ -735,6 +998,7 @@ export default function App() {
       if (target === "suggestion_dll") setSugDll(path);
       else if (target === "suggestion_ui") setSugUi(path);
       else if (target === "suggestion_thumb") setSugThumb(path);
+      else if (target === "dev_thumb") setDevThumb(path);
       else if (target === "victory_exe") setRtValue(path);
     };
     send({ type: "ready" });
@@ -770,6 +1034,15 @@ export default function App() {
 
   // Listen for postMessage from sandboxed mod custom UI iframes.
   useEffect(() => {
+    const win = window as unknown as {
+      __viperModReply?: (reqId: string, ok: boolean, payload: unknown) => void;
+    };
+    win.__viperModReply = (reqId: string, ok: boolean, payload: unknown) => {
+      iframeRef.current?.contentWindow?.postMessage(
+        { type: "viper_mod_reply", reqId, ok, payload },
+        "*"
+      );
+    };
     const onMessage = (e: MessageEvent) => {
       if (!activeMod) return;
       const data = e.data;
@@ -781,10 +1054,22 @@ export default function App() {
           { type: "viper_mod_config", name: activeMod.name, config: activeMod.configText },
           "*"
         );
+      } else if (data.type === "viper_mod_rpc" && typeof data.reqId === "string") {
+        const p = data.payload || {};
+        if (data.kind === "list_files") {
+          send({ type: "mod_list_files", req_id: data.reqId, subdir: String(p.subdir || "") });
+        } else if (data.kind === "read_file") {
+          send({ type: "mod_read_file", req_id: data.reqId, path: String(p.path || "") });
+        } else if (data.kind === "import_file") {
+          send({ type: "mod_import_file", req_id: data.reqId, subdir: String(p.subdir || "") });
+        }
       }
     };
     window.addEventListener("message", onMessage);
-    return () => window.removeEventListener("message", onMessage);
+    return () => {
+      window.removeEventListener("message", onMessage);
+      delete win.__viperModReply;
+    };
   }, [activeMod]);
 
   const handleOpenTab = (next: TabId) => {
@@ -792,8 +1077,11 @@ export default function App() {
     if (next === "marketplace" && isNative && state.storeMods.length === 0 && !state.storeLoading) {
       send({ type: "store_refresh" });
     }
-    if (next === "installed") {
-      setSelectedMod(null);
+    if (next === "mymods" && isNative && state.devSignedIn) {
+      send({ type: "dev_refresh" });
+    }
+    if (next === "installed" || next === "keybinds") {
+      if (next === "installed") setSelectedMod(null);
       if (isNative) {
         send({ type: "mods_refresh" });
         if (state.storeMods.length === 0 && !state.storeLoading) {
@@ -817,6 +1105,41 @@ export default function App() {
           ...st,
           state: i === 0 ? "done" : i === 1 ? "waiting" : "todo",
         })),
+      }));
+    }
+  };
+
+  const handleQuickPlay = () => {
+    if (isNative) {
+      send({ type: "quick_play" });
+    } else {
+      setState((s) => ({
+        ...s,
+        choosing: false,
+        status: "Quick Play: launching without shader preload...",
+        toast: "Quick Play (skipping shader preload)",
+      }));
+    }
+  };
+
+  const handleClearShaders = () => {
+    if (isNative) {
+      send({ type: "clear_shaders" });
+    } else {
+      setState((s) => ({
+        ...s,
+        toast: "Shader cache cleared (saves and settings kept).",
+      }));
+    }
+  };
+
+  const handleBakeShaders = () => {
+    if (isNative) {
+      send({ type: "bake_shaders" });
+    } else {
+      setState((s) => ({
+        ...s,
+        toast: "Shader Baker opened in a console window.",
       }));
     }
   };
@@ -900,6 +1223,297 @@ export default function App() {
     }
   };
 
+  const handleToggleConsole = () => {
+    const next = !Boolean(state.showConsole);
+    setState((s) => ({ ...s, showConsole: next }));
+    if (isNative) {
+      send({ type: "toggle_console", enabled: next });
+    }
+  };
+
+  const handleToggleOffline = () => {
+    const next = !Boolean(state.offlineMode);
+    setState((s) => ({ ...s, offlineMode: next }));
+    if (isNative) {
+      send({ type: "toggle_offline", enabled: next });
+    }
+  };
+
+  const handleTogglePerformance = () => {
+    const next = !Boolean(state.performanceMode);
+    setState((s) => ({
+      ...s,
+      performanceMode: next,
+      hasSettingsBackup: next ? true : s.hasSettingsBackup,
+      toast: next
+        ? "Performance Mode ON (Series S 720p · 30 FPS · lighter preload)"
+        : "Performance Mode OFF",
+    }));
+    if (isNative) {
+      send({ type: "toggle_performance", enabled: next });
+    }
+  };
+
+  const handlePreloadJobsChange = (jobs: number) => {
+    setState((s) => ({
+      ...s,
+      preloadJobs: jobs,
+      toast: jobs === 0 ? "Shader preload workers: Auto" : `Shader preload workers capped to ${jobs}`,
+    }));
+    if (isNative) {
+      send({ type: "set_preload_jobs", jobs });
+    }
+  };
+
+  const handleRestoreSettings = () => {
+    setState((s) => ({
+      ...s,
+      performanceMode: false,
+      preloadJobs: 0,
+      hasSettingsBackup: false,
+      toast: "Restored previous VIctory settings & reset Performance Mode.",
+    }));
+    if (isNative) {
+      send({ type: "restore_settings" });
+    }
+  };
+
+  const customRuntimeDirty =
+    customEnvDraft !== (state.customEnvVars ?? "") ||
+    customArgsDraft !== (state.customLaunchArgs ?? "");
+  const hasCustomRuntimeSettings =
+    Boolean((state.customEnvVars ?? "").trim()) ||
+    Boolean((state.customLaunchArgs ?? "").trim());
+
+  const handleSaveCustomRuntime = () => {
+    setState((s) => ({
+      ...s,
+      customEnvVars: customEnvDraft,
+      customLaunchArgs: customArgsDraft,
+      toast:
+        !customEnvDraft.trim() && !customArgsDraft.trim()
+          ? "Cleared custom runtime settings."
+          : "Saved custom runtime settings.",
+    }));
+    if (isNative) {
+      send({
+        type: "set_custom_runtime",
+        env_vars: customEnvDraft,
+        launch_args: customArgsDraft,
+      });
+    }
+  };
+
+  const handleClearCustomRuntime = () => {
+    setCustomEnvDraft("");
+    setCustomArgsDraft("");
+    setState((s) => ({
+      ...s,
+      customEnvVars: "",
+      customLaunchArgs: "",
+      toast: "Cleared custom runtime settings.",
+    }));
+    if (isNative) {
+      send({ type: "set_custom_runtime", env_vars: "", launch_args: "" });
+    }
+  };
+
+  const shareSavesEnabled = state.shareSaves ?? true;
+  const detectedSaves = state.detectedSaves ?? [];
+
+  const handleToggleShareSaves = () => {
+    const next = !shareSavesEnabled;
+    setState((s) => ({
+      ...s,
+      shareSaves: next,
+      toast: next
+        ? "Shared saves ON — all runtimes use one save folder."
+        : "Shared saves OFF — each runtime uses its own save folder.",
+    }));
+    if (isNative) {
+      send({ type: "set_share_saves", enabled: next });
+    }
+  };
+
+  const handleOpenSavesFolder = () => {
+    if (isNative) {
+      send({ type: "open_saves_folder" });
+    } else {
+      setState((s) => ({
+        ...s,
+        toast: `Active save folder: ${s.activeSavesPath ?? "Unknown"}`,
+      }));
+    }
+  };
+
+  const handleScanSaves = () => {
+    if (isNative) {
+      send({ type: "scan_saves" });
+    }
+    setState((s) => ({ ...s, toast: "Scanned save folders." }));
+  };
+
+  const handleImportSaves = (sourcePath: string) => {
+    if (isNative) {
+      send({ type: "import_saves", source_path: sourcePath });
+    } else {
+      setState((s) => ({
+        ...s,
+        toast: `Demo mode: would import saves from ${sourcePath}`,
+      }));
+    }
+  };
+
+  const handleBrowseImportSaves = () => {
+    if (isNative) {
+      send({ type: "browse_import_saves" });
+    } else {
+      setState((s) => ({
+        ...s,
+        toast: "Demo mode: folder picker is available in the native launcher.",
+      }));
+    }
+  };
+
+  const formatSaveSize = (bytes: number) => {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  };
+
+  const formatSaveTime = (epoch: number) => {
+    if (!epoch) return "No files";
+    try {
+      return new Date(epoch * 1000).toLocaleString();
+    } catch {
+      return "";
+    }
+  };
+
+  const managedList: ManagedRuntimeInfo[] =
+    state.managedRuntimes && state.managedRuntimes.length > 0
+      ? state.managedRuntimes
+      : [
+          {
+            id: "darner",
+            name: "Darner",
+            description: "Best for NVIDIA RTX GPUs (supersedes VIctory-NVIDIA)",
+            legacy: false,
+            installedVersion: null,
+            releases: [],
+            supportsShaderTools: true,
+          },
+          {
+            id: "larp",
+            name: "LARP",
+            description: "Community enhanced fork with DLSS, FSR, DualSense & F10 menu",
+            legacy: false,
+            installedVersion: null,
+            releases: [],
+            supportsShaderTools: false,
+          },
+          {
+            id: "larp-amd",
+            name: "LARP (AMD)",
+            description: "AMD Radeon fork with RX 6000/9000 crash fixes, FSR & XeSS FG",
+            legacy: false,
+            installedVersion: null,
+            releases: [],
+            supportsShaderTools: false,
+          },
+          {
+            id: "revictory",
+            name: "ReVIctory (AMD)",
+            description: "Best for AMD Radeon GPUs (native Wave64 & FSR)",
+            legacy: false,
+            installedVersion: null,
+            releases: [],
+            supportsShaderTools: true,
+          },
+          {
+            id: "foxhound",
+            name: "FoxHound",
+            description: "Alternative runtime with automatic profile.toml adaptation",
+            legacy: false,
+            installedVersion: null,
+            releases: [],
+            supportsShaderTools: false,
+          },
+          {
+            id: "victory-nvidia",
+            name: "VIctory-NVIDIA (Legacy)",
+            description: "Legacy NVIDIA runtime (superseded by Darner)",
+            legacy: true,
+            installedVersion: state.defaultVictoryVersion ?? null,
+            releases: state.victoryReleases ?? [],
+            supportsShaderTools: true,
+          },
+        ];
+  const runtimeRec = state.runtimeRecommendation ?? null;
+  const recRuntimeId: ManagedRuntimeId = runtimeRec?.runtime ?? "darner";
+  const recRuntimeInfo = managedList.find((m) => m.id === recRuntimeId) ?? managedList[0];
+
+  let isAutoRuntime = !state.selectedRuntime || state.selectedRuntime === "auto";
+  let activeManagedId: ManagedRuntimeId | null = isAutoRuntime ? recRuntimeId : null;
+  let pinnedRuntimeTag: string | null = null;
+  let selectedCustomRuntime: RuntimeItem | null = null;
+
+  if (state.selectedRuntime && state.selectedRuntime.startsWith(MANAGED_RUNTIME_PREFIX)) {
+    const rest = state.selectedRuntime.slice(MANAGED_RUNTIME_PREFIX.length);
+    const colon = rest.indexOf(":");
+    const slug = (colon >= 0 ? rest.slice(0, colon) : rest) as ManagedRuntimeId;
+    if (managedList.some((m) => m.id === slug)) {
+      activeManagedId = slug;
+      pinnedRuntimeTag = colon >= 0 ? rest.slice(colon + 1) : null;
+    } else {
+      isAutoRuntime = true;
+      activeManagedId = recRuntimeId;
+    }
+  } else if (state.selectedRuntime && state.selectedRuntime.startsWith(VICTORY_RELEASE_PREFIX)) {
+    activeManagedId = "victory-nvidia";
+    pinnedRuntimeTag = state.selectedRuntime.slice(VICTORY_RELEASE_PREFIX.length);
+  } else if (state.selectedRuntime) {
+    selectedCustomRuntime = state.runtimes.find((rt) => rt.id === state.selectedRuntime) ?? null;
+    if (!selectedCustomRuntime) {
+      isAutoRuntime = true;
+      activeManagedId = recRuntimeId;
+    }
+  }
+
+  const activeManagedRuntime = activeManagedId
+    ? managedList.find((m) => m.id === activeManagedId) ?? null
+    : null;
+  const activeRuntimeReleases: VictoryRelease[] = [...(activeManagedRuntime?.releases ?? [])];
+  if (pinnedRuntimeTag && !activeRuntimeReleases.some((r) => r.tag === pinnedRuntimeTag)) {
+    activeRuntimeReleases.unshift({ tag: pinnedRuntimeTag, publishedAt: "" });
+  }
+  if (
+    activeManagedRuntime?.installedVersion &&
+    activeManagedRuntime.installedVersion.startsWith("v") &&
+    !activeRuntimeReleases.some((r) => r.tag === activeManagedRuntime.installedVersion)
+  ) {
+    activeRuntimeReleases.push({ tag: activeManagedRuntime.installedVersion, publishedAt: "" });
+  }
+  const activeLatestTag =
+    activeRuntimeReleases[0]?.tag ?? activeManagedRuntime?.installedVersion ?? null;
+  const activeRuntimeTitle = isAutoRuntime
+    ? `Auto · ${recRuntimeInfo.name}`
+    : activeManagedRuntime
+      ? activeManagedRuntime.name
+      : selectedCustomRuntime
+        ? selectedCustomRuntime.name
+        : recRuntimeInfo.name;
+  const activeRuntimeBadge = pinnedRuntimeTag
+    ? pinnedRuntimeTag
+    : selectedCustomRuntime
+      ? selectedCustomRuntime.kind === "victory"
+        ? selectedCustomRuntime.version ?? "custom"
+        : "command"
+      : activeLatestTag ?? "latest";
+  const activeRuntimeTone = isAutoRuntime
+    ? "auto"
+    : activeManagedId ?? "custom";
+
   const handleRuntimeChange = (value: string) => {
     if (value === "__add_victory__") {
       setRtName("");
@@ -913,7 +1527,7 @@ export default function App() {
       setAddModal("custom");
       return;
     }
-    const id = value === "__builtin__" ? null : value;
+    const id = value === "__builtin__" || value === "__auto__" || value === "auto" ? null : value;
     setState((s) => ({ ...s, selectedRuntime: id }));
     if (isNative) {
       send({ type: "select_runtime", id });
@@ -1035,6 +1649,7 @@ export default function App() {
         dll_path: sugDll.trim(),
         ui_path: sugUi.trim(),
         thumbnail_path: sugThumb.trim(),
+        updates_mod_id: sugUpdatesId || "",
       });
     } else {
       setState((s) => ({
@@ -1059,10 +1674,109 @@ export default function App() {
     setTimeout(() => setSavedNotice(null), 2500);
   };
 
+  const updateKeyInToml = (toml: string, action: string, binding: string): string => {
+    const lines = toml.split(/\r?\n/);
+    let inKeys = false;
+    let foundKeysSection = false;
+    let replaced = false;
+    const out: string[] = [];
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (trimmed.startsWith("[") && !trimmed.startsWith("[[")) {
+        if (inKeys && !replaced) {
+          out.push(`${action} = "${binding}"`);
+          replaced = true;
+        }
+        inKeys = trimmed.toLowerCase() === "[keys]";
+        if (inKeys) foundKeysSection = true;
+        out.push(line);
+        continue;
+      }
+      if (inKeys) {
+        const eq = trimmed.indexOf("=");
+        if (eq > 0 && trimmed.slice(0, eq).trim().toLowerCase() === action.toLowerCase()) {
+          out.push(`${action} = "${binding}"`);
+          replaced = true;
+          continue;
+        }
+      }
+      out.push(line);
+    }
+    if (inKeys && !replaced) {
+      out.push(`${action} = "${binding}"`);
+      replaced = true;
+    }
+    if (!foundKeysSection) {
+      if (out.length > 0 && out[out.length - 1].trim() !== "") out.push("");
+      out.push("[keys]", `${action} = "${binding}"`);
+    }
+    return out.join("\n").trimEnd() + "\n";
+  };
+
+  const handleSetKeybind = (name: string, action: string, binding: string) => {
+    if (isNative) {
+      send({ type: "mod_set_keybind", name, action, binding });
+    } else {
+      setState((s) => ({
+        ...s,
+        installedMods: s.installedMods.map((m) =>
+          m.name === name ? { ...m, configText: updateKeyInToml(m.configText || "", action, binding) } : m
+        ),
+        toast: binding === "none" ? `Unbound ${name} (${action})` : `Bound ${name} (${action}) to ${binding}`,
+      }));
+    }
+  };
+
+  const handleResetKeybind = (name: string, action: string) => {
+    if (isNative) {
+      send({ type: "mod_reset_keybind", name, action });
+    } else {
+      const fallback = action === "menu" ? (isDefaultTrainer(name) ? "F4, M" : "F5") : "none";
+      handleSetKeybind(name, action, fallback);
+    }
+  };
+
+  const handleAutoAssignKeybinds = () => {
+    if (isNative) {
+      send({ type: "auto_assign_keybinds" });
+    } else {
+      setState((s) => {
+        const used = new Set<string>(["f1"]);
+        for (const m of s.installedMods) {
+          if (!m.enabled) continue;
+          const keys = parseKeysSection(m.configText || "");
+          for (const v of Object.values(keys)) {
+            for (const p of v.split(",")) used.add(p.trim().toLowerCase());
+          }
+          if (isDefaultTrainer(m.name) && keys.menu === undefined) {
+            used.add("f4");
+            used.add("m");
+          }
+        }
+        const candidates = ["F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"];
+        const updated = s.installedMods.map((m) => {
+          if (!m.enabled || isDefaultTrainer(m.name)) return m;
+          const keys = parseKeysSection(m.configText || "");
+          if (keys.menu !== undefined) return m;
+          const free = candidates.find((k) => !used.has(k.toLowerCase()));
+          if (!free) return m;
+          used.add(free.toLowerCase());
+          return { ...m, configText: updateKeyInToml(m.configText || "", "menu", free) };
+        });
+        return { ...s, installedMods: updated, toast: "Auto-assigned free F5–F12 keys." };
+      });
+    }
+  };
+
   const filteredStore = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return state.storeMods;
-    return state.storeMods.filter(
+    // Most downloaded first (the server sends them in that order too).
+    const sorted = state.storeMods
+      .map((m, i) => ({ m, i }))
+      .sort((a, b) => (b.m.downloads || 0) - (a.m.downloads || 0) || a.i - b.i)
+      .map(({ m }) => m);
+    if (!q) return sorted;
+    return sorted.filter(
       (m) =>
         m.name.toLowerCase().includes(q) ||
         m.id.toLowerCase().includes(q) ||
@@ -1092,7 +1806,14 @@ export default function App() {
               <div className="brand-text">
                 <div className="title-row">
                   <h1>VIper</h1>
-                  <span className="version-pill">v{state.version}</span>
+                  <button
+                    type="button"
+                    className="version-pill version-pill-btn"
+                    title="View Changelog"
+                    onClick={() => handleOpenTab("changelog")}
+                  >
+                    v{state.version}
+                  </button>
                 </div>
                 <span className="subtitle">Mod Loader</span>
               </div>
@@ -1301,7 +2022,74 @@ export default function App() {
             )}
           </button>
 
+          <button
+            type="button"
+            className={`nav-item ${tab === "keybinds" ? "active" : ""}`}
+            onClick={() => handleOpenTab("keybinds")}
+          >
+            <svg viewBox="0 0 16 16" width="16" height="16" fill="none">
+              <rect
+                x="1.5"
+                y="3.5"
+                width="13"
+                height="9"
+                rx="2"
+                stroke="currentColor"
+                strokeWidth="1.4"
+              />
+              <path
+                d="M4 6.5H5.2M7.4 6.5H8.6M10.8 6.5H12M4 9.5H5.2M6.8 9.5H9.2M10.8 9.5H12"
+                stroke="currentColor"
+                strokeWidth="1.4"
+                strokeLinecap="round"
+              />
+            </svg>
+            {drawerOpen && <span className="nav-label">Key Bindings</span>}
+          </button>
+
+          <button
+            type="button"
+            className={`nav-item ${tab === "changelog" ? "active" : ""}`}
+            onClick={() => handleOpenTab("changelog")}
+          >
+            <svg viewBox="0 0 16 16" width="16" height="16" fill="none">
+              <rect
+                x="2.5"
+                y="2"
+                width="11"
+                height="12"
+                rx="1.8"
+                stroke="currentColor"
+                strokeWidth="1.4"
+              />
+              <path
+                d="M5.2 5.5H10.8M5.2 8.2H10.8M5.2 10.9H8.6"
+                stroke="currentColor"
+                strokeWidth="1.4"
+                strokeLinecap="round"
+              />
+            </svg>
+            {drawerOpen && <span className="nav-label">Changelog</span>}
+          </button>
+
           {drawerOpen && <div className="nav-section-label">Creators</div>}
+
+          <button
+            type="button"
+            className={`nav-item ${tab === "mymods" ? "active" : ""}`}
+            onClick={() => handleOpenTab("mymods")}
+          >
+            <svg viewBox="0 0 16 16" width="16" height="16" fill="none">
+              <path
+                d="M2.5 4.5C2.5 3.7 3.2 3 4 3H6.5L8 4.5H12C12.8 4.5 13.5 5.2 13.5 6V11.5C13.5 12.3 12.8 13 12 13H4C3.2 13 2.5 12.3 2.5 11.5V4.5Z"
+                stroke="currentColor"
+                strokeWidth="1.4"
+                strokeLinejoin="round"
+              />
+              <path d="M8 7V10.5M6.5 9L8 10.5L9.5 9" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+            {drawerOpen && <span className="nav-label">My Mods</span>}
+          </button>
 
           <button
             type="button"
@@ -1341,24 +2129,45 @@ export default function App() {
         {drawerOpen && (
           <div className="drawer-footer">
             <div className="victory-selector">
-              <label className="victory-label" htmlFor="victory-select">
-                VIctory Runtime
-              </label>
-              <select
-                id="victory-select"
-                className="victory-select"
-                value={state.selectedRuntime ?? "__builtin__"}
-                onChange={(e) => handleRuntimeChange(e.target.value)}
+              <div className="victory-header">
+                <span className="victory-label">Runtime</span>
+                <span className="victory-version">{activeRuntimeBadge}</span>
+              </div>
+              <button
+                type="button"
+                className={`runtime-trigger tone-${activeRuntimeTone}`}
+                onClick={() => setRuntimeModalOpen(true)}
+                title={runtimeRec?.reason ?? "Choose emulator runtime"}
               >
-                <option value="__builtin__">Default (trustno1-coder/VIctory-NVIDIA)</option>
-                {state.runtimes.map((rt) => (
-                  <option key={rt.id} value={rt.id} title={rt.value}>
-                    {rt.name}
-                  </option>
-                ))}
-                <option value="__add_victory__">+ Add new VIctory...</option>
-                <option value="__add_custom__">+ Add new custom...</option>
-              </select>
+                <span className={`runtime-trigger-dot tone-${activeRuntimeTone}`} aria-hidden="true" />
+                <span className="runtime-trigger-body">
+                  <span className="runtime-trigger-name">{activeRuntimeTitle}</span>
+                  <span className="runtime-trigger-sub">
+                    {runtimeRec?.detectedGpu
+                      ? `${runtimeRec.detectedGpu}${runtimeRec.detectedVramGb ? ` · ${runtimeRec.detectedVramGb} GB` : ""}`
+                      : "Click to choose runtime"}
+                  </span>
+                </span>
+                <svg
+                  className="runtime-trigger-chevron"
+                  viewBox="0 0 16 16"
+                  width="14"
+                  height="14"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M6 3.5L10.5 8L6 12.5"
+                    stroke="currentColor"
+                    strokeWidth="1.7"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </button>
+              {runtimeRec?.hint && (
+                <div className="runtime-detect-hint">{runtimeRec.hint}</div>
+              )}
             </div>
 
             {state.betaVisible && (
@@ -1371,9 +2180,39 @@ export default function App() {
                 <span className="toggle-track">
                   <span className="toggle-thumb" />
                 </span>
-                <span className="toggle-text">Become Beta Tester</span>
+                <span className="toggle-text" title="Receive pre-release builds and automatically share anonymized session/crash logs (24h retention, 256 KB max) to help fix bugs faster">Become Beta Tester</span>
               </label>
             )}
+
+            <label
+              className="beta-toggle"
+              title="Open a console window when launching VIctory and pause on exit or crash"
+            >
+              <input
+                type="checkbox"
+                checked={Boolean(state.showConsole)}
+                onChange={handleToggleConsole}
+              />
+              <span className="toggle-track">
+                <span className="toggle-thumb" />
+              </span>
+              <span className="toggle-text">Show Console</span>
+            </label>
+
+            <label
+              className="beta-toggle"
+              title="Skip automatic VIper update checks on startup so you can launch immediately offline or while testing new mod DLLs"
+            >
+              <input
+                type="checkbox"
+                checked={Boolean(state.offlineMode)}
+                onChange={handleToggleOffline}
+              />
+              <span className="toggle-track">
+                <span className="toggle-thumb" />
+              </span>
+              <span className="toggle-text">Offline Mode</span>
+            </label>
 
             {state.switchOffer && (state.choosing || state.failed) && (
               <button
@@ -1414,6 +2253,281 @@ export default function App() {
 
       {/* Main Content Area */}
       <main className="content">
+        {runtimeModalOpen && (
+          <div className="modal-backdrop" onClick={() => setRuntimeModalOpen(false)}>
+            <div className="runtime-modal" onClick={(e) => e.stopPropagation()}>
+              <div className="runtime-modal-head">
+                <div>
+                  <h3>Choose Runtime</h3>
+                  <p className="runtime-modal-sub">
+                    Select how VIper launches GTA VI, or let Auto match your GPU.
+                  </p>
+                </div>
+                <div className="runtime-modal-head-right">
+                  {runtimeRec?.detectedGpu && (
+                    <span className="runtime-gpu-pill" title={runtimeRec.reason}>
+                      <span className="runtime-gpu-dot" />
+                      {runtimeRec.detectedGpu}
+                      {runtimeRec.detectedVramGb ? ` · ${runtimeRec.detectedVramGb} GB` : ""}
+                      {runtimeRec.isWineOrProton ? " · Proton" : ""}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className="runtime-modal-close"
+                    aria-label="Close runtime picker"
+                    onClick={() => setRuntimeModalOpen(false)}
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+
+              {/* Auto-Detect Hero Card */}
+              <button
+                type="button"
+                className={`runtime-auto-card ${isAutoRuntime ? "selected" : ""}`}
+                onClick={() => handleRuntimeChange("__auto__")}
+              >
+                <div className="runtime-card-icon tone-auto" aria-hidden="true">
+                  <svg viewBox="0 0 20 20" width="18" height="18" fill="none">
+                    <path
+                      d="M10 2.5L11.9 7.4L17 9.2L11.9 11L10 16L8.1 11L3 9.2L8.1 7.4L10 2.5Z"
+                      stroke="currentColor"
+                      strokeWidth="1.6"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                </div>
+                <div className="runtime-auto-copy">
+                  <div className="runtime-card-title-row">
+                    <span className="runtime-card-title">Auto-Detect</span>
+                    <span className="runtime-pill pill-auto">Recommended</span>
+                    <span className="runtime-pill pill-muted">→ {recRuntimeInfo.name}</span>
+                  </div>
+                  <div className="runtime-card-desc">
+                    {runtimeRec?.reason ?? "Automatically chooses the best runtime for your graphics card."}
+                  </div>
+                </div>
+                <span className="runtime-check" aria-hidden="true">
+                  {isAutoRuntime ? "✓" : ""}
+                </span>
+              </button>
+
+              {/* Managed Runtimes Grid */}
+              <div className="runtime-section-label">Managed Runtimes</div>
+              <div className="runtime-grid">
+                {managedList.map((rt) => {
+                  const selected = !isAutoRuntime && activeManagedId === rt.id;
+                  const isRec = rt.id === recRuntimeId;
+                  const latest = rt.releases[0]?.tag ?? rt.installedVersion ?? null;
+                  return (
+                    <button
+                      key={rt.id}
+                      type="button"
+                      className={`runtime-card tone-${rt.id} ${selected ? "selected" : ""}`}
+                      onClick={() => handleRuntimeChange(`${MANAGED_RUNTIME_PREFIX}${rt.id}`)}
+                    >
+                      <div className="runtime-card-top">
+                        <div className={`runtime-card-icon tone-${rt.id}`} aria-hidden="true">
+                          {rt.id === "darner" || rt.id === "victory-nvidia" ? (
+                            <svg viewBox="0 0 20 20" width="18" height="18" fill="none">
+                              <path
+                                d="M4 13.5L10 4L16 13.5H4Z"
+                                stroke="currentColor"
+                                strokeWidth="1.6"
+                                strokeLinejoin="round"
+                              />
+                              <circle cx="10" cy="11" r="1.4" fill="currentColor" />
+                            </svg>
+                          ) : rt.id === "revictory" || rt.id === "larp-amd" ? (
+                            <svg viewBox="0 0 20 20" width="18" height="18" fill="none">
+                              <rect
+                                x="3.5"
+                                y="3.5"
+                                width="13"
+                                height="13"
+                                rx="3"
+                                stroke="currentColor"
+                                strokeWidth="1.6"
+                              />
+                              <path
+                                d="M7 13L13 7M8 7H13V12"
+                                stroke="currentColor"
+                                strokeWidth="1.6"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                              />
+                            </svg>
+                          ) : rt.id === "larp" ? (
+                            <svg viewBox="0 0 20 20" width="18" height="18" fill="none">
+                              <path
+                                d="M10 3.5L16 7V13L10 16.5L4 13V7L10 3.5Z"
+                                stroke="currentColor"
+                                strokeWidth="1.6"
+                                strokeLinejoin="round"
+                              />
+                              <circle cx="10" cy="10" r="2" fill="currentColor" />
+                            </svg>
+                          ) : (
+                            <svg viewBox="0 0 20 20" width="18" height="18" fill="none">
+                              <path
+                                d="M4 6.5L7.5 3.5L10 6L12.5 3.5L16 6.5V12.5L10 16.5L4 12.5V6.5Z"
+                                stroke="currentColor"
+                                strokeWidth="1.6"
+                                strokeLinejoin="round"
+                              />
+                            </svg>
+                          )}
+                        </div>
+                        <div className="runtime-card-head-copy">
+                          <div className="runtime-card-title-row">
+                            <span className="runtime-card-title">{rt.name}</span>
+                            {(rt.id === "darner" ||
+                              rt.id === "larp" ||
+                              rt.id === "victory-nvidia" ||
+                              rt.id === "foxhound") && (
+                              <span className="runtime-pill pill-nvidia">NVIDIA</span>
+                            )}
+                            {(rt.id === "larp" ||
+                              rt.id === "larp-amd" ||
+                              rt.id === "revictory" ||
+                              rt.id === "victory-xmem" ||
+                              rt.id === "foxhound") && (
+                              <span className="runtime-pill pill-amd">AMD</span>
+                            )}
+                            {isRec && <span className="runtime-pill pill-rec">Best for GPU</span>}
+                            {rt.experimental && (
+                              <span className="runtime-pill pill-exp">Experimental</span>
+                            )}
+                            {rt.legacy && <span className="runtime-pill pill-legacy">Legacy</span>}
+                            {rt.installedVersion ? (
+                              <span className="runtime-pill pill-installed">
+                                {rt.installedVersion}
+                              </span>
+                            ) : latest ? (
+                              <span className="runtime-pill pill-muted">{latest}</span>
+                            ) : null}
+                          </div>
+                          <div className="runtime-card-desc">{rt.description}</div>
+                        </div>
+                        <span className="runtime-check" aria-hidden="true">
+                          {selected ? "✓" : ""}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Version Pills for Active Managed Runtime */}
+              {activeManagedRuntime && activeRuntimeReleases.length > 0 && (
+                <div className="runtime-versions-block">
+                  <div className="runtime-section-label">
+                    {activeManagedRuntime.name} Version
+                  </div>
+                  <div className="runtime-version-pills">
+                    <button
+                      type="button"
+                      className={`runtime-ver-pill ${!pinnedRuntimeTag ? "active" : ""}`}
+                      onClick={() =>
+                        handleRuntimeChange(
+                          isAutoRuntime
+                            ? "__auto__"
+                            : `${MANAGED_RUNTIME_PREFIX}${activeManagedRuntime.id}`,
+                        )
+                      }
+                    >
+                      Latest{activeLatestTag ? ` (${activeLatestTag})` : ""}
+                    </button>
+                    {activeRuntimeReleases.slice(0, 12).map((rel) => {
+                      const isPinned = pinnedRuntimeTag === rel.tag;
+                      const isInstalled = activeManagedRuntime.installedVersion === rel.tag;
+                      return (
+                        <button
+                          key={rel.tag}
+                          type="button"
+                          className={`runtime-ver-pill ${isPinned ? "active" : ""}`}
+                          title={rel.publishedAt ? `Released ${rel.publishedAt}` : rel.tag}
+                          onClick={() =>
+                            handleRuntimeChange(
+                              `${MANAGED_RUNTIME_PREFIX}${activeManagedRuntime.id}:${rel.tag}`,
+                            )
+                          }
+                        >
+                          <span>{rel.tag}</span>
+                          {isInstalled && <span className="runtime-ver-dot" title="Installed" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Linux + AMD VIctory-xmem hint */}
+              {runtimeRec?.hint && (
+                <div className="runtime-xmem-callout">{runtimeRec.hint}</div>
+              )}
+
+              {/* Custom Runtimes */}
+              <div className="runtime-custom-section">
+                <div className="runtime-section-head">
+                  <span className="runtime-section-label">Custom &amp; Local Runtimes</span>
+                  <div className="runtime-custom-actions">
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs"
+                      onClick={() => {
+                        setRuntimeModalOpen(false);
+                        handleRuntimeChange("__add_victory__");
+                      }}
+                    >
+                      + Add VIctory exe
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs"
+                      onClick={() => {
+                        setRuntimeModalOpen(false);
+                        handleRuntimeChange("__add_custom__");
+                      }}
+                    >
+                      + Add command
+                    </button>
+                  </div>
+                </div>
+                {state.runtimes.length > 0 && (
+                  <div className="runtime-custom-list">
+                    {state.runtimes.map((rt) => {
+                      const selected = selectedCustomRuntime?.id === rt.id;
+                      return (
+                        <button
+                          key={rt.id}
+                          type="button"
+                          className={`runtime-custom-item ${selected ? "selected" : ""}`}
+                          title={rt.value}
+                          onClick={() => handleRuntimeChange(rt.id)}
+                        >
+                          <div className="runtime-custom-info">
+                            <span className="runtime-custom-name">{rt.name}</span>
+                            <span className="runtime-custom-path">{rt.value}</span>
+                          </div>
+                          {rt.version && (
+                            <span className="runtime-pill pill-muted">{rt.version}</span>
+                          )}
+                          <span className="runtime-check" aria-hidden="true">
+                            {selected ? "✓" : ""}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
         {addModal && (
           <div className="modal-backdrop" onClick={() => setAddModal(null)}>
             <div className="modal-card" onClick={(e) => e.stopPropagation()}>
@@ -1503,7 +2617,7 @@ export default function App() {
                   <p>
                     {state.updateAvailable?.notes
                       ? state.updateAvailable.notes
-                      : `${state.installedMods.filter((m) => m.enabled).length} active mod(s) linked cleanly into a separate copy — your original game files stay untouched. Press F4 in-game for the VIper Trainer.`}
+                      : `${state.installedMods.filter((m) => m.enabled).length} active mod(s) linked cleanly into a separate copy — your original game files stay untouched. Press F4 or M in-game for the VIper Trainer.`}
                   </p>
                 </div>
               </div>
@@ -1586,10 +2700,34 @@ export default function App() {
                       </button>
                       <button
                         type="button"
+                        className="btn-secondary"
+                        title="Launch immediately without preloading shaders"
+                        onClick={handleQuickPlay}
+                      >
+                        Quick Play
+                      </button>
+                      <button
+                        type="button"
                         className="btn-ghost"
                         onClick={handleNoMods}
                       >
                         Without Mods
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        title="Pre-compile VIctory shaders in a console window before launching"
+                        onClick={handleBakeShaders}
+                      >
+                        Bake Shaders
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        title="Clear VIctory's compiled shader cache (keeps saves and settings)"
+                        onClick={handleClearShaders}
+                      >
+                        Clear Shaders
                       </button>
                     </div>
                   </div>
@@ -1607,13 +2745,39 @@ export default function App() {
                       <span>{state.choosing ? "Play" : "Launching..."}</span>
                     </button>
                     {state.choosing && (
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        onClick={handleNoMods}
-                      >
-                        Without Mods
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          title="Launch immediately without preloading shaders"
+                          onClick={handleQuickPlay}
+                        >
+                          Quick Play
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          onClick={handleNoMods}
+                        >
+                          Without Mods
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          title="Pre-compile VIctory shaders in a console window before launching"
+                          onClick={handleBakeShaders}
+                        >
+                          Bake Shaders
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          title="Clear VIctory's compiled shader cache (keeps saves and settings)"
+                          onClick={handleClearShaders}
+                        >
+                          Clear Shaders
+                        </button>
+                      </>
                     )}
                   </div>
                 )}
@@ -1708,6 +2872,302 @@ export default function App() {
                 </div>
               </section>
             </div>
+
+            <section className="card" style={{ marginTop: 14 }}>
+              <div className="card-head" style={{ flexWrap: "wrap", gap: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <h3>Performance Mode</h3>
+                  {(state.ramGb != null || state.vramGb != null) && (
+                    <span className="step-tag muted">
+                      {[
+                        state.ramGb != null ? `${state.ramGb} GB RAM` : null,
+                        state.vramGb != null ? `${state.vramGb} GB VRAM` : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                      {state.perfRecommended ? " · Recommended" : ""}
+                    </span>
+                  )}
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <label
+                    className="beta-toggle"
+                    style={{ margin: 0, padding: "4px 10px" }}
+                    title="Enable Series S (720p) + 30 FPS cap + lighter shader preload workers"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={Boolean(state.performanceMode)}
+                      onChange={handleTogglePerformance}
+                    />
+                    <span className="toggle-track">
+                      <span className="toggle-thumb" />
+                    </span>
+                    <span className="toggle-text">
+                      {state.performanceMode ? "Enabled (720p · 30 FPS)" : "Enable Preset"}
+                    </span>
+                  </label>
+                  {(state.performanceMode || (state.preloadJobs ?? 0) > 0 || state.hasSettingsBackup) && (
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      title="Disable Performance Mode, reset preload workers, and restore backed-up victory-settings.txt"
+                      onClick={handleRestoreSettings}
+                    >
+                      Restore Previous Settings
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                  flexWrap: "wrap",
+                  marginTop: 8,
+                }}
+              >
+                <div style={{ fontSize: 12, opacity: 0.82, lineHeight: 1.5, maxWidth: 520 }}>
+                  <div>
+                    <strong>Series S (720p):</strong> cuts VRAM &amp; GPU load significantly.{" "}
+                    <strong>30 FPS cap:</strong> stabilizes frame pacing &amp; lowers CPU/GPU heat.
+                  </div>
+                  <div>
+                    <strong>Preload Workers:</strong> caps parallel shader compilation to avoid RAM spikes.{" "}
+                    Tip: toggle <strong>Show Console</strong> in the sidebar to watch live preload progress.
+                  </div>
+                </div>
+                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
+                  <span style={{ opacity: 0.85 }}>Preload Workers:</span>
+                  <select
+                    className="runtime-select"
+                    style={{ width: "auto", minWidth: 112 }}
+                    value={state.preloadJobs ?? 0}
+                    onChange={(e) => handlePreloadJobsChange(Number(e.target.value))}
+                  >
+                    <option value={0}>
+                      Auto{state.performanceMode ? ` (${state.perfRecommendedJobs ?? 2})` : ""}
+                    </option>
+                    <option value={2}>2 (Lowest RAM)</option>
+                    <option value={4}>4 (Balanced)</option>
+                    <option value={6}>6</option>
+                    <option value={8}>8</option>
+                  </select>
+                </label>
+              </div>
+            </section>
+
+            <section className="card" style={{ marginTop: 14 }}>
+              <div className="card-head" style={{ flexWrap: "wrap", gap: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <h3>Saves</h3>
+                  <span className={`step-tag ${shareSavesEnabled ? "done" : "muted"}`}>
+                    {shareSavesEnabled ? "Unified" : "Per-Runtime"}
+                  </span>
+                </div>
+                <label
+                  className="beta-toggle"
+                  style={{ margin: 0, padding: "4px 10px" }}
+                  title="Use one shared save folder across Darner, LARP, VIctory, ReVIctory, and FoxHound"
+                >
+                  <input
+                    type="checkbox"
+                    checked={shareSavesEnabled}
+                    onChange={handleToggleShareSaves}
+                  />
+                  <span className="toggle-track">
+                    <span className="toggle-thumb" />
+                  </span>
+                  <span className="toggle-text">Share Saves Across Runtimes</span>
+                </label>
+              </div>
+              <div style={{ fontSize: 12, opacity: 0.78, lineHeight: 1.5, marginTop: 6 }}>
+                Uses one shared save folder across Darner, LARP, VIctory, ReVIctory, and FoxHound so
+                switching runtimes never hides your saves.
+              </div>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  flexWrap: "wrap",
+                  marginTop: 10,
+                  padding: "8px 10px",
+                  borderRadius: 8,
+                  background: "rgba(255,255,255,0.03)",
+                  border: "1px solid rgba(255,255,255,0.08)",
+                }}
+              >
+                <div style={{ minWidth: 0, flex: "1 1 260px" }}>
+                  <div style={{ fontSize: 11, opacity: 0.65, marginBottom: 2 }}>
+                    Active Save Folder
+                  </div>
+                  <div
+                    style={{
+                      fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+                      fontSize: 12,
+                      wordBreak: "break-all",
+                    }}
+                  >
+                    {state.activeSavesPath ?? "Not available"}
+                  </div>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={handleOpenSavesFolder}
+                  >
+                    Open Folder
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    onClick={handleScanSaves}
+                  >
+                    Scan / Refresh
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    onClick={handleBrowseImportSaves}
+                  >
+                    Import from Folder…
+                  </button>
+                </div>
+              </div>
+              {detectedSaves.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 10 }}>
+                  <div style={{ fontSize: 11.5, opacity: 0.7 }}>
+                    Detected Save Folders ({detectedSaves.length})
+                  </div>
+                  {detectedSaves.map((src) => (
+                    <div
+                      key={src.path}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        flexWrap: "wrap",
+                        padding: "8px 10px",
+                        borderRadius: 8,
+                        background: src.isActive
+                          ? "rgba(80, 200, 120, 0.07)"
+                          : "rgba(255,255,255,0.025)",
+                        border: src.isActive
+                          ? "1px solid rgba(80, 200, 120, 0.25)"
+                          : "1px solid rgba(255,255,255,0.07)",
+                      }}
+                    >
+                      <div style={{ minWidth: 0, flex: "1 1 260px" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <strong style={{ fontSize: 12.5 }}>{src.label}</strong>
+                          {src.isActive && <span className="step-tag done">Active</span>}
+                          <span style={{ fontSize: 11.5, opacity: 0.7 }}>
+                            {src.fileCount} {src.fileCount === 1 ? "file" : "files"}
+                            {src.fileCount > 0 ? ` · ${formatSaveSize(src.totalBytes)}` : ""}
+                            {src.modifiedEpoch > 0 ? ` · ${formatSaveTime(src.modifiedEpoch)}` : ""}
+                          </span>
+                        </div>
+                        <div
+                          style={{
+                            fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+                            fontSize: 11.5,
+                            opacity: 0.72,
+                            wordBreak: "break-all",
+                            marginTop: 2,
+                          }}
+                        >
+                          {src.path}
+                        </div>
+                      </div>
+                      {!src.isActive && (
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          title="Back up current active saves (if any) and copy saves from this folder"
+                          onClick={() => handleImportSaves(src.path)}
+                        >
+                          Import
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            <section className="card" style={{ marginTop: 14 }}>
+              <div className="card-head" style={{ flexWrap: "wrap", gap: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <h3>Custom Runtime Settings</h3>
+                  <span className={`step-tag ${hasCustomRuntimeSettings ? "done" : "muted"}`}>
+                    {hasCustomRuntimeSettings ? "Active" : "Optional"}
+                  </span>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  {(hasCustomRuntimeSettings || customEnvDraft.trim() || customArgsDraft.trim()) && (
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      onClick={handleClearCustomRuntime}
+                    >
+                      Clear
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={!customRuntimeDirty}
+                    onClick={handleSaveCustomRuntime}
+                  >
+                    Save
+                  </button>
+                </div>
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 10 }}>
+                <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                  <span style={{ opacity: 0.85 }}>
+                    Extra CLI Flags <span style={{ opacity: 0.6 }}>(appended to runtime command, quotes supported)</span>
+                  </span>
+                  <input
+                    type="text"
+                    className="modal-input"
+                    style={{ fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace", fontSize: 12 }}
+                    placeholder="e.g. --fps 60 --console series-s"
+                    value={customArgsDraft}
+                    onChange={(e) => setCustomArgsDraft(e.target.value)}
+                  />
+                </label>
+                <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                  <span style={{ opacity: 0.85 }}>
+                    Environment Variables{" "}
+                    <span style={{ opacity: 0.6 }}>(one KEY=VALUE per line, # comments ignored)</span>
+                  </span>
+                  <textarea
+                    className="modal-input"
+                    rows={3}
+                    style={{
+                      fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+                      fontSize: 12,
+                      resize: "vertical",
+                      lineHeight: 1.45,
+                    }}
+                    placeholder={"# Examples (override launcher defaults):\nVICTORY_LOG=info\nDARNER_ALLOW_MODDED=1\nLARP_FRAME_RATE=60"}
+                    value={customEnvDraft}
+                    onChange={(e) => setCustomEnvDraft(e.target.value)}
+                  />
+                </label>
+                <div style={{ fontSize: 11.5, opacity: 0.72 }}>
+                  Applied after launcher defaults so your custom flags and <code>VICTORY_*</code> /{" "}
+                  <code>DARNER_*</code> / <code>LARP_*</code> variables always win.
+                </div>
+              </div>
+            </section>
           </div>
         )}
 
@@ -1811,12 +3271,27 @@ export default function App() {
                           <span className="mod-thumb-label">{m.id}</span>
                         </div>
                         <div className="mod-poster-top">
+                          {isMaintenanceRequired(m) && (
+                            <span
+                              className="installed-pill"
+                              style={{ background: "rgba(217, 119, 6, 0.92)", color: "#fff" }}
+                            >
+                              Maintenance
+                            </span>
+                          )}
                           {m.installed && (
                             <span className="installed-pill">
                               {needsUpdate ? "Update" : "Installed"}
                             </span>
                           )}
                         </div>
+                        <span
+                          className="dl-badge"
+                          title={`${(m.downloads || 0).toLocaleString("en-US")} downloads`}
+                        >
+                          <DownloadIcon />
+                          {formatCount(m.downloads)}
+                        </span>
                         <div className="mod-poster-scrim" />
                       </div>
                       <div className="mod-poster-footer">
@@ -1836,6 +3311,7 @@ export default function App() {
               if (!m) return null;
               const busy = state.storeBusyId === m.id;
               const comingSoon = isComingSoon(m);
+              const maintenance = isMaintenanceRequired(m);
               const needsUpdate = Boolean(m.installed && m.installed !== m.version);
               const author = normalizeAuthor(m.author);
               return (
@@ -1858,6 +3334,8 @@ export default function App() {
                           <span>·</span>
                           <span>v{m.version}</span>
                           <span>·</span>
+                          <span>{(m.downloads || 0).toLocaleString("en-US")} downloads</span>
+                          <span>·</span>
                           <span>{formatSize(m.size)}</span>
                           {m.license && (
                             <>
@@ -1869,6 +3347,31 @@ export default function App() {
                       </div>
                     </div>
                     <p className="guide-text">{m.description}</p>
+                    {maintenance && (
+                      <div
+                        className="needs-game-notice"
+                        style={{
+                          background: "rgba(217, 119, 6, 0.14)",
+                          borderColor: "rgba(217, 119, 6, 0.45)",
+                          color: "#fbbf24",
+                        }}
+                      >
+                        <strong>Maintenance Required:</strong>{" "}
+                        {m.maintenanceNotes || "This mod currently requires an update from its author before it can be installed."}
+                      </div>
+                    )}
+                    {m.warning && m.warning.trim() && (
+                      <div
+                        className="needs-game-notice"
+                        style={{
+                          background: "rgba(217, 119, 6, 0.12)",
+                          borderColor: "rgba(245, 158, 11, 0.45)",
+                          color: "#fcd34d",
+                        }}
+                      >
+                        <strong>Security Notice:</strong> {m.warning}
+                      </div>
+                    )}
                     {author.socials.length > 0 && (
                       <div className="author-socials">
                         {author.socials.map(([label, url]) => (
@@ -1884,7 +3387,7 @@ export default function App() {
                         ))}
                       </div>
                     )}
-                    {!comingSoon && !state.gameDir && (
+                    {!comingSoon && !maintenance && !state.gameDir && (
                       <div className="needs-game-notice">
                         You need to select game exe first
                       </div>
@@ -1904,6 +3407,14 @@ export default function App() {
                           disabled
                         >
                           Coming Soon
+                        </button>
+                      ) : maintenance && !m.installed ? (
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          disabled
+                        >
+                          Maintenance Required
                         </button>
                       ) : !m.compatible ? (
                         <button
@@ -1965,6 +3476,19 @@ export default function App() {
             })()}
           </div>
         )}
+
+        {/* KEY BINDINGS TAB */}
+        {tab === "keybinds" && (
+          <KeyBindings
+            installedMods={state.installedMods}
+            onSetKeybind={handleSetKeybind}
+            onResetKeybind={handleResetKeybind}
+            onAutoAssign={handleAutoAssignKeybinds}
+          />
+        )}
+
+        {/* CHANGELOG TAB */}
+        {tab === "changelog" && <Changelog currentVersion={state.version} />}
 
         {/* MOD SETTINGS TAB */}
         {tab === "installed" && (
@@ -2293,6 +3817,45 @@ export default function App() {
           </div>
         )}
 
+        {/* MY MODS TAB (developer account) */}
+        {tab === "mymods" && (
+          <MyMods
+            isNative={isNative}
+            signedIn={Boolean(state.devSignedIn)}
+            loading={Boolean(state.devLoading)}
+            busy={Boolean(state.devBusy)}
+            error={state.devError ?? null}
+            account={state.devAccount ?? null}
+            tokenShown={state.devTokenShown ?? null}
+            thumbPath={devThumb}
+            setThumbPath={setDevThumb}
+            copyText={copyText}
+            copiedKey={copiedKey}
+            onUploadNew={() => {
+              setSugUpdatesId(null);
+              setTab("upload");
+            }}
+            onUploadVersion={(m) => {
+              const author = normalizeAuthor(m.author);
+              const parts = m.version.split(".").map((x) => parseInt(x, 10));
+              const next =
+                parts.length === 3 && parts.every((x) => Number.isFinite(x))
+                  ? `${parts[0]}.${parts[1]}.${parts[2] + 1}`
+                  : m.version;
+              setSugUpdatesId(m.id);
+              setSugName(m.name);
+              setSugVersion(next);
+              setSugDesc(m.description);
+              setSugAuthor(author.name);
+              setSugSource(m.source || "");
+              setSugDll("");
+              setSugUi("");
+              setSugThumb("");
+              setTab("upload");
+            }}
+          />
+        )}
+
         {/* UPLOAD MOD (SUGGESTION) TAB */}
         {tab === "upload" && (
           <div className="view guide-view">
@@ -2306,6 +3869,17 @@ export default function App() {
             </div>
 
             <section className="card upload-form-card">
+              {sugUpdatesId && (
+                <div className="saved-banner dev-update-banner">
+                  <span>
+                    New version of <strong>{state.devAccount?.mods.find((m) => m.id === sugUpdatesId)?.name || sugUpdatesId}</strong>:
+                    it replaces the live mod once a moderator approves it.
+                  </span>
+                  <button type="button" className="btn-ghost btn-sm" onClick={() => setSugUpdatesId(null)}>
+                    Upload as a new mod instead
+                  </button>
+                </div>
+              )}
               {state.suggestionResult && (
                 <div className="saved-banner">{state.suggestionResult}</div>
               )}

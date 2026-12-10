@@ -36,10 +36,17 @@ pub static NvOptimusEnablement: u32 = 1;
 #[no_mangle]
 pub static AmdPowerXpressRequestHighPerformance: i32 = 1;
 
+mod beta_logs;
 #[cfg(windows)]
 mod d3d12;
 #[cfg(windows)]
+mod dev_account;
 mod emulator;
+mod foxhound_profile;
+mod keybinds;
+mod runtime;
+mod runtime_detect;
+mod saves;
 #[cfg(windows)]
 mod system;
 #[cfg(windows)]
@@ -80,7 +87,7 @@ fn license() -> String {
     format!(
         "viper.exe {version}: VIper, licensed under the GNU General Public License, version 3 or (at\n\
          your option) any later version, without any warranty. Complete source code:\n\
-         \x20 VIper:          https://github.com/viper-community/viper/tree/v{version}\n\
+         \x20 VIper:          https://gitlab.com/viper-mods-group/viper/-/tree/v{version}\n\
          \x20 VIctory-NVIDIA: https://github.com/trustno1-coder/VIctory-NVIDIA/tree/{VICTORY_REV}\n\
          \x20                 (fork of VIctory: https://github.com/Marvisak/VIctory)\n\
          The menu font is DejaVu Sans (license below).\n\n\
@@ -268,9 +275,30 @@ trait Report {
         _selected: Option<&str>,
         _saved: &[viper_patch::update::RuntimeEntry],
         _dir: &std::path::Path,
+        _recommendation: &runtime_detect::RuntimeRecommendation,
     ) {}
     /// Shows the "Become Beta Tester" toggle with its current state, persisted in `dir`.
     fn set_beta(&self, _enabled: bool, _dir: &std::path::Path) {}
+    /// Shows the "Show Console" toggle with its current state, persisted in `dir`.
+    fn set_show_console(&self, _enabled: bool) {}
+    /// Shows the "Offline Mode" toggle with its current state, persisted in `dir`.
+    fn set_offline_mode(&self, _enabled: bool) {}
+    /// Runs the VIper update check asynchronously in the background so Play is never blocked.
+    fn check_update_async(&self, _dir: &std::path::Path) {}
+    /// Initializes Performance Mode state and detected hardware summary in the launcher UI.
+    fn set_performance(
+        &self,
+        _enabled: bool,
+        _preload_jobs: u32,
+        _ram_gb: Option<u64>,
+        _vram_gb: Option<u64>,
+        _recommended: bool,
+        _recommended_jobs: u32,
+    ) {}
+    /// Initializes custom runtime env vars and extra CLI launch args in the launcher UI.
+    fn set_custom_runtime(&self, _env_vars: &str, _launch_args: &str) {}
+    /// Initializes unified saves state in the launcher UI.
+    fn set_share_saves(&self, _enabled: bool) {}
 }
 
 /// What the player picked before the game starts.
@@ -281,6 +309,7 @@ use ui::Choice;
 #[allow(dead_code)]
 enum Choice {
     Play,
+    QuickPlay,
     UpdateAndPlay,
     UpdateOnly,
     WithoutMods,
@@ -330,11 +359,46 @@ impl Report for ui::Progress {
         selected: Option<&str>,
         saved: &[viper_patch::update::RuntimeEntry],
         dir: &std::path::Path,
+        recommendation: &runtime_detect::RuntimeRecommendation,
     ) {
-        ui::Progress::set_runtimes(self, selected, saved, dir);
+        ui::Progress::set_runtimes(self, selected, saved, dir, recommendation.clone());
     }
     fn set_beta(&self, enabled: bool, dir: &std::path::Path) {
         ui::Progress::set_beta(self, enabled, dir);
+    }
+    fn set_show_console(&self, enabled: bool) {
+        ui::Progress::set_show_console(self, enabled);
+    }
+    fn set_offline_mode(&self, enabled: bool) {
+        ui::Progress::set_offline_mode(self, enabled);
+    }
+    fn check_update_async(&self, dir: &std::path::Path) {
+        ui::Progress::check_update_async(self, dir);
+    }
+    fn set_performance(
+        &self,
+        enabled: bool,
+        preload_jobs: u32,
+        ram_gb: Option<u64>,
+        vram_gb: Option<u64>,
+        recommended: bool,
+        recommended_jobs: u32,
+    ) {
+        ui::Progress::set_performance(
+            self,
+            enabled,
+            preload_jobs,
+            ram_gb,
+            vram_gb,
+            recommended,
+            recommended_jobs,
+        );
+    }
+    fn set_custom_runtime(&self, env_vars: &str, launch_args: &str) {
+        ui::Progress::set_custom_runtime(self, env_vars, launch_args);
+    }
+    fn set_share_saves(&self, enabled: bool) {
+        ui::Progress::set_share_saves(self, enabled);
     }
 }
 
@@ -397,10 +461,12 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
     let mut game: Option<PathBuf> = None;
     let mut runtime: Option<PathBuf> = None;
     let mut no_mods = false;
+    let mut cli_offline = false;
     let mut it = ours.into_iter();
     while let Some(a) = it.next() {
         match a.to_str() {
             Some("--no-mods") => no_mods = true,
+            Some("--offline") => cli_offline = true,
             Some("--runtime") => {
                 runtime = Some(it.next().ok_or("--runtime needs the path of a victory.exe")?.into());
             }
@@ -412,13 +478,44 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
 
     let program_dir = viper_patch::cli::program_dir();
     let was_beta = viper_patch::update::is_beta_tester(&program_dir);
+    let offline_mode = viper_patch::update::offline_mode(&program_dir) || cli_offline;
     r.set_beta(was_beta, &program_dir);
+    r.set_show_console(viper_patch::update::show_console(&program_dir));
+    r.set_offline_mode(offline_mode);
+    r.set_custom_runtime(
+        &viper_patch::update::custom_env_vars(&program_dir),
+        &viper_patch::update::custom_launch_args(&program_dir),
+    );
+    r.set_share_saves(viper_patch::update::share_saves(&program_dir));
+    #[cfg(windows)]
+    {
+        let (ram_gb, vram_gb, rec, rec_jobs) = system::performance_profile();
+        r.set_performance(
+            viper_patch::update::performance_mode(&program_dir),
+            viper_patch::update::preload_jobs(&program_dir),
+            ram_gb,
+            vram_gb,
+            rec,
+            rec_jobs,
+        );
+    }
+    #[cfg(windows)]
+    let recommendation = runtime_detect::recommend_runtime(&system::system_profile());
+    #[cfg(not(windows))]
+    let recommendation = runtime_detect::recommend_runtime(&runtime_detect::SystemProfile::default());
+    println!(
+        "runtime auto-detect: {} ({})",
+        recommendation.runtime.display_name(),
+        recommendation.reason
+    );
+
     let saved_runtimes = viper_patch::update::saved_runtimes(&program_dir);
-    let initial_selected = viper_patch::update::selected_runtime(&program_dir);
+    let initial_selected = viper_patch::update::selected_runtime_id(&program_dir);
     r.set_runtimes(
-        initial_selected.as_ref().map(|e| e.id.as_str()),
+        initial_selected.as_deref(),
         &saved_runtimes,
         &program_dir,
+        &recommendation,
     );
 
     let auto_play = std::env::var_os(AUTO_PLAY_ENV).is_some();
@@ -426,30 +523,9 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
         std::env::remove_var(AUTO_PLAY_ENV);
     }
     let interactive = args.is_empty() && std::env::var_os(RELAUNCH_ENV).is_none() && !auto_play;
-    if std::env::var_os(RELAUNCH_ENV).is_none() {
-        r.step(STEP_UPDATE);
-        r.status("Looking for a newer VIper...");
-        if interactive {
-            let opts = viper_patch::update::Options::default();
-            match viper_patch::update::check_offer(&program_dir, &opts) {
-                Ok(Some(offer)) => {
-                    println!("update available: {} -> {}", offer.current, offer.version);
-                    r.set_update_available(Some(offer));
-                }
-                Ok(None) => {}
-                Err(e) => eprintln!("VIper: update check skipped: {e}"),
-            }
-        } else if !auto_play {
-            if let Some(code) = update(args, true, false)? {
-                return Ok(code);
-            }
-        }
-    } else {
-        // The game restarting itself: no update in between.
-        r.skip(STEP_UPDATE);
-    }
-    r.offer_switch(switch_offer());
 
+    // Resolve and report the saved/local game executable FIRST (before any network calls)
+    // so the launcher never looks like it forgot the user's game .exe while checking for updates.
     let already_patched = game.as_ref().is_some_and(|p| std::fs::read(p).is_ok_and(|b| inspect(&b).is_ok()));
     if game.is_none() {
         // Check locally first, then fall back to the last user-selected game .exe, without
@@ -479,7 +555,29 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
         game = Some(abs);
     }
 
-    // Double-clicked (no options, not a restart): Play / Update & Play / Update / Without mods.
+    if std::env::var_os(RELAUNCH_ENV).is_none() && !offline_mode {
+        if interactive {
+            // Run the update check asynchronously so Play is immediately available even on
+            // slow or flaky connections.
+            r.skip(STEP_UPDATE);
+            r.check_update_async(&program_dir);
+        } else if !auto_play {
+            r.step(STEP_UPDATE);
+            r.status("Looking for a newer VIper...");
+            if let Some(code) = update(args, true, false)? {
+                return Ok(code);
+            }
+        } else {
+            r.skip(STEP_UPDATE);
+        }
+    } else {
+        // The game restarting itself, or Offline Mode: no update check.
+        r.skip(STEP_UPDATE);
+    }
+    r.offer_switch(switch_offer());
+
+    // Double-clicked (no options, not a restart): Play / Quick Play / Update & Play / Update / Without mods.
+    let mut quick_play = false;
     if interactive {
         #[cfg_attr(not(windows), allow(unused_mut))]
         let mut text = vec![match &game {
@@ -510,6 +608,7 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
                 return Ok(0);
             }
             Choice::WithoutMods => no_mods = true,
+            Choice::QuickPlay => quick_play = true,
             Choice::Switch => return switch_version(args),
             Choice::Play => {}
         }
@@ -559,66 +658,125 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
     };
 
     enum ChosenRuntime {
-        BuiltIn,
+        Managed {
+            runtime: runtime::ManagedRuntime,
+            pinned_tag: Option<String>,
+        },
         Victory(PathBuf),
         Custom { name: String, command: String },
     }
+    let selected_id = viper_patch::update::selected_runtime_id(&program_dir);
     let chosen_runtime = if let Some(rt) = runtime {
         ChosenRuntime::Victory(rt)
-    } else if let Some(entry) = viper_patch::update::selected_runtime(&program_dir) {
-        match entry.kind {
-            viper_patch::update::RuntimeKind::Victory { path } => ChosenRuntime::Victory(PathBuf::from(path)),
-            viper_patch::update::RuntimeKind::Custom { command } => ChosenRuntime::Custom {
-                name: entry.name,
-                command,
-            },
-        }
-    } else if let Some(rt) = runtime_setting(&game_dir) {
-        ChosenRuntime::Victory(rt)
     } else {
-        ChosenRuntime::BuiltIn
-    };
-    let is_builtin = matches!(chosen_runtime, ChosenRuntime::BuiltIn);
-
-    // Download the default victory.exe from trustno1-coder/VIctory-NVIDIA (and Microsoft's D3D12
-    // Agility SDK on Windows 10 / older Windows 11 where the inbox D3D12 stops before Shader Model
-    // 6.6) on demand when using the default runtime.
-    #[cfg(windows)]
-    let default_victory_exe = if is_builtin {
-        if !emulator::is_installed(&program_dir) || d3d12::needs_agility_sdk(&program_dir) {
-            r.step(STEP_EMU);
-            let path = emulator::ensure_downloaded(&program_dir, &|msg| r.status(msg))?;
-            if d3d12::needs_agility_sdk(&program_dir) {
-                d3d12::ensure_agility_sdk(&program_dir, &|msg| r.status(msg))?;
+        match runtime::RuntimeSelection::parse(selected_id.as_deref()) {
+            runtime::RuntimeSelection::Managed {
+                runtime,
+                pinned_tag,
+            } => ChosenRuntime::Managed {
+                runtime,
+                pinned_tag,
+            },
+            runtime::RuntimeSelection::Saved(_) => {
+                if let Some(entry) = viper_patch::update::selected_runtime(&program_dir) {
+                    match entry.kind {
+                        viper_patch::update::RuntimeKind::Victory { path } => {
+                            ChosenRuntime::Victory(PathBuf::from(path))
+                        }
+                        viper_patch::update::RuntimeKind::Custom { command } => {
+                            ChosenRuntime::Custom {
+                                name: entry.name,
+                                command,
+                            }
+                        }
+                    }
+                } else {
+                    ChosenRuntime::Managed {
+                        runtime: recommendation.runtime,
+                        pinned_tag: None,
+                    }
+                }
             }
-            Some(path)
-        } else {
-            r.skip(STEP_EMU);
-            Some(emulator::exe_path(&program_dir))
+            runtime::RuntimeSelection::Auto => {
+                if let Some(rt) = runtime_setting(&game_dir) {
+                    ChosenRuntime::Victory(rt)
+                } else {
+                    ChosenRuntime::Managed {
+                        runtime: recommendation.runtime,
+                        pinned_tag: None,
+                    }
+                }
+            }
         }
+    };
+    let active_managed = match &chosen_runtime {
+        ChosenRuntime::Managed { runtime, .. } => Some(*runtime),
+        _ => None,
+    };
+
+    // Keep the chosen managed runtime up to date, and fetch Microsoft's D3D12 Agility SDK on
+    // Windows 10 / older Windows 11 where the inbox D3D12 stops before Shader Model 6.6.
+    #[cfg(windows)]
+    let managed_exe = if let ChosenRuntime::Managed {
+        runtime: rt,
+        ref pinned_tag,
+    } = chosen_runtime
+    {
+        r.step(STEP_EMU);
+        let path = emulator::ensure_version_for(
+            &program_dir,
+            rt,
+            pinned_tag.as_deref(),
+            &|msg| r.status(msg),
+        )?;
+        let selected_id = viper_patch::update::selected_runtime_id(&program_dir);
+        r.set_runtimes(
+            selected_id.as_deref(),
+            &saved_runtimes,
+            &program_dir,
+            &recommendation,
+        );
+        if d3d12::needs_agility_sdk(&program_dir) {
+            d3d12::ensure_agility_sdk(&program_dir, &|msg| r.status(msg))?;
+        }
+        // For subfolder runtimes like FoxHound, ensure D3D12\D3D12Core.dll resolves beside the exe.
+        if let Some(rt_dir) = path.parent() {
+            let src_core = program_dir.join("D3D12").join("D3D12Core.dll");
+            let dst_core = rt_dir.join("D3D12").join("D3D12Core.dll");
+            if src_core.is_file() && rt_dir != program_dir && !dst_core.is_file() {
+                if let Some(p) = dst_core.parent() {
+                    let _ = std::fs::create_dir_all(p);
+                }
+                if std::fs::hard_link(&src_core, &dst_core).is_err() {
+                    let _ = std::fs::copy(&src_core, &dst_core);
+                }
+            }
+        }
+        Some(path)
     } else {
         r.skip(STEP_EMU);
         None
     };
     #[cfg(not(windows))]
-    let default_victory_exe: Option<PathBuf> = {
-        let _ = is_builtin;
+    let managed_exe: Option<PathBuf> = {
+        let _ = active_managed;
         r.skip(STEP_EMU);
         None
     };
 
-    // Resolve wrapper executables (e.g. Kelvaroq.exe -> native/kelvaroq-engine.exe) and patch any
-    // victory.exe runtime's RETAIL_BUILD hash to match our patched game exe so VIctory's 1440p,
-    // DLSS, and build identification work without modifying the original binary.
+    // Resolve wrapper executables (e.g. Kelvaroq.exe -> native/kelvaroq-engine.exe), patch any
+    // victory.exe runtime's RETAIL_BUILD hash to match our patched game exe, and automatically
+    // adapt FoxHound's profile.toml [image].blake3 when no embedded RETAIL_BUILD is present.
     let victory_source: Option<&std::path::Path> = match &chosen_runtime {
         ChosenRuntime::Victory(rt) => Some(rt.as_path()),
-        ChosenRuntime::BuiltIn => default_victory_exe.as_deref(),
+        ChosenRuntime::Managed { .. } => managed_exe.as_deref(),
         ChosenRuntime::Custom { .. } => None,
     };
+    let mut foxhound_profile_dir: Option<PathBuf> = None;
     let launch_victory = match victory_source {
         Some(rt) => {
             r.step(STEP_PATCH_VICTORY);
-            r.status("Patching VIctory to allow modded game exe...");
+            r.status("Patching runtime to allow modded game exe...");
             let resolved = victory_patch::resolve_runtime_exe(rt);
             if resolved != rt {
                 println!(
@@ -628,7 +786,27 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
                 );
             }
             match victory_patch::prepare(&resolved, &exe, &program_dir) {
-                Ok(victory_patch::Outcome::Unchanged(p)) => Some(p),
+                Ok(victory_patch::Outcome::Unchanged(p)) => {
+                    match foxhound_profile::prepare(&p, &exe, &program_dir) {
+                        Ok(Some(foxhound_profile::ProfileOutcome::Cached(dir))) => {
+                            println!("using cached adapted FoxHound profile: {}", dir.display());
+                            foxhound_profile_dir = Some(dir);
+                        }
+                        Ok(Some(foxhound_profile::ProfileOutcome::Adapted { dir, source })) => {
+                            println!(
+                                "adapted FoxHound profile {} -> {}",
+                                source.display(),
+                                dir.display()
+                            );
+                            foxhound_profile_dir = Some(dir);
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            eprintln!("VIper: could not adapt FoxHound profile.toml: {e}");
+                        }
+                    }
+                    Some(p)
+                }
                 Ok(victory_patch::Outcome::Cached(p)) => {
                     println!("using cached patched VIctory runtime: {}", p.display());
                     Some(p)
@@ -662,54 +840,157 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
     r.step(STEP_START);
     let mut notes = Vec::new();
     #[cfg(windows)]
-    notes.extend(system::preflight(!is_builtin, gpu_pref_set));
+    notes.extend(system::preflight(active_managed, gpu_pref_set));
     notes.push(match &chosen_runtime {
         ChosenRuntime::Victory(rt) => format!("Starting the game with {}...", rt.display()),
         ChosenRuntime::Custom { name, .. } => format!("Starting the game with {name}..."),
-        ChosenRuntime::BuiltIn => "Starting the game...".into(),
+        ChosenRuntime::Managed {
+            runtime: rt,
+            pinned_tag: Some(tag),
+        } => format!("Starting the game with {} {tag}...", rt.display_name()),
+        ChosenRuntime::Managed {
+            runtime: rt,
+            pinned_tag: None,
+        } => format!("Starting the game with {}...", rt.display_name()),
     });
     r.status(&notes.join("\n"));
     println!("running {}", exe.display());
 
     // The game runs in a process of its own: when it stops, this one is still here to say why.
-    let use_victory_play = matches!(&chosen_runtime, ChosenRuntime::Victory(_))
+    if quick_play {
+        println!("quick play     skipping shader preload (using run --execute)");
+    }
+    let use_victory_play = !quick_play
+        && matches!(
+            &chosen_runtime,
+            ChosenRuntime::Victory(_) | ChosenRuntime::Managed { .. }
+        )
         && game_args.is_empty()
         && launch_victory.as_deref().is_some_and(victory_supports_play);
+    let show_console = viper_patch::update::show_console(&program_dir);
+    let perf_mode = viper_patch::update::performance_mode(&program_dir);
+    let configured_preload_jobs = viper_patch::update::preload_jobs(&program_dir);
+    let share_saves = viper_patch::update::share_saves(&program_dir);
+    let custom_env_pairs =
+        viper_patch::update::parse_custom_env_vars(&viper_patch::update::custom_env_vars(&program_dir));
+    let custom_args =
+        viper_patch::update::parse_custom_launch_args(&viper_patch::update::custom_launch_args(&program_dir));
+    if perf_mode {
+        println!("performance    Series S (720p) + 30 FPS cap enabled");
+    }
     let mut cmd = match &chosen_runtime {
-        ChosenRuntime::Victory(_) | ChosenRuntime::BuiltIn => {
+        ChosenRuntime::Victory(_) | ChosenRuntime::Managed { .. } => {
             let bin = launch_victory
                 .as_deref()
                 .ok_or_else(|| "running the game needs Windows; the patched file is ready".to_owned())?;
-            let mut c = std::process::Command::new(bin);
-            if use_victory_play {
-                println!("runtime        {} play {}", bin.display(), exe.display());
-                c.arg("play").arg(&exe);
-                c.stdin(std::process::Stdio::null());
-            } else {
-                c.arg("run").arg(&exe).arg("--execute");
-                c.args(&game_args);
-            }
-            // A VIctory build is a console program: no console window on the player's screen
-            // (its output goes to the launcher's log).
+            let uses_console_series_s = matches!(
+                active_managed,
+                Some(
+                    runtime::ManagedRuntime::ReVictory
+                        | runtime::ManagedRuntime::Larp
+                        | runtime::ManagedRuntime::LarpAmd
+                )
+            ) || bin
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("larp"));
             #[cfg(windows)]
-            {
+            let c = if show_console {
                 use std::os::windows::process::CommandExt;
+                let mut inner = format!("\"{}\" ", bin.display());
+                if use_victory_play {
+                    let perf_flags = if perf_mode { "--series-s --fps 30 " } else { "" };
+                    println!("runtime        {} play {}{} (console)", bin.display(), perf_flags, exe.display());
+                    inner.push_str(&format!("play {perf_flags}\"{}\"", exe.display()));
+                } else {
+                    let console_flag = if uses_console_series_s && perf_mode { " --console series-s" } else { "" };
+                    println!("runtime        {} run {} --execute{} (console)", bin.display(), exe.display(), console_flag);
+                    inner.push_str(&format!("run \"{}\" --execute{console_flag}", exe.display()));
+                    for a in &game_args {
+                        let s = a.to_string_lossy();
+                        if s.contains(' ') || s.contains('\t') {
+                            inner.push_str(&format!(" \"{s}\""));
+                        } else {
+                            inner.push_str(&format!(" {s}"));
+                        }
+                    }
+                }
+                append_shell_args(&mut inner, &custom_args);
+                let wrapped = format!(
+                    "\"title VIper Console & {inner} >CON 2>&1 & echo. >CON & echo [VIper] Game exited. Press any key to close... >CON & pause >nul <CON\""
+                );
+                let mut c = std::process::Command::new("cmd");
+                c.arg("/C").raw_arg(&wrapped);
+                c.creation_flags(0x0000_0010); // CREATE_NEW_CONSOLE
+                c
+            } else {
+                use std::os::windows::process::CommandExt;
+                let mut c = std::process::Command::new(bin);
+                if use_victory_play {
+                    println!("runtime        {} play {}", bin.display(), exe.display());
+                    c.arg("play");
+                    if perf_mode {
+                        c.arg("--series-s").arg("--fps").arg("30");
+                    }
+                    c.arg(&exe);
+                    c.args(&custom_args);
+                    c.stdin(std::process::Stdio::null());
+                } else {
+                    c.arg("run").arg(&exe).arg("--execute");
+                    if uses_console_series_s && perf_mode {
+                        c.arg("--console").arg("series-s");
+                    }
+                    c.args(&game_args);
+                    c.args(&custom_args);
+                }
                 c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-            }
+                c
+            };
+            #[cfg(not(windows))]
+            let c = {
+                let _ = show_console;
+                let mut c = std::process::Command::new(bin);
+                if use_victory_play {
+                    println!("runtime        {} play {}", bin.display(), exe.display());
+                    c.arg("play");
+                    if perf_mode {
+                        c.arg("--series-s").arg("--fps").arg("30");
+                    }
+                    c.arg(&exe);
+                    c.args(&custom_args);
+                    c.stdin(std::process::Stdio::null());
+                } else {
+                    c.arg("run").arg(&exe).arg("--execute");
+                    if uses_console_series_s && perf_mode {
+                        c.arg("--console").arg("series-s");
+                    }
+                    c.args(&game_args);
+                    c.args(&custom_args);
+                }
+                c
+            };
             c
         }
         ChosenRuntime::Custom { command, .. } => {
             let exe_str = exe.to_string_lossy();
-            let expanded = if command.contains("{exe}") {
+            let mut expanded = if command.contains("{exe}") {
                 command.replace("{exe}", &exe_str)
             } else {
                 format!("{command} \"{exe_str}\"")
             };
+            append_shell_args(&mut expanded, &custom_args);
             #[cfg(windows)]
             let c = {
                 use std::os::windows::process::CommandExt;
+                // Windows `cmd /C` strips the first and last `"` whenever there are >2 quotes in
+                // the command line (e.g. `"C:\Grand Theft Auto VI\...\larp.exe" ... "C:\...\exe"`),
+                // so wrap in an outer pair of quotes whenever `expanded` already contains quotes.
+                let wrapped = if expanded.contains('"') {
+                    format!("\"{expanded}\"")
+                } else {
+                    expanded.clone()
+                };
                 let mut c = std::process::Command::new("cmd");
-                c.arg("/C").raw_arg(&expanded);
+                c.arg("/C").raw_arg(&wrapped);
                 c
             };
             #[cfg(not(windows))]
@@ -727,23 +1008,221 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
     if std::env::var_os("VICTORY_LOG").is_none() && std::env::var_os("RUST_LOG").is_none() {
         cmd.env("VICTORY_LOG", "warn");
     }
+    // Darner, VIctory, and LARP honor *_ALLOW_MODDED=1 for 1440p and upscaler patches alongside
+    // RETAIL_BUILD patching.
+    cmd.env("DARNER_ALLOW_MODDED", "1");
+    cmd.env("VICTORY_ALLOW_MODDED", "1");
+    cmd.env("LARP_ALLOW_MODDED", "1");
+    if let Some(ref profile_dir) = foxhound_profile_dir {
+        cmd.env("VICTORY_TITLE_PROFILE_DIR", profile_dir);
+    }
     #[cfg(windows)]
-    match &chosen_runtime {
-        ChosenRuntime::BuiltIn => tuned::apply(&mut cmd, &program_dir, &exe, Some(&program_dir)),
-        ChosenRuntime::Victory(rt) if !use_victory_play => {
-            tuned::apply(&mut cmd, &program_dir, &exe, rt.parent())
+    {
+        let eff_jobs = if configured_preload_jobs > 0 {
+            Some(configured_preload_jobs)
+        } else if perf_mode {
+            Some(system::performance_profile().3)
+        } else {
+            None
+        };
+        if let Some(jobs) = eff_jobs {
+            println!("preload jobs   VICTORY_PRELOAD_JOBS={jobs}");
+            cmd.env("VICTORY_PRELOAD_JOBS", jobs.to_string());
         }
-        ChosenRuntime::Victory(_) | ChosenRuntime::Custom { .. } => {}
+    }
+    #[cfg(not(windows))]
+    {
+        if configured_preload_jobs > 0 {
+            cmd.env("VICTORY_PRELOAD_JOBS", configured_preload_jobs.to_string());
+        }
+    }
+    match &chosen_runtime {
+        ChosenRuntime::Managed {
+            runtime: runtime::ManagedRuntime::ReVictory,
+            ..
+        } => {
+            runtime::apply_revictory_defaults(&mut cmd, perf_mode);
+        }
+        ChosenRuntime::Managed {
+            runtime: runtime::ManagedRuntime::Larp | runtime::ManagedRuntime::LarpAmd,
+            ..
+        } => {
+            if perf_mode && std::env::var_os("LARP_FRAME_RATE").is_none() {
+                cmd.env("LARP_FRAME_RATE", "30");
+            }
+        }
+        ChosenRuntime::Managed {
+            runtime: runtime::ManagedRuntime::Darner | runtime::ManagedRuntime::VictoryNvidia,
+            ..
+        } if !use_victory_play => {
+            #[cfg(windows)]
+            tuned::apply(&mut cmd, &program_dir, &exe, Some(&program_dir));
+            if perf_mode {
+                cmd.env("VICTORY_FPS", "30");
+                cmd.env("VICTORY_CONSOLE", "series_s");
+            }
+        }
+        ChosenRuntime::Victory(rt) if !use_victory_play => {
+            let is_external_larp = rt
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("larp"));
+            if is_external_larp {
+                if perf_mode && std::env::var_os("LARP_FRAME_RATE").is_none() {
+                    cmd.env("LARP_FRAME_RATE", "30");
+                }
+            } else {
+                #[cfg(windows)]
+                if foxhound_profile_dir.is_none() {
+                    tuned::apply(&mut cmd, &program_dir, &exe, rt.parent());
+                }
+                if perf_mode {
+                    cmd.env("VICTORY_FPS", "30");
+                    cmd.env("VICTORY_CONSOLE", "series_s");
+                }
+            }
+        }
+        _ => {}
+    }
+    // Auto-populate LARP/CNF env vars (LARP_DLSS_PATH, LARP_FSR_PATH, LARP_SHADER_REPLACE,
+    // LARP_CACHE_DIR, LARP_DATA_DIR, plus DLSS_PATH/DLSSG_PATH/FSR_PATH) when launching a managed
+    // or custom LARP runtime (`larp.exe`) whose directory contains sibling `dlss`, `dlssg`, `fsr`,
+    // or `shader-replace` folders, unless the user already set them in the environment.
+    let runtime_exe_path: Option<PathBuf> = match &chosen_runtime {
+        ChosenRuntime::Victory(rt) => Some(rt.clone()),
+        ChosenRuntime::Custom { command, .. } => {
+            let trimmed = command.trim();
+            let exe_token = if let Some(rest) = trimmed.strip_prefix('"') {
+                rest.split('"').next().unwrap_or("")
+            } else {
+                trimmed.split_whitespace().next().unwrap_or("")
+            };
+            (!exe_token.is_empty()).then(|| PathBuf::from(exe_token))
+        }
+        ChosenRuntime::Managed {
+            runtime: runtime::ManagedRuntime::Larp | runtime::ManagedRuntime::LarpAmd,
+            ..
+        } => managed_exe.clone(),
+        ChosenRuntime::Managed { .. } => None,
+    };
+    if let Some(ref rt_exe) = runtime_exe_path {
+        let is_larp = rt_exe
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase().contains("larp"))
+            .unwrap_or(false);
+        if let Some(rt_dir) = rt_exe.parent().filter(|d| !d.as_os_str().is_empty()) {
+            // Ensure sibling DLLs next to the original runtime (e.g. `LARP\bin\*.dll`) remain
+            // discoverable when launching a cached patched copy from a `.viper-rt-*` subfolder.
+            if let Some(cur_path) = std::env::var_os("PATH") {
+                let mut paths: Vec<PathBuf> = vec![rt_dir.to_path_buf()];
+                paths.extend(std::env::split_paths(&cur_path));
+                if let Ok(joined) = std::env::join_paths(paths) {
+                    cmd.env("PATH", joined);
+                }
+            }
+            let dlss_dir = rt_dir.join("dlss");
+            let fsr_dir = rt_dir.join("fsr");
+            let dlssg_dir = rt_dir.join("dlssg");
+            let shader_replace_dir = rt_dir.join("shader-replace");
+            for (env_key, candidate) in [
+                ("DLSS_PATH", &dlss_dir),
+                ("DLSSG_PATH", if dlssg_dir.is_dir() { &dlssg_dir } else { &dlss_dir }),
+                ("FSR_PATH", &fsr_dir),
+                ("LARP_DLSS_PATH", &dlss_dir),
+                ("LARP_FSR_PATH", &fsr_dir),
+                ("LARP_SHADER_REPLACE", &shader_replace_dir),
+            ] {
+                if std::env::var_os(env_key).is_none() && candidate.is_dir() {
+                    cmd.env(env_key, candidate);
+                }
+            }
+            if is_larp {
+                if std::env::var_os("LARP_SDL_PATH").is_none() && rt_dir.join("SDL3.dll").is_file() {
+                    cmd.env("LARP_SDL_PATH", rt_dir);
+                }
+                // LARP's bin/launch.ps1 puts cache/ and data/ under the parent of bin/.
+                let larp_root = rt_dir.parent().unwrap_or(rt_dir);
+                if std::env::var_os("LARP_CACHE_DIR").is_none() {
+                    let dir = larp_root.join("cache");
+                    let _ = std::fs::create_dir_all(&dir);
+                    cmd.env("LARP_CACHE_DIR", &dir);
+                }
+                if !share_saves && std::env::var_os("LARP_DATA_DIR").is_none() {
+                    let dir = larp_root.join("data");
+                    let _ = std::fs::create_dir_all(&dir);
+                    cmd.env("LARP_DATA_DIR", &dir);
+                }
+            }
+        }
+    }
+    // Unified saves across all runtimes: point VIctory, Darner, and LARP at one shared folder
+    // unless the user disabled sharing or explicitly set an override in env / Custom Runtime Settings.
+    if share_saves {
+        if let Some(shared) = saves::shared_saves_dir() {
+            saves::maybe_auto_seed_shared_saves(
+                &shared,
+                &saved_runtimes,
+                Some(&game_dir),
+                &program_dir,
+            );
+            let _ = std::fs::create_dir_all(&shared);
+            println!("saves          shared ({})", shared.display());
+            for env_key in ["VICTORY_DATA_DIR", "DARNER_DATA_DIR", "LARP_DATA_DIR"] {
+                let in_custom = custom_env_pairs
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case(env_key));
+                if std::env::var_os(env_key).is_none() && !in_custom {
+                    cmd.env(env_key, &shared);
+                }
+            }
+        }
+    }
+    // Apply user-configured custom CLI args (logged here) and environment variables last so
+    // user overrides always win over launcher defaults.
+    if !custom_args.is_empty() {
+        println!("custom args    {}", custom_args.join(" "));
+    }
+    for (k, v) in &custom_env_pairs {
+        println!("custom env     {k}={v}");
+        cmd.env(k, v);
     }
     let mut child = cmd.spawn().map_err(|e| match &chosen_runtime {
         ChosenRuntime::Victory(rt) => format!("Cannot start the runtime {}: {e}", rt.display()),
         ChosenRuntime::Custom { name, .. } => format!("Cannot start custom runtime {name}: {e}"),
-        ChosenRuntime::BuiltIn => format!("Cannot start the game: {e}"),
+        ChosenRuntime::Managed { runtime, .. } => {
+            format!("Cannot start {}: {e}", runtime.display_name())
+        }
     })?;
     r.started(child.id());
     let status = child.wait().map_err(|e| format!("lost the game's process: {e}"))?;
     // All 32 bits of the Windows process status.
-    Ok(status.code().unwrap_or(1))
+    let exit_code = status.code().unwrap_or(1);
+    if !offline_mode && viper_patch::update::is_beta_tester(&program_dir) {
+        let rt_label = match &chosen_runtime {
+            ChosenRuntime::Managed { runtime, .. } => runtime.display_name().to_string(),
+            ChosenRuntime::Custom { name, .. } => format!("custom:{name}"),
+            ChosenRuntime::Victory(p) => p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "victory".into()),
+        };
+        if let Some(log_id) = beta_logs::upload_session_logs(&program_dir, &game_dir, &rt_label, exit_code) {
+            println!("beta logs uploaded: {log_id} (24h retention)");
+        }
+    }
+    Ok(exit_code)
+}
+
+/// Appends extra CLI arguments to a shell command line (`cmd /C` or `sh -c`), quoting tokens that
+/// contain whitespace or quotes.
+fn append_shell_args(buf: &mut String, args: &[String]) {
+    for a in args {
+        if a.is_empty() || a.chars().any(|c| c.is_whitespace() || c == '"') {
+            let escaped = a.replace('"', "\\\"");
+            buf.push_str(&format!(" \"{escaped}\""));
+        } else {
+            buf.push_str(&format!(" {a}"));
+        }
+    }
 }
 
 /// Returns true when an external `victory.exe` supports the `play` subcommand (VIctory-NVIDIA's

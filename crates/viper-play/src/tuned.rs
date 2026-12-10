@@ -63,8 +63,10 @@ const SET: &[(&str, &str)] = &[
     // Support both GameInput synthetic Xbox pads and DualSense HID pads simultaneously
     ("VICTORY_GAMEPAD_SHIM", "1"),
     ("VICTORY_DUALSENSE", "1"),
-    // Native semantic CControl Keyboard & Mouse input (separate from Xbox pad button mapping)
-    ("VIPER_KBM", "1"),
+    // The window captures the mouse so it can look and steer without a trip to the F1 menu
+    // (a choice saved from F1 still overrides these).
+    ("VICTORY_MOUSE_CAPTURE", "1"),
+    ("VICTORY_MOUSE_WARP", "1"),
 ];
 
 /// Path/log settings preserved from the outer environment; every other inherited `VICTORY_*`

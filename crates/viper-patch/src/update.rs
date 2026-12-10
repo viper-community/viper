@@ -54,15 +54,9 @@ pub const CODEBERG_RELEASES_URL: &str = "https://codeberg.org/viper-community/vi
 /// Redundant mirror of the releases (GitHub).
 pub const GITHUB_RELEASES_URL: &str = "https://github.com/viper-community/viper/releases/latest/download";
 
-/// Where release `tag`'s file `name` can also be downloaded: GitLab, Codeberg, viper-mods.com and
-/// GitHub. Every download is checked against the signed manifest's hash, so any copy will do.
-fn mirror_urls(tag: &str, name: &str) -> [String; 4] {
-    [
-        format!("https://gitlab.com/viper-mods-group/viper/-/releases/{tag}/downloads/{name}"),
-        format!("https://codeberg.org/viper-community/viper/releases/download/{tag}/{name}"),
-        format!("https://viper-mods.com/releases/{tag}/{name}"),
-        format!("https://github.com/viper-community/viper/releases/download/{tag}/{name}"),
-    ]
+/// Where release `tag`'s binary `name` is downloaded from: `viper-mods.com` only.
+fn mirror_urls(tag: &str, name: &str) -> [String; 1] {
+    [format!("https://viper-mods.com/releases/{tag}/{name}")]
 }
 
 /// Downloads `url` and checks it; if that fails, tries the same file of release `v{version}` on
@@ -199,15 +193,40 @@ struct UpdateState {
     /// Selected runtime id (empty = built-in VIctory).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     selected_runtime: String,
-    /// Previously added VIctory / custom runtimes.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    runtimes: Vec<RuntimeEntry>,
     /// The version the player went back from ([`roll_back`]): not offered again (a newer one is).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     went_back_from: String,
     /// Last user-selected game `.exe` path, remembered across launches.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     game_exe: String,
+    /// Show the VIctory console window (with pause on exit/crash) when launching the game.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    show_console: bool,
+    /// Skip automatic VIper update checks on startup/launch (for offline play or rapid mod testing).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    offline_mode: bool,
+    /// One-click Performance Mode for lower-spec PCs (Series S 720p / 30 FPS + lighter preload).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    performance_mode: bool,
+    /// Optional cap on VIctory shader compilation workers (`VICTORY_PRELOAD_JOBS`); 0 = Auto.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    preload_jobs: u32,
+    /// Custom runtime environment variables (newline-separated `KEY=VALUE` lines, `#` comments ignored).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    custom_env_vars: String,
+    /// Extra CLI arguments appended to the runtime command (whitespace / shell-quoted).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    custom_launch_args: String,
+    /// Share one save folder across all runtimes (default `true` when unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    share_saves: Option<bool>,
+    /// Previously added VIctory / custom runtimes (must stay last: TOML requires tables/arrays-of-tables after scalars).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    runtimes: Vec<RuntimeEntry>,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 /// The last user-selected game `.exe` path remembered in `dir`, if any.
@@ -239,27 +258,282 @@ pub fn set_beta_tester(dir: &Path, enabled: bool) -> Result<(), String> {
     state.save(dir)
 }
 
+/// Whether the "Show Console" toggle is enabled in `dir`.
+pub fn show_console(dir: &Path) -> bool {
+    UpdateState::load(dir).show_console
+}
+
+/// Enables or disables the "Show Console" toggle in `dir`.
+pub fn set_show_console(dir: &Path, enabled: bool) -> Result<(), String> {
+    let mut state = UpdateState::load(dir);
+    state.show_console = enabled;
+    state.save(dir)
+}
+
+/// Whether Offline Mode is enabled in `dir` (skips automatic VIper update checks).
+pub fn offline_mode(dir: &Path) -> bool {
+    UpdateState::load(dir).offline_mode
+}
+
+/// Enables or disables Offline Mode in `dir`.
+pub fn set_offline_mode(dir: &Path, enabled: bool) -> Result<(), String> {
+    let mut state = UpdateState::load(dir);
+    state.offline_mode = enabled;
+    state.save(dir)
+}
+
+/// Whether Performance Mode (Series S 720p / 30 FPS) is enabled in `dir`.
+pub fn performance_mode(dir: &Path) -> bool {
+    UpdateState::load(dir).performance_mode
+}
+
+/// Enables or disables Performance Mode in `dir`.
+pub fn set_performance_mode(dir: &Path, enabled: bool) -> Result<(), String> {
+    let mut state = UpdateState::load(dir);
+    state.performance_mode = enabled;
+    state.save(dir)
+}
+
+/// Configured `VICTORY_PRELOAD_JOBS` worker cap (`0` = Auto).
+pub fn preload_jobs(dir: &Path) -> u32 {
+    UpdateState::load(dir).preload_jobs
+}
+
+/// Sets the `VICTORY_PRELOAD_JOBS` worker cap (`0` = Auto).
+pub fn set_preload_jobs(dir: &Path, jobs: u32) -> Result<(), String> {
+    let mut state = UpdateState::load(dir);
+    state.preload_jobs = jobs;
+    state.save(dir)
+}
+
+/// Custom runtime environment variables (`KEY=VALUE` per line, `#` comments ignored).
+pub fn custom_env_vars(dir: &Path) -> String {
+    UpdateState::load(dir).custom_env_vars
+}
+
+/// Saves custom runtime environment variables (`KEY=VALUE` per line).
+pub fn set_custom_env_vars(dir: &Path, vars: &str) -> Result<(), String> {
+    let mut state = UpdateState::load(dir);
+    state.custom_env_vars = vars.to_string();
+    state.save(dir)
+}
+
+/// Custom extra CLI arguments appended to the runtime launch command.
+pub fn custom_launch_args(dir: &Path) -> String {
+    UpdateState::load(dir).custom_launch_args
+}
+
+/// Saves custom extra CLI arguments appended to the runtime launch command.
+pub fn set_custom_launch_args(dir: &Path, args: &str) -> Result<(), String> {
+    let mut state = UpdateState::load(dir);
+    state.custom_launch_args = args.to_string();
+    state.save(dir)
+}
+
+/// Whether saves are shared across all runtimes (defaults to `true`).
+pub fn share_saves(dir: &Path) -> bool {
+    UpdateState::load(dir).share_saves.unwrap_or(true)
+}
+
+/// Enables or disables sharing one save folder across all runtimes.
+pub fn set_share_saves(dir: &Path, enabled: bool) -> Result<(), String> {
+    let mut state = UpdateState::load(dir);
+    state.share_saves = Some(enabled);
+    state.save(dir)
+}
+
+/// Parses newline-separated `KEY=VALUE` lines, ignoring blank lines and `#` comments.
+///
+/// Outer matching single or double quotes around `VALUE` are stripped.
+pub fn parse_custom_env_vars(input: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for raw_line in input.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty() || key.contains(char::is_whitespace) || key.contains('\0') {
+            continue;
+        }
+        let val = val.trim();
+        let val = if val.len() >= 2
+            && ((val.starts_with('"') && val.ends_with('"'))
+                || (val.starts_with('\'') && val.ends_with('\'')))
+        {
+            &val[1..val.len() - 1]
+        } else {
+            val
+        };
+        out.push((key.to_string(), val.to_string()));
+    }
+    out
+}
+
+/// Parses whitespace-separated extra CLI arguments with single/double quote support.
+///
+/// Backslashes are preserved literally for Windows paths, except `\"` inside double quotes.
+pub fn parse_custom_launch_args(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '\\' && chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else if ch == '"' {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            None => {
+                if ch.is_whitespace() {
+                    if in_token {
+                        args.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                } else if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    in_token = true;
+                } else {
+                    cur.push(ch);
+                    in_token = true;
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    if in_token {
+        args.push(cur);
+    }
+    args
+}
+
+/// Prefix for a selected runtime id that pins a specific upstream `trustno1-coder/VIctory-NVIDIA`
+/// release tag (for example `"victory-release:v2026.11.28.03"`).
+pub const VICTORY_RELEASE_PREFIX: &str = "victory-release:";
+
+/// Prefix for a selected built-in managed runtime id (for example `"managed:revictory"` or
+/// `"managed:victory-nvidia:v2026.12.01.01"`).
+pub const MANAGED_RUNTIME_PREFIX: &str = "managed:";
+
+/// Explicit runtime id meaning "auto-detect best runtime for this PC" (persisted as empty string).
+pub const AUTO_RUNTIME_ID: &str = "auto";
+
+/// Known managed runtime slugs accepted in `"managed:<slug>[:<tag>]"`.
+pub const MANAGED_RUNTIME_SLUGS: [&str; 7] = [
+    "darner",
+    "larp",
+    "larp-amd",
+    "victory-nvidia",
+    "revictory",
+    "victory-xmem",
+    "foxhound",
+];
+
+fn is_valid_release_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 64
+        && !tag.contains("..")
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// Extracts the upstream VIctory release tag from a pinned runtime id (`"victory-release:<tag>"`),
+/// rejecting empty or unsafe tags.
+pub fn parse_victory_release_id(id: &str) -> Option<&str> {
+    let tag = id.strip_prefix(VICTORY_RELEASE_PREFIX)?.trim();
+    is_valid_release_tag(tag).then_some(tag)
+}
+
+/// Parses a managed runtime id (`"managed:<slug>"` or `"managed:<slug>:<tag>"`), returning
+/// `(slug, optional_pinned_tag)`.
+pub fn parse_managed_runtime_id(id: &str) -> Option<(&str, Option<&str>)> {
+    let rest = id.strip_prefix(MANAGED_RUNTIME_PREFIX)?;
+    let (slug, tag) = match rest.split_once(':') {
+        Some((s, t)) => {
+            let t = t.trim();
+            if !is_valid_release_tag(t) {
+                return None;
+            }
+            (s.trim(), Some(t))
+        }
+        None => (rest.trim(), None),
+    };
+    if !MANAGED_RUNTIME_SLUGS.contains(&slug) {
+        return None;
+    }
+    Some((slug, tag))
+}
+
 /// Previously added runtimes in `dir`.
 pub fn saved_runtimes(dir: &Path) -> Vec<RuntimeEntry> {
     UpdateState::load(dir).runtimes
 }
 
-/// The currently selected external/custom runtime (`None` means built-in VIctory).
+/// The currently selected runtime id in `dir` (`None` means Auto-detect best managed runtime).
+///
+/// Returns a `"managed:<slug>[:<tag>]"`, legacy `"victory-release:<tag>"`, or the `id` of a saved
+/// external/custom runtime entry.
+pub fn selected_runtime_id(dir: &Path) -> Option<String> {
+    let state = UpdateState::load(dir);
+    if state.selected_runtime.is_empty() || state.selected_runtime == AUTO_RUNTIME_ID {
+        return None;
+    }
+    if parse_managed_runtime_id(&state.selected_runtime).is_some()
+        || parse_victory_release_id(&state.selected_runtime).is_some()
+        || state.runtimes.iter().any(|r| r.id == state.selected_runtime)
+    {
+        Some(state.selected_runtime)
+    } else {
+        None
+    }
+}
+
+/// The currently pinned upstream VIctory release tag, if the player selected a specific version
+/// (`"victory-release:<tag>"`) rather than Auto, another managed runtime, or a custom runtime.
+pub fn selected_victory_release(dir: &Path) -> Option<String> {
+    let state = UpdateState::load(dir);
+    parse_victory_release_id(&state.selected_runtime).map(str::to_owned)
+}
+
+/// The currently selected external/custom runtime (`None` means Auto or a built-in managed runtime).
 pub fn selected_runtime(dir: &Path) -> Option<RuntimeEntry> {
     let state = UpdateState::load(dir);
-    if state.selected_runtime.is_empty() {
+    if state.selected_runtime.is_empty() || state.selected_runtime == AUTO_RUNTIME_ID {
         return None;
     }
     state.runtimes.into_iter().find(|r| r.id == state.selected_runtime)
 }
 
-/// Selects a runtime by `id` (`None` = built-in VIctory).
+/// Selects a runtime by `id` (`None` / `""` / `"auto"` = Auto-detect, `"managed:<slug>[:<tag>]"`
+/// = explicit managed runtime, `"victory-release:<tag>"` = legacy pinned VIctory-NVIDIA release,
+/// or a saved external/custom runtime id).
 pub fn select_runtime(dir: &Path, id: Option<&str>) -> Result<(), String> {
     let mut state = UpdateState::load(dir);
     match id {
-        None | Some("") => state.selected_runtime.clear(),
+        None | Some("") | Some(AUTO_RUNTIME_ID) => state.selected_runtime.clear(),
         Some(id) => {
-            if !state.runtimes.iter().any(|r| r.id == id) {
+            if parse_managed_runtime_id(id).is_none()
+                && parse_victory_release_id(id).is_none()
+                && !state.runtimes.iter().any(|r| r.id == id)
+            {
                 return Err(format!("unknown runtime `{id}`"));
             }
             state.selected_runtime = id.to_string();
@@ -870,12 +1144,12 @@ fn rename_retry(from: &Path, to: &Path) -> Result<(), String> {
 fn write_synced(path: &Path, data: &[u8]) -> Result<(), String> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|e| fetch::format_io_error("cannot create", parent, &e))?;
     }
-    let mut f = std::fs::File::create(path).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    let mut f = std::fs::File::create(path).map_err(|e| fetch::format_io_error("cannot write", path, &e))?;
     f.write_all(data)
         .and_then(|()| f.sync_all())
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+        .map_err(|e| fetch::format_io_error("cannot write", path, &e))
 }
 
 /// Runs `exe --self-test` and checks it reports `version`.
@@ -1293,5 +1567,78 @@ mod tests {
     fn self_test_line_matches() {
         assert_eq!(self_test("1.2.3").unwrap(), self_test_line("1.2.3"));
         assert!(self_test("junk").is_err());
+    }
+
+    #[test]
+    fn selects_and_validates_pinned_victory_release() {
+        let d = tmp("victory-release-select");
+        assert_eq!(parse_victory_release_id("victory-release:v2026.11.28.03"), Some("v2026.11.28.03"));
+        assert_eq!(parse_victory_release_id("victory-release:"), None);
+        assert_eq!(parse_victory_release_id("victory-release:../bad"), None);
+        assert_eq!(parse_victory_release_id("other-runtime"), None);
+
+        select_runtime(&d, Some("victory-release:v2026.11.28.03")).unwrap();
+        assert_eq!(selected_runtime_id(&d).as_deref(), Some("victory-release:v2026.11.28.03"));
+        assert_eq!(selected_victory_release(&d).as_deref(), Some("v2026.11.28.03"));
+        assert!(selected_runtime(&d).is_none());
+
+        assert!(select_runtime(&d, Some("victory-release:../evil")).is_err());
+        assert!(select_runtime(&d, Some("nonexistent-custom")).is_err());
+
+        select_runtime(&d, None).unwrap();
+        assert_eq!(selected_runtime_id(&d), None);
+        assert_eq!(selected_victory_release(&d), None);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn custom_runtime_settings_persist_and_parse() {
+        let d = tmp("custom-runtime-settings");
+        assert_eq!(custom_env_vars(&d), "");
+        assert_eq!(custom_launch_args(&d), "");
+
+        let env_text = "\n# comment line\nVICTORY_LOG=info\n  DARNER_FOO = \"bar baz\"  \nBAD LINE\n=empty_key\nLARP_DIR='C:\\Games\\GTA 6'\n";
+        let args_text = "--fps 60 --profile \"C:\\My Profiles\\fast.toml\" --tag='hello world' --escaped=\"a\\\"b\"";
+
+        set_custom_env_vars(&d, env_text).unwrap();
+        set_custom_launch_args(&d, args_text).unwrap();
+
+        assert_eq!(custom_env_vars(&d), env_text);
+        assert_eq!(custom_launch_args(&d), args_text);
+
+        assert_eq!(
+            parse_custom_env_vars(&custom_env_vars(&d)),
+            vec![
+                ("VICTORY_LOG".into(), "info".into()),
+                ("DARNER_FOO".into(), "bar baz".into()),
+                ("LARP_DIR".into(), "C:\\Games\\GTA 6".into()),
+            ]
+        );
+        assert_eq!(
+            parse_custom_launch_args(&custom_launch_args(&d)),
+            vec![
+                "--fps",
+                "60",
+                "--profile",
+                "C:\\My Profiles\\fast.toml",
+                "--tag=hello world",
+                "--escaped=a\"b",
+            ]
+        );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn share_saves_defaults_true_and_persists() {
+        let d = tmp("share-saves");
+        assert!(share_saves(&d), "share_saves should default to true");
+
+        set_share_saves(&d, false).unwrap();
+        assert!(!share_saves(&d), "share_saves=false should persist");
+
+        set_share_saves(&d, true).unwrap();
+        assert!(share_saves(&d), "share_saves=true should persist");
+
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

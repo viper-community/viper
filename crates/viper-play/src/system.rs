@@ -160,7 +160,10 @@ fn set_windows_gpu_preference(exe_path: &str) -> Result<bool, String> {
 }
 
 /// One line per point worth knowing before the game starts, for the window and the log.
-pub fn preflight(external_runtime: bool, gpu_pref_set: bool) -> Vec<String> {
+pub fn preflight(
+    managed_runtime: Option<crate::runtime::ManagedRuntime>,
+    gpu_pref_set: bool,
+) -> Vec<String> {
     let mut notes = Vec::new();
     let adapters = adapters();
     let best = adapters.iter().max_by_key(|a| a.dedicated_mb);
@@ -177,9 +180,10 @@ pub fn preflight(external_runtime: bool, gpu_pref_set: bool) -> Vec<String> {
             ""
         };
         println!(
-            "graphics adapter {i}: {} (vendor {:#06x}, {} MB dedicated){tag}",
+            "graphics adapter {i}: {} (vendor {:#06x}, device {:#06x}, {} MB dedicated){tag}",
             a.name,
             a.vendor,
+            a.device_id,
             a.dedicated_mb,
         );
     }
@@ -197,10 +201,18 @@ pub fn preflight(external_runtime: bool, gpu_pref_set: bool) -> Vec<String> {
                 }
             }
         }
-        if a.vendor == VENDOR_NVIDIA && !external_runtime {
-            println!(
-                "note: VIctory's support for NVIDIA cards is newer than for AMD ones; if the game stops \
-                 with \"device removed\", see the README (Troubleshoot Installation)"
+        if a.vendor == crate::runtime_detect::VENDOR_AMD
+            && matches!(
+                managed_runtime,
+                Some(
+                    crate::runtime::ManagedRuntime::Darner
+                        | crate::runtime::ManagedRuntime::VictoryNvidia
+                )
+            )
+        {
+            notes.push(
+                "Tip: AMD GPU detected — try switching Runtime to ReVIctory (AMD), LARP (AMD), or Auto if you hit crashes."
+                    .into(),
             );
         }
     }
@@ -216,7 +228,39 @@ pub fn preflight(external_runtime: bool, gpu_pref_set: bool) -> Vec<String> {
     notes
 }
 
-const VENDOR_NVIDIA: u32 = 0x10DE;
+/// Returns `true` when running under Wine or Steam Proton on Linux.
+fn is_wine_or_proton() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    // SAFETY: static NUL-terminated ASCII strings; ntdll is always loaded.
+    let wine_export = unsafe {
+        let ntdll = GetModuleHandleA(b"ntdll.dll\0".as_ptr());
+        !ntdll.is_null() && GetProcAddress(ntdll, b"wine_get_version\0".as_ptr()).is_some()
+    };
+    wine_export
+        || std::env::var_os("WINEPREFIX").is_some()
+        || std::env::var_os("STEAM_COMPAT_DATA_PATH").is_some()
+}
+
+/// Collects GPU adapters, RAM/commit memory, and Wine/Proton state for runtime auto-detection.
+pub fn system_profile() -> crate::runtime_detect::SystemProfile {
+    let adapters = adapters()
+        .into_iter()
+        .enumerate()
+        .map(|(i, a)| crate::runtime_detect::GpuAdapter {
+            name: a.name,
+            vendor_id: a.vendor,
+            device_id: a.device_id,
+            dedicated_vram_mb: a.dedicated_mb,
+            is_dxgi_primary: i == 0,
+        })
+        .collect();
+    crate::runtime_detect::SystemProfile {
+        adapters,
+        total_ram_gb: total_ram_gb(),
+        avail_commit_gb: commit_gib().map(|(free, _)| free),
+        is_wine_or_proton: is_wine_or_proton(),
+    }
+}
 
 /// One line on how to control the game here: an Xbox-style (XInput) controller if one is
 /// connected, otherwise the keyboard (VIctory reads no other controllers).
@@ -242,6 +286,7 @@ pub fn controls() -> String {
 struct Adapter {
     name: String,
     vendor: u32,
+    device_id: u32,
     dedicated_mb: u64,
 }
 
@@ -266,6 +311,7 @@ fn adapters() -> Vec<Adapter> {
             out.push(Adapter {
                 name: String::from_utf16_lossy(&d.Description[..len]),
                 vendor: d.VendorId,
+                device_id: d.DeviceId,
                 dedicated_mb: d.DedicatedVideoMemory as u64 >> 20,
             });
         }
@@ -311,11 +357,26 @@ pub fn explain_stop(code: i32, since: SystemTime, log: &Path) -> String {
     msg
 }
 
-/// The newest `crashes.log` VIctory wrote since `since`, with its last few KB.
+/// The newest `crashes.log` VIctory / ReVIctory / FoxHound wrote since `since`, with its last few KB.
 fn newest_crash_log(since: SystemTime) -> Option<(PathBuf, String)> {
-    let data = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("victory").join("data");
-    let newest = std::fs::read_dir(&data)
-        .ok()?
+    let mut roots = Vec::new();
+    if let Some(data_dir) = std::env::var_os("VICTORY_DATA_DIR").filter(|v| !v.is_empty()) {
+        roots.push(PathBuf::from(data_dir));
+    }
+    if let Some(data_dir) = std::env::var_os("LARP_DATA_DIR").filter(|v| !v.is_empty()) {
+        roots.push(PathBuf::from(data_dir));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(local);
+        roots.push(base.join("darner").join("data"));
+        roots.push(base.join("victory").join("data"));
+        roots.push(base.join("revictory").join("data"));
+        roots.push(base.join("foxhound").join("data"));
+    }
+    let newest = roots
+        .into_iter()
+        .filter_map(|data| std::fs::read_dir(&data).ok())
+        .flatten()
         .flatten()
         .map(|e| e.path().join("crashes.log"))
         .filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p)))
@@ -330,6 +391,31 @@ fn newest_crash_log(since: SystemTime) -> Option<(PathBuf, String)> {
 /// Dedicated memory of the graphics adapter VIctory will use (DXGI's first), in MB.
 pub fn first_adapter_vram_mb() -> Option<u64> {
     adapters().first().map(|a| a.dedicated_mb)
+}
+
+/// Total physical RAM in whole GiB (rounded to nearest GiB).
+pub fn total_ram_gb() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    unsafe {
+        let mut m: MEMORYSTATUSEX = std::mem::zeroed();
+        m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut m) == 0 {
+            return None;
+        }
+        Some((m.ullTotalPhys + (1 << 29)) >> 30)
+    }
+}
+
+/// Hardware summary `(ram_gb, vram_gb, recommended_low_spec, recommended_preload_jobs)` for
+/// Performance Mode auto-detection.
+pub fn performance_profile() -> (Option<u64>, Option<u64>, bool, u32) {
+    let ram = total_ram_gb();
+    let vram = first_adapter_vram_mb().map(|mb| (mb + 512) / 1024);
+    let low_ram = ram.is_some_and(|g| g <= 16);
+    let low_vram = vram.is_some_and(|g| g <= 8);
+    let recommend = low_ram || low_vram;
+    let jobs = if ram.is_some_and(|g| g <= 16) { 2 } else { 4 };
+    (ram, vram, recommend, jobs)
 }
 
 /// Free space where VIctory keeps its cache (its configured folder, by default under

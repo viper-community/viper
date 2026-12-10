@@ -2,6 +2,30 @@
 
 All notable changes to VIper are documented here.
 
+## v0.2.24 - 2026-12-08
+- **Unified Saves Across All Runtimes & Saves Manager**: Added a **Saves** card in Settings with **Share Saves Across Runtimes** (enabled by default, unifying `VICTORY_DATA_DIR`, `DARNER_DATA_DIR`, and `LARP_DATA_DIR` at `%LOCALAPPDATA%\VIper\data` and automatically backing up & syncing any strictly newer save from VIctory/Darner/LARP/custom folders on launch), plus **Open Folder**, **Scan / Refresh**, and **Import from Folder…** (with automatic timestamped backups before importing).
+- **Custom Runtime Settings (Extra CLI Flags & Env Vars)**: Added a **Custom Runtime Settings** card in Settings to configure custom `KEY=VALUE` environment variables (`VICTORY_*`, `DARNER_*`, `LARP_*`) and extra CLI arguments directly from the launcher GUI.
+- **LARP Series S Performance Mode & External LARP Input Fix**: Performance Mode now passes `--console series-s` automatically for both managed and direct `larp.exe` launches, and external `larp.exe` runtimes no longer inherit VIctory-NVIDIA's `VICTORY_MOUSE_CAPTURE` / `VICTORY_MOUSE_WARP` / `VICTORY_DUALSENSE` variables (fixing PlayStation controller touchpad cursor glitches).
+- **Custom Runtime Path Quoting Fix**: Fixed Windows `cmd /C` quote-stripping when a Custom Runtime command contains both a quoted path with spaces and a quoted game executable path.
+- **Default Mod v0.2.38**: Updated the bundled F4 Trainer with **Player → Max All Stats** and **Player → Infinite Focus**.
+
+## v0.2.23 - 2026-12-07
+- **Managed LARP & LARP (AMD) Runtimes**: Added **LARP** (`larpcity/larp` v1.2.3) and **LARP (AMD)** (`iceboerg00/larp-amd` v2026.12.06-amd-4.5.1) directly to the launcher Runtime Picker (hosted on `viper-mods.com`), automatically wiring `LARP_CACHE_DIR`, `LARP_DATA_DIR`, `LARP_DLSS_PATH`, `LARP_FSR_PATH`, `LARP_SHADER_REPLACE`, and `LARP_SDL_PATH` (alongside `DLSS_PATH`, `DLSSG_PATH`, and `FSR_PATH`) for both managed and custom LARP runtimes.
+- **Beta Diagnostic Log Auto-Upload**: Beta clients automatically upload redacted `launcher.log`, `viper.log`, and recent per-mod logs (24-hour retention, 256 KB cap) after game exit/crash to speed up debugging and mod testing.
+- **Key Bindings Tab**: Added a dedicated **Key Bindings** tab to the launcher sidebar to view, rebind, reset, or auto-assign `F5`–`F12` menu and action hotkeys across all installed mods without hand-editing TOML files.
+- **Keep Darner Shaders Across Mod Updates**: Skips creating per-mod-hash temporary runtime `.exe` copies on runtimes that natively honor `DARNER_ALLOW_MODDED=1` / `VICTORY_ALLOW_MODDED=1`, preventing Darner & GPU driver shader caches from rebuilding whenever a mod DLL changes.
+- **Instant Startup & Offline Mode**: Loads your saved game `.exe` immediately on startup, runs update checks asynchronously in the background so **Play** is never blocked by `"Looking for a newer VIper..."`, and adds an **Offline Mode** toggle in Settings (and `--offline` CLI flag).
+- **My Mods Rejected Notices & Security Banners**: Shows rejected submissions with moderator notes and a Dismiss button in **My Mods**, and displays non-blocking **Security Notice** banners on Marketplace mod pages when applicable.
+- **Automatic Default Mod Self-Healing**: Automatically detects and repairs missing or corrupted built-in Default Mod files on launch so the Trainer, Keyboard & Mouse glyphs, and Hot Loader always stay healthy.
+- **Darner Hot-Reload Fallback**: Added an automatic fallback when Darner hot-reload hits a busy handle or transient error, preventing launch stalls.
+- **Program Files Error 5 Guidance & Stale-Cache Retry**: Surfaces clear remediation guidance when Windows blocks writes under `Program Files` (`Error 5: Access Denied`), and automatically retries stale cache responses during updates and mod installs.
+- **Changelog Tab & Default Mod v0.2.32**: Added a live **Changelog** tab to the launcher (backed by `viper-mods.com/changelog.json` with an offline embedded fallback) and updated the bundled Default Mod to `v0.2.32` (engine-level Never Wanted runtime patch, native `SET_EVERYONE_IGNORE_PLAYER` perception/detection ignore flags, fixed weapon categories, and `F4` / `M` menu defaults).
+
+## v0.2.22 - 2026-12-03
+- **Visual Runtime Picker & Hardware Auto-Detection**: Replaced the runtime dropdown with a card-based Runtime Picker supporting **Darner** (supersedes VIctory-NVIDIA as the default NVIDIA runtime), **ReVIctory (AMD)**, **FoxHound**, **VIctory-xmem (Experimental)**, and **VIctory-NVIDIA (Legacy)**, plus custom local runtimes. Auto-detects your discrete GPU (NVIDIA vs AMD) and Wine/Proton to pick the best default automatically.
+- **Automatic FoxHound `profile.toml` Adaptation**: Automatically generates a cached copy of the user's FoxHound `profile.toml` with `[image].blake3` updated to match VIper's patched game executable (linking sibling `.bin` tables via `VICTORY_TITLE_PROFILE_DIR`).
+- **Unified `viper-mods.com` Binary Hosting**: All managed runtime executables and VIper updates are now fetched directly from `viper-mods.com` with SHA-256 verification.
+
 ## v0.2.21 - 2026-12-03
 - **Stylized Keyboard & Mouse Keycap Glyphs**: Replaced Xbox controller button prompts across the game's UI (map, phone, weapon wheel, carry/pickup prompts, and HUD hints) with GTA VI-styled Keyboard & Mouse keycaps and mouse button icons that follow your active bindings and layout, automatically reverting to native Xbox icons whenever a physical controller is used.
 - **Compact Wide-Key Spacing**: Tuned widths for wide keys (`ENTER`, `Backspace`, `SPACE`, `SHIFT`, `TAB`, `CTRL`, `ESC`) so prompts keep clean, even spacing beside right-hand and left-hand HUD labels.

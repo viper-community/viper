@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "web": "vite --port 5178 --strictPort --open",
     "build": "vite build"
   },
   "dependencies": {

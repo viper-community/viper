@@ -196,19 +196,39 @@ pub fn zip_member(archive: &[u8], member: &str, size: u64, sha256: &str) -> Resu
     Ok(out)
 }
 
+/// Whether `err` is a permission-denied error (`ErrorKind::PermissionDenied`, or Windows error 5
+/// `ERROR_ACCESS_DENIED`).
+pub fn is_permission_denied(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || (cfg!(windows) && err.raw_os_error() == Some(5))
+}
+
+/// Formats a filesystem I/O error with an actionable hint when Windows blocks writing to a
+/// protected directory such as `Program Files (x86)`.
+pub fn format_io_error(action: &str, path: &Path, err: &std::io::Error) -> String {
+    let base = format!("{action} {}: {err}", path.display());
+    if is_permission_denied(err) {
+        format!(
+            "{base}. Windows blocked writing to this folder — right-click viper.exe and choose \"Run as administrator\", or move your GTA VI folder out of Program Files (x86) (for example to C:\\Games\\GTA VI)."
+        )
+    } else {
+        base
+    }
+}
+
 /// Writes `data` to `path` through a temporary file beside it, so a failure never leaves half a
 /// file. Creates the parent folder.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|e| format_io_error("cannot create", parent, &e))?;
     }
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".download");
     let tmp = std::path::PathBuf::from(tmp);
-    std::fs::write(&tmp, data).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    std::fs::write(&tmp, data).map_err(|e| format_io_error("cannot write", &tmp, &e))?;
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        format!("cannot replace {}: {e}", path.display())
+        format_io_error("cannot replace", path, &e)
     })
 }
 
@@ -278,6 +298,25 @@ mod tests {
         assert!(zip_member(&z, "viper.exe", 5, &sha).is_err(), "bigger than signed");
         assert!(zip_member(&z, "other.exe", 13, &sha).is_err(), "missing");
         assert!(zip_member(b"not a zip", "viper.exe", 13, &sha).is_err());
+    }
+
+    #[test]
+    fn permission_denied_error_includes_actionable_hint() {
+        let err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Access is denied.");
+        assert!(is_permission_denied(&err));
+        let msg = format_io_error(
+            "cannot write",
+            Path::new(r"C:\Program Files (x86)\GTA VI\mods\viper_kbm.dll.download"),
+            &err,
+        );
+        assert!(msg.contains("cannot write"), "{msg}");
+        assert!(msg.contains("Run as administrator"), "{msg}");
+        assert!(msg.contains("Program Files (x86)"), "{msg}");
+
+        let other = std::io::Error::new(std::io::ErrorKind::NotFound, "not found");
+        assert!(!is_permission_denied(&other));
+        let plain = format_io_error("cannot write", Path::new("foo.dll.download"), &other);
+        assert!(!plain.contains("Run as administrator"), "{plain}");
     }
 }
 

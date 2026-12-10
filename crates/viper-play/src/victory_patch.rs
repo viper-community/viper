@@ -12,6 +12,7 @@ pub const RETAIL_BUILD: &str =
 
 const CACHE_PREFIX: &str = ".victory.viper-";
 const CACHE_SUFFIX: &str = ".exe";
+const CACHE_DIR_PREFIX: &str = ".viper-rt-";
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -49,6 +50,15 @@ pub fn blake3_hex_file(path: &Path) -> Result<String, String> {
 /// Returns `true` if `bytes` contains the 64-byte ASCII `RETAIL_BUILD` hash at least once.
 pub fn contains_retail_hash(bytes: &[u8]) -> bool {
     find_next(bytes, 0, RETAIL_BUILD.as_bytes()).is_some()
+}
+
+/// Returns `true` if `bytes` natively honors `DARNER_ALLOW_MODDED=1` or `VICTORY_ALLOW_MODDED=1`
+/// so VIper can run the runtime executable untouched without creating a per-mod-hash copy
+/// (keeping GPU driver and runtime shader caches intact when mod DLLs change).
+pub fn supports_allow_modded_env(bytes: &[u8]) -> bool {
+    find_next(bytes, 0, b"DARNER_ALLOW_MODDED").is_some()
+        || find_next(bytes, 0, b"VICTORY_ALLOW_MODDED").is_some()
+        || find_next(bytes, 0, b"LARP_ALLOW_MODDED").is_some()
 }
 
 /// Replaces every non-overlapping occurrence of [`RETAIL_BUILD`] in `bytes` with `new_hash_hex`,
@@ -105,12 +115,41 @@ fn fallback_cache_dir(program_dir: &Path) -> PathBuf {
         .unwrap_or_else(|| program_dir.join("runtimes"))
 }
 
-fn cache_filename(rt_hash_hex: &str, game_hash_hex: &str) -> String {
+fn cache_dir_name(rt_hash_hex: &str, game_hash_hex: &str) -> String {
     format!(
-        "{CACHE_PREFIX}{}-{}{CACHE_SUFFIX}",
+        "{CACHE_DIR_PREFIX}{}-{}",
         &rt_hash_hex[..16],
         &game_hash_hex[..16]
     )
+}
+
+/// Copies a sibling `D3D12/` directory (if present next to the original runtime) into `dest_dir`
+/// so Windows' relative `D3D12SDKPath` (`.\D3D12\D3D12Core.dll`) keeps working when the cached
+/// runtime lives in a content-addressed subfolder with its original `.exe` basename.
+fn mirror_d3d12_dir(src_parent: Option<&Path>, dest_dir: &Path) {
+    let Some(src_parent) = src_parent else {
+        return;
+    };
+    let src_d3d12 = src_parent.join("D3D12");
+    if !src_d3d12.is_dir() {
+        return;
+    }
+    let dst_d3d12 = dest_dir.join("D3D12");
+    if std::fs::create_dir_all(&dst_d3d12).is_err() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&src_d3d12) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            let dst = dst_d3d12.join(entry.file_name());
+            if !dst.exists() {
+                let _ = std::fs::copy(&p, &dst);
+            }
+        }
+    }
 }
 
 fn is_valid_cached_file(path: &Path, expected_len: u64) -> bool {
@@ -157,12 +196,25 @@ fn prepare_with_fallback(
 
     let mut rt_bytes =
         std::fs::read(rt).map_err(|e| format!("cannot read {}: {e}", rt.display()))?;
+    // Modern Darner and VIctory honor DARNER_ALLOW_MODDED=1 / VICTORY_ALLOW_MODDED=1 natively.
+    // Launching the original runtime binary untouched avoids creating a new `.victory.viper-*.exe`
+    // every time a mod DLL changes, which otherwise invalidates GPU driver & runtime shader caches.
+    if supports_allow_modded_env(&rt_bytes) {
+        if let Some(dir) = rt.parent().filter(|p| !p.as_os_str().is_empty()) {
+            cleanup_stale(dir, "");
+        }
+        return Ok(Outcome::Unchanged(rt.to_path_buf()));
+    }
     if !contains_retail_hash(&rt_bytes) {
         return Ok(Outcome::Unchanged(rt.to_path_buf()));
     }
 
     let rt_hash = blake3::hash(&rt_bytes).to_hex();
-    let filename = cache_filename(rt_hash.as_str(), &game_hash);
+    let dir_name = cache_dir_name(rt_hash.as_str(), &game_hash);
+    let exe_name = rt
+        .file_name()
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| std::ffi::OsStr::new("victory.exe"));
     let expected_len = rt_bytes.len() as u64;
 
     let primary_dir = rt.parent().map(|p| {
@@ -174,33 +226,42 @@ fn prepare_with_fallback(
     });
 
     if let Some(dir) = primary_dir {
-        let candidate = dir.join(&filename);
+        let candidate_dir = dir.join(&dir_name);
+        let candidate = candidate_dir.join(exe_name);
         if is_valid_cached_file(&candidate, expected_len) {
+            mirror_d3d12_dir(primary_dir, &candidate_dir);
             return Ok(Outcome::Cached(candidate));
         }
     }
-    let fallback_candidate = fallback_dir.join(&filename);
+    let fallback_sub = fallback_dir.join(&dir_name);
+    let fallback_candidate = fallback_sub.join(exe_name);
     if is_valid_cached_file(&fallback_candidate, expected_len) {
+        mirror_d3d12_dir(primary_dir, &fallback_sub);
         return Ok(Outcome::Cached(fallback_candidate));
     }
 
     let replacements = patch_bytes(&mut rt_bytes, &game_hash)?;
 
     if let Some(dir) = primary_dir {
-        let dest = dir.join(&filename);
-        if write_atomic_unique(&dest, &rt_bytes, expected_len).is_ok() {
-            cleanup_stale(dir, &filename);
-            return Ok(Outcome::Patched {
-                path: dest,
-                replacements,
-            });
+        let dest_dir = dir.join(&dir_name);
+        if std::fs::create_dir_all(&dest_dir).is_ok() {
+            let dest = dest_dir.join(exe_name);
+            if write_atomic_unique(&dest, &rt_bytes, expected_len).is_ok() {
+                mirror_d3d12_dir(primary_dir, &dest_dir);
+                cleanup_stale(dir, &dir_name);
+                return Ok(Outcome::Patched {
+                    path: dest,
+                    replacements,
+                });
+            }
         }
     }
 
-    std::fs::create_dir_all(fallback_dir)
-        .map_err(|e| format!("cannot create {}: {e}", fallback_dir.display()))?;
+    std::fs::create_dir_all(&fallback_sub)
+        .map_err(|e| format!("cannot create {}: {e}", fallback_sub.display()))?;
     write_atomic_unique(&fallback_candidate, &rt_bytes, expected_len)?;
-    cleanup_stale(fallback_dir, &filename);
+    mirror_d3d12_dir(primary_dir, &fallback_sub);
+    cleanup_stale(fallback_dir, &dir_name);
     Ok(Outcome::Patched {
         path: fallback_candidate,
         replacements,
@@ -218,7 +279,7 @@ fn write_atomic_unique(dest: &Path, data: &[u8], expected_len: u64) -> Result<()
         "{CACHE_PREFIX}{}.{seq}.tmp",
         std::process::id()
     ));
-    std::fs::write(&tmp, data).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    std::fs::write(&tmp, data).map_err(|e| viper_patch::fetch::format_io_error("cannot write", &tmp, &e))?;
     match std::fs::rename(&tmp, dest) {
         Ok(()) => Ok(()),
         Err(e) => {
@@ -227,7 +288,7 @@ fn write_atomic_unique(dest: &Path, data: &[u8], expected_len: u64) -> Result<()
             if is_valid_cached_file(dest, expected_len) {
                 Ok(())
             } else {
-                Err(format!("cannot place {}: {e}", dest.display()))
+                Err(viper_patch::fetch::format_io_error("cannot place", dest, &e))
             }
         }
     }
@@ -243,11 +304,13 @@ fn cleanup_stale(dir: &Path, keep_name: &str) {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if name_str != keep_name
-            && name_str.starts_with(CACHE_PREFIX)
-            && name_str.ends_with(CACHE_SUFFIX)
-        {
+        if name_str == keep_name {
+            continue;
+        }
+        if name_str.starts_with(CACHE_PREFIX) && name_str.ends_with(CACHE_SUFFIX) {
             let _ = std::fs::remove_file(entry.path());
+        } else if name_str.starts_with(CACHE_DIR_PREFIX) {
+            let _ = std::fs::remove_dir_all(entry.path());
         }
     }
 }
@@ -357,7 +420,8 @@ mod tests {
         let patched_path = match &first {
             Outcome::Patched { path, replacements } => {
                 assert_eq!(*replacements, 2);
-                assert_eq!(path.parent(), Some(rt_dir.as_path()));
+                assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("victory.exe"));
+                assert_eq!(path.parent().and_then(|p| p.parent()), Some(rt_dir.as_path()));
                 path.clone()
             }
             other => panic!("expected Patched, got {other:?}"),
@@ -426,7 +490,8 @@ mod tests {
         let patched_path = match &first {
             Outcome::Patched { path, replacements } => {
                 assert_eq!(*replacements, 2);
-                assert_eq!(path.parent(), Some(fallback.as_path()));
+                assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("victory.exe"));
+                assert_eq!(path.parent().and_then(|p| p.parent()), Some(fallback.as_path()));
                 path.clone()
             }
             other => panic!("expected fallback Patched, got {other:?}"),
@@ -452,5 +517,43 @@ mod tests {
 
         let plain = tmp.0.join("other").join("victory.exe");
         assert_eq!(resolve_runtime_exe(&plain), plain);
+    }
+
+    #[test]
+    fn prepare_skips_when_runtime_supports_allow_modded_env() {
+        let tmp = TempDir::new("allow-modded-env");
+        let rt = tmp.0.join("viper-darner.exe");
+        let exe = tmp.0.join("game.viper");
+        let fallback = tmp.0.join("fallback");
+
+        let mut rt_bytes = fake_victory_binary(1);
+        rt_bytes.extend_from_slice(b"DARNER_ALLOW_MODDED");
+        std::fs::write(&rt, &rt_bytes).unwrap();
+        std::fs::write(&exe, b"modded game v1").unwrap();
+
+        let outcome = prepare_with_fallback(&rt, &exe, &fallback).unwrap();
+        assert_eq!(outcome, Outcome::Unchanged(rt.clone()));
+    }
+
+    #[test]
+    fn prepare_preserves_larp_exe_basename_for_nvidia_profile() {
+        let tmp = TempDir::new("larp-basename");
+        let rt_dir = tmp.0.join("bin");
+        let fallback = tmp.0.join("fallback");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        let rt = rt_dir.join("larp.exe");
+        let exe = tmp.0.join("game.viper");
+        std::fs::write(&rt, fake_victory_binary(1)).unwrap();
+        std::fs::write(&exe, b"modded game bytes").unwrap();
+
+        let outcome = prepare_with_fallback(&rt, &exe, &fallback).unwrap();
+        match outcome {
+            Outcome::Patched { path, replacements } => {
+                assert_eq!(replacements, 1);
+                assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("larp.exe"));
+                assert_eq!(path.parent().and_then(|p| p.parent()), Some(rt_dir.as_path()));
+            }
+            other => panic!("expected Patched, got {other:?}"),
+        }
     }
 }

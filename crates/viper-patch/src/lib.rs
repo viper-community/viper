@@ -41,7 +41,7 @@ use viper_layout::{
     IMPORTS, LINK_EXPORT, LINK_MAGIC, SECTION_NAME,
 };
 use viper_rt::config::{Config, Settings, SECTION_KEYS};
-use viper_rt::keys::parse_binding;
+use viper_rt::keys::parse_bindings;
 
 /// Read, write, execute; initialized data; code.
 const SECTION_FLAGS: u32 = 0xE000_0060;
@@ -965,7 +965,7 @@ pub fn config_text(cfg: &Config) -> Result<String> {
     let (_, bad) = Settings::from_config(cfg);
     let mut problems = bad;
     for (k, v) in cfg.section(SECTION_KEYS) {
-        if let Err(e) = parse_binding(v) {
+        if let Err(e) = parse_bindings(v) {
             problems.push(format!("`keys.{k}` = {v}: {e}"));
         }
     }

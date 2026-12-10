@@ -10,6 +10,7 @@
 //! store upgrade              update every mod the store installed
 //! update                     install a newer signed VIper release, if there is one
 //! rollback                   go back to the version the last update replaced (and forward again)
+//! patch [<game.exe>]         link the mods folder next to the game into <game>.viper, without starting it
 //! ```
 //!
 //! They work on the VIper folder: the folder of the running program (the game folder), or the one
@@ -32,6 +33,8 @@ MODS (every .dll in the mods folder next to the game is linked into the game; de
                              unless viper.toml says `update = false`)
   rollback                   go back to the VIper version the last update replaced (run it
                              again to switch forward); the version left is not offered again
+  patch [GAME.exe]           link every mod in the mods folder next to the game into <game>.viper
+                             (what viper.exe does before it starts the game), without starting it
   --dir DIR                  the game folder, if not this program's
 ";
 
@@ -47,7 +50,7 @@ pub fn program_dir() -> PathBuf {
 /// done, with this exit code.
 pub fn dispatch(args: &[String]) -> Option<i32> {
     let cmd = args.first()?.as_str();
-    if !matches!(cmd, "mods" | "store" | "update" | "rollback") {
+    if !matches!(cmd, "mods" | "store" | "update" | "rollback" | "patch") {
         return None;
     }
     let mut rest: Vec<&str> = Vec::new();
@@ -68,6 +71,7 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
         "mods" => list_mods(&dir),
         "update" => run_update(&dir),
         "rollback" => run_rollback(&dir),
+        "patch" => run_patch(&rest),
         _ => run_store(&dir, &rest),
     };
     Some(match r {
@@ -118,6 +122,19 @@ fn run_update(dir: &Path) -> Result<(), String> {
         update::Outcome::Disabled => println!("updates are turned off"),
         update::Outcome::Skipped => println!("update skipped"),
     }
+    Ok(())
+}
+
+fn run_patch(args: &[&str]) -> Result<(), String> {
+    let game = match args {
+        [] => crate::find::game()?,
+        [g] => PathBuf::from(g),
+        _ => return Err("patch takes at most one game executable".into()),
+    };
+    let linked = mods::to_link(game.parent().unwrap_or(Path::new(".")))?;
+    let out = crate::easy::ensure_patched(&game)?;
+    let names: Vec<&str> = linked.iter().map(|m| m.name.as_str()).collect();
+    println!("{}: {} linked", out.display(), names.join(", "));
     Ok(())
 }
 

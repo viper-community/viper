@@ -117,11 +117,23 @@ const SHIPPED_BUILT_INS: &[&str] = &[
     "650b495e4c38edadceee2767d529505efdf77b6ba817f7015ccece103ac4a512", // 0.2.0 (Marketplace Default Mod)
 ];
 
+/// Removes stale `*.download` temp files left behind in `mods/` by interrupted or failed installs.
+fn cleanup_stale_downloads(mods_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(mods_dir) else { return };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("download")) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
 /// Keeps `mods/viper_trainer.dll` and `mods/viper_kbm.dll` (with their `.ui.html` files) up to
-/// date with the copies built into this program: creates them on first start, and after an update
-/// replaces untouched copies VIper put there earlier (a copy the player replaced or deleted is left
-/// alone). Returns whether any file was written.
+/// date with the copies built into this program: creates them on first start, self-heals missing
+/// or corrupt copies (while respecting `*.dll.disabled`), cleans stale `*.download` files, and
+/// replaces untouched copies VIper or the Marketplace put there earlier.
 pub fn seed(game_dir: &Path) -> Result<bool, String> {
+    cleanup_stale_downloads(&dir(game_dir));
     let mut wrote = seed_trainer(game_dir)?;
     if seed_kbm(game_dir)? {
         wrote = true;
@@ -134,11 +146,12 @@ fn seed_trainer(game_dir: &Path) -> Result<bool, String> {
     let Some(dll) = easy::default_mod() else { return Ok(false) };
     let d = dir(game_dir);
     let file = d.join(BUILT_IN_FILE);
+    let disabled = d.join(format!("{BUILT_IN_FILE}.disabled"));
     let ui_file = d.join(BUILT_IN_UI_FILE);
     let state = d.join(BUILT_IN_STATE);
     let now = sha256_hex(dll);
     let write = || -> Result<bool, String> {
-        std::fs::create_dir_all(&d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
+        std::fs::create_dir_all(&d).map_err(|e| crate::fetch::format_io_error("cannot create", &d, &e))?;
         crate::fetch::write_atomic(&file, dll)?;
         if let Some(ui) = easy::default_trainer_ui() {
             let _ = crate::fetch::write_atomic(&ui_file, ui.as_bytes());
@@ -149,8 +162,20 @@ fn seed_trainer(game_dir: &Path) -> Result<bool, String> {
     if !d.exists() {
         return write();
     }
-    let Ok(have) = std::fs::read(&file) else { return Ok(false) }; // deleted by the player
-    let have = sha256_hex(&have);
+    // If intentionally disabled via VIper (`viper_trainer.dll.disabled`), respect that.
+    if !file.exists() {
+        if disabled.exists() {
+            return Ok(false);
+        }
+        // Self-heal when never seeded OR deleted/missing after a failed install.
+        return write();
+    }
+    let Ok(bytes) = std::fs::read(&file) else { return write() };
+    // Self-heal truncated or corrupt DLLs (e.g. from an interrupted download).
+    if bytes.len() < 4096 || !bytes.starts_with(b"MZ") {
+        return write();
+    }
+    let have = sha256_hex(&bytes);
     if have == now {
         if let Some(ui) = easy::default_trainer_ui() {
             if !ui_file.is_file() {
@@ -162,7 +187,11 @@ fn seed_trainer(game_dir: &Path) -> Result<bool, String> {
         }
         return Ok(false);
     }
-    let ours = std::fs::read_to_string(&state).is_ok_and(|s| s.trim() == have) || SHIPPED_BUILT_INS.contains(&have.as_str());
+    let from_marketplace = std::fs::read_to_string(d.join(".viper-marketplace.json"))
+        .is_ok_and(|s| s.contains(&have));
+    let ours = std::fs::read_to_string(&state).is_ok_and(|s| s.trim() == have)
+        || SHIPPED_BUILT_INS.contains(&have.as_str())
+        || from_marketplace;
     if ours {
         return write();
     }
@@ -178,7 +207,7 @@ fn seed_kbm(game_dir: &Path) -> Result<bool, String> {
     let state = d.join(BUILT_IN_KBM_STATE);
     let now = sha256_hex(dll);
     let write = || -> Result<bool, String> {
-        std::fs::create_dir_all(&d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
+        std::fs::create_dir_all(&d).map_err(|e| crate::fetch::format_io_error("cannot create", &d, &e))?;
         crate::fetch::write_atomic(&file, dll)?;
         if let Some(ui) = easy::default_kbm_ui() {
             let _ = crate::fetch::write_atomic(&ui_file, ui.as_bytes());
@@ -342,14 +371,31 @@ mod tests {
         std::fs::write(dir(&d).join(BUILT_IN_STATE), crate::signed::sha256_hex(b"older trainer")).unwrap();
         assert!(seed(&d).unwrap());
         assert_eq!(std::fs::read(&file).unwrap(), dll);
-        // The player's own build: kept.
-        std::fs::write(&file, b"my trainer").unwrap();
+        // The player's own valid PE build: kept.
+        let mut custom = vec![0u8; 4096];
+        custom[0] = b'M';
+        custom[1] = b'Z';
+        custom[2..12].copy_from_slice(b"my trainer");
+        std::fs::write(&file, &custom).unwrap();
         assert!(!seed(&d).unwrap());
-        assert_eq!(std::fs::read(&file).unwrap(), b"my trainer");
-        // Deleted: stays deleted.
+        assert_eq!(std::fs::read(&file).unwrap(), custom);
+        // Corrupt / truncated DLL + stale .download file: self-healed and cleaned up.
+        let stale = dir(&d).join("viper_trainer.dll.download");
+        std::fs::write(&stale, b"partial").unwrap();
+        std::fs::write(&file, b"corrupt").unwrap();
+        assert!(seed(&d).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), dll);
+        assert!(!stale.exists());
+        // Accidentally deleted (without .disabled): self-healed.
         std::fs::remove_file(&file).unwrap();
+        assert!(seed(&d).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), dll);
+        // Intentionally disabled via VIper (.disabled): stays disabled.
+        let disabled = dir(&d).join(format!("{BUILT_IN_FILE}.disabled"));
+        std::fs::rename(&file, &disabled).unwrap();
         assert!(!seed(&d).unwrap());
         assert!(!file.exists());
+        assert!(disabled.exists());
         std::fs::remove_dir_all(&d).unwrap();
     }
 

@@ -222,7 +222,19 @@ fn sign(f: &Path) {
         Err(_) => None,
     };
     let checked = match parsed.as_deref() {
-        Some(KIND_UPDATE) => signed::parse_update(&doc, sig.as_bytes(), &signed::release_keys(), signed::now()).map(|_| ()),
+        Some(KIND_UPDATE) => {
+            signed::parse_update(&doc, sig.as_bytes(), &signed::release_keys(), signed::now()).and_then(|m| {
+                if m.notes.trim().is_empty() {
+                    return Err("update manifest `notes` is empty; add a `## v<version>` entry to CHANGELOG.md (or pass --notes)".into());
+                }
+                for t in &m.tests {
+                    if t.notes.trim().is_empty() {
+                        return Err(format!("test release `{}` has empty `notes`; add a `## v{}` entry to CHANGELOG.md", t.version, t.version));
+                    }
+                }
+                Ok(())
+            })
+        }
         Some(KIND_STORE) => signed::parse_store(&doc, sig.as_bytes(), &signed::store_keys(), signed::now()).map(|_| ()),
         _ => Err(format!("{} is neither an update manifest nor a store index", f.display())),
     };
@@ -261,10 +273,74 @@ fn walk(dir: &Path, rel: &str, out: &mut Vec<(String, PathBuf)>) {
     }
 }
 
+fn extract_changelog_section(changelog: &str, version: &str) -> Option<String> {
+    let target = format!("## v{version}");
+    let mut lines = changelog.lines();
+    let mut found = false;
+    for line in &mut lines {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(&target) {
+            if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('-') || rest.starts_with('–') {
+                found = true;
+                break;
+            }
+        }
+    }
+    if !found {
+        return None;
+    }
+    let mut section = Vec::new();
+    for line in lines {
+        if line.trim_start().starts_with("## ") {
+            break;
+        }
+        let cleaned = line
+            .trim()
+            .trim_start_matches('-')
+            .trim()
+            .replace("**", "");
+        if !cleaned.is_empty() {
+            section.push(cleaned);
+        }
+    }
+    if section.is_empty() {
+        None
+    } else {
+        Some(section.join(" "))
+    }
+}
+
+fn require_changelog_notes(version: &str, changelog_opt: Option<&str>) -> String {
+    let path = changelog_opt
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("CHANGELOG.md"));
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        fail(format!(
+            "cannot read {} ({e}); every release must document `## v{version}` in CHANGELOG.md",
+            path.display()
+        ))
+    });
+    extract_changelog_section(&text, version).unwrap_or_else(|| {
+        fail(format!(
+            "{} is missing a non-empty `## v{version}` section; add one before building a release manifest",
+            path.display()
+        ))
+    })
+}
+
 fn update_manifest(args: &[String]) {
-    let (opts, pos) = options(args, &["version", "base-url", "zip", "zip-url", "out", "notes", "expires-days"]);
+    let (opts, pos) = options(
+        args,
+        &["version", "base-url", "zip", "zip-url", "out", "notes", "changelog", "expires-days"],
+    );
     let version = need(&opts, "version");
     semver::Version::parse(version).unwrap_or_else(|e| fail(format!("--version {version}: {e}")));
+    let changelog_notes = require_changelog_notes(version, opt(&opts, "changelog"));
+    let notes = opt(&opts, "notes")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or(changelog_notes);
     let entry = |rel: String, data: &[u8], url: String| {
         signed::check_rel_path(&rel).unwrap_or_else(|e| fail(e));
         FileEntry {
@@ -328,7 +404,7 @@ fn update_manifest(args: &[String]) {
         version: version.into(),
         platform: PLATFORM.into(),
         abi: viper_layout::ABI_VERSION,
-        notes: opt(&opts, "notes").unwrap_or("").into(),
+        notes,
         files: entries,
         tests: Vec::new(),
     };
@@ -492,5 +568,22 @@ mod key_tests {
         }
         assert_eq!(doc_kind(b"kind = \"viper-store\"\n").as_deref(), Some(KIND_STORE));
         assert_eq!(doc_kind(b"not toml ["), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_changelog_section_and_rejects_missing_or_empty() {
+        let md = "# Changelog\n\n## v0.2.15 - 2026-11-29\n- **VIctory Version Picker**: Pick any upstream release.\n- Cached in one request.\n\n## v0.2.14 - 2026-11-29\n\n## v0.2.13 - 2026-11-29\n- Older entry.\n";
+        assert_eq!(
+            extract_changelog_section(md, "0.2.15").as_deref(),
+            Some("VIctory Version Picker: Pick any upstream release. Cached in one request.")
+        );
+        assert_eq!(extract_changelog_section(md, "0.2.14"), None);
+        assert_eq!(extract_changelog_section(md, "0.2.1"), None);
+        assert_eq!(extract_changelog_section(md, "0.2.13").as_deref(), Some("Older entry."));
     }
 }
