@@ -335,14 +335,24 @@ fn replace_one(
     let enabled = ours.iter().any(|(_, on)| *on);
     let new_on = mods_dir.join(&new.file);
     let new_off = disabled_path(&mods_dir, &new.file);
-    let mut message = format!("{old} is now part of {}", new.name);
-    if !new_on.exists() && !new_off.exists() {
+    let message = if !new_on.exists() && !new_off.exists() {
+        // A failed download returns here, before anything of the old mod is touched.
         install_from(dir, new, state, log)?;
-        if !enabled {
+        if enabled {
+            format!(
+                "{old} is now part of {}: it was installed automatically and your settings were kept",
+                new.name
+            )
+        } else {
             std::fs::rename(&new_on, &new_off).map_err(|e| format!("cannot turn off {}: {e}", new_on.display()))?;
-            message.push_str(&format!(" (installed turned off, as {old} was)"));
+            format!(
+                "{old} is now part of {}: it was installed automatically, turned off like {old} was, and your settings were kept",
+                new.name
+            )
         }
-    }
+    } else {
+        format!("{old} is now part of {}, which you already have; your settings were kept", new.name)
+    };
     let carried = carry_keys(
         &mods_dir.join(format!("{}.toml", stem(&r.file))),
         &mods_dir.join(format!("{}.toml", stem(&new.file))),
@@ -735,7 +745,10 @@ mod tests {
         let mut st = State::default();
         let done = apply_replaced(&d, &merged(&serve(NEW), ABI_VERSION), &mut st, &[], |_| {});
         assert_eq!(done.len(), 1);
-        assert_eq!(done[0].message, "Partner Slap is now part of Partner Loot");
+        assert_eq!(
+            done[0].message,
+            "Partner Slap is now part of Partner Loot: it was installed automatically and your settings were kept"
+        );
         assert_eq!(std::fs::read(m.join("viper_partner_loot.dll")).unwrap(), NEW);
         assert!(!m.join("viper_partner_slap.dll").exists());
         assert!(!m.join("viper_partner_slap.ui.html").exists());
@@ -812,7 +825,7 @@ mod tests {
         let mut st = State::default();
         let done = apply_replaced(&d, &merged(&serve(NEW), ABI_VERSION), &mut st, &[], |_| {});
         assert_eq!(done.len(), 1);
-        assert!(done[0].message.contains("turned off"), "{}", done[0].message);
+        assert!(done[0].message.contains("turned off like Partner Slap was"), "{}", done[0].message);
         assert!(!m.join("viper_partner_loot.dll").exists());
         assert_eq!(std::fs::read(m.join("viper_partner_loot.dll.disabled")).unwrap(), NEW);
         assert!(!m.join("viper_partner_slap.dll.disabled").exists());
@@ -855,6 +868,43 @@ mod tests {
         let rec = [("partner-slap".to_string(), sha256_hex(b"built it myself"))];
         assert_eq!(apply_replaced(&d, &index, &mut st, &rec, |_| {}).len(), 1);
         assert!(!m.join("viper_partner_slap.dll").exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_failed_download_keeps_the_old_mod_and_retries() {
+        let d = tmp("replaced-offline");
+        let m = mods::dir(&d);
+        std::fs::write(m.join("viper_partner_slap.dll"), OLD).unwrap();
+        let mut st = State::default();
+        // Nothing listens there: the download fails.
+        assert!(apply_replaced(&d, &merged("http://127.0.0.1:9/m.dll", ABI_VERSION), &mut st, &[], |_| {}).is_empty());
+        assert_eq!(
+            std::fs::read(m.join("viper_partner_slap.dll")).unwrap(),
+            OLD,
+            "still installed and on"
+        );
+        assert!(!m.join("viper_partner_loot.dll").exists());
+        assert!(st.notices.is_empty());
+        // The next time it works.
+        assert_eq!(apply_replaced(&d, &merged(&serve(NEW), ABI_VERSION), &mut st, &[], |_| {}).len(), 1);
+        assert!(!m.join("viper_partner_slap.dll").exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_half_done_swap_finishes_next_time() {
+        // Stopped after the new mod went in, before the old one was removed.
+        let d = tmp("replaced-half");
+        let m = mods::dir(&d);
+        std::fs::write(m.join("viper_partner_slap.dll"), OLD).unwrap();
+        std::fs::write(m.join("viper_partner_loot.dll"), NEW).unwrap();
+        let mut st = State::default();
+        let done = apply_replaced(&d, &merged("https://example.invalid/x", ABI_VERSION), &mut st, &[], |_| {});
+        assert_eq!(done.len(), 1);
+        assert!(done[0].message.contains("which you already have"), "{}", done[0].message);
+        assert!(!m.join("viper_partner_slap.dll").exists());
+        assert_eq!(std::fs::read(m.join("viper_partner_loot.dll")).unwrap(), NEW);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
