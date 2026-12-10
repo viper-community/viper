@@ -42,7 +42,7 @@ const COMPILED_DEFAULT_KEYS: &[(&str, &[(&str, &str)])] = &[
     ("viper_partner_loot", &[("partner_loot", "7"), ("slap_partner", "8")]),
     ("viper_partner_slap", &[("slap_partner", "Alt+G")]),
     ("viper_passenger_seat_stash", &[("seat_stash_quick", "Numpad3"), ("inventory_anywhere", "Numpad9")]),
-    ("viper_remove_flight_ceiling", &[("weapons_menu", "Shift+F9")]),
+    ("viper_remove_flight_ceiling", &[("weapons_menu", "Minus")]),
     ("viper_safehouses", &[("hotel_interact", "E")]),
     ("viper_screenshot_mod", &[("take_screenshot", "F12")]),
     ("viper_unlock_map", &[("save_waypoint", "Numpad1"), ("go_waypoint", "Numpad2"), ("toggle_reveal", "0")]),
