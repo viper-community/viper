@@ -336,7 +336,15 @@ pub fn explain_stop(code: i32, since: SystemTime, log: &Path) -> String {
     let crash = newest_crash_log(since);
     let tail = crash.as_ref().map(|(_, t)| t.as_str()).unwrap_or("");
     let lower = tail.to_ascii_lowercase();
-    let mut msg = if lower.contains("device removed") || lower.contains("host gpu failure") {
+    let mut env: Vec<(String, String)> = std::env::vars().collect();
+    env.extend(viper_patch::update::parse_custom_env_vars(&viper_patch::update::custom_env_vars(
+        &viper_patch::cli::program_dir(),
+    )));
+    let mut msg = if frame_generation_crash(&lower, &env) {
+        "The crash happened in frame generation. Turn frame generation off (and remove the MFG Unlocker / \
+         RTXMFG files from the game folder if you added them) and try again."
+            .to_string()
+    } else if lower.contains("device removed") || lower.contains("host gpu failure") {
         "The game stopped: the graphics card refused one of the game's commands (\"device removed\").\n\
          Make sure your graphics driver is up to date and that VIper is the newest version. If it keeps \
          happening, the README's Troubleshoot Installation section has more."
@@ -355,6 +363,28 @@ pub fn explain_stop(code: i32, since: SystemTime, log: &Path) -> String {
     msg.push_str(&format!("\n\nDetails: {}", log.display()));
     println!("{msg}");
     msg
+}
+
+/// Whether a crash points at frame generation: the crash report names a frame-generation module
+/// (FidelityFX frame generation, an MFG Unlocker / RTXMFG proxy) while the game was stopped by a GPU
+/// fault, or frame generation was forced on (`*_MFG_UNLOCKER`, `DARNER_FSR_FRAMEGEN`) and the GPU
+/// failed. Forced frame generation on cards without it crashes drivers ("device removed", access
+/// violations in the driver called from the frame-generation DLL); turning it off fixes those.
+pub fn frame_generation_crash(crash_lower: &str, env: &[(String, String)]) -> bool {
+    const MODULES: [&str; 4] = ["fidelityfx_framegeneration", "rtxmfg", "mfg_proxy", "mfg unlocker"];
+    if MODULES.iter().any(|m| crash_lower.contains(m)) {
+        return true;
+    }
+    let forced = env.iter().any(|(k, v)| {
+        let k = k.to_ascii_uppercase();
+        let on = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
+        on && (k.ends_with("_MFG_UNLOCKER") || k == "DARNER_FSR_FRAMEGEN")
+    });
+    let gpu_fault = crash_lower.contains("device removed")
+        || crash_lower.contains("host gpu failure")
+        || crash_lower.contains("0x887a0005")
+        || crash_lower.contains("0x887a0006");
+    forced && gpu_fault
 }
 
 /// The newest `crashes.log` VIctory / ReVIctory / FoxHound wrote since `since`, with its last few KB.
@@ -440,4 +470,40 @@ pub fn free_cache_gib() -> Option<u64> {
     // SAFETY: a plain query; `wide` is NUL-terminated and outlives the call.
     let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
     (ok != 0).then_some(free >> 30)
+}
+
+#[cfg(test)]
+mod frame_generation_tests {
+    use super::frame_generation_crash;
+
+    fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    // The tail of a player's crashes.log: a driver access violation called from FidelityFX frame
+    // generation after "device removed" (0x887A0005), with frame generation forced on.
+    const CRACKY: &str = "darner: host gpu failure: host gpu device removed after 1 submissions sent ahead of 32 lists; \
+        device removed: die gpu-geräteinstanz wurde angehalten. (0x887a0005)\n\
+        darner: unhandled exception 0xc0000005 at nvwgf2umx.dll+0x7e08ee (read 0x20: nothing mapped there)\n\
+          #5  nvwgf2umx.dll+0x7c8bc7\n  #6  amd_fidelityfx_framegeneration_dx12.dll+0x61df\n";
+
+    #[test]
+    fn framegen_module_in_the_crash_report() {
+        assert!(frame_generation_crash(CRACKY, &[]));
+        assert!(frame_generation_crash("unhandled exception in rtxmfg-darner proxy", &[]));
+    }
+
+    #[test]
+    fn forced_framegen_with_a_gpu_fault() {
+        let fault = "host gpu failure: device removed (0x887a0006)";
+        assert!(frame_generation_crash(fault, &env(&[("LARP_MFG_UNLOCKER", "1")])));
+        assert!(frame_generation_crash(fault, &env(&[("DARNER_FSR_FRAMEGEN", "1")])));
+        assert!(!frame_generation_crash(fault, &env(&[("DARNER_FSR_FRAMEGEN", "0")])));
+        assert!(!frame_generation_crash(fault, &[]));
+    }
+
+    #[test]
+    fn forced_framegen_without_a_gpu_fault_is_not_blamed() {
+        assert!(!frame_generation_crash("paging file too small (1455)", &env(&[("LARP_MFG_UNLOCKER", "1")])));
+    }
 }
