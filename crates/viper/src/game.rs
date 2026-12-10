@@ -20,8 +20,13 @@ use crate::{Error, Model, Result, Weapon};
 
 /// How long a given weapon may take to appear in the inventory before the draw is abandoned.
 const ARM_TIMEOUT_MS: u64 = 6000;
-/// How long a newly spawned vehicle may take to finish setup before deferred seating is abandoned.
-const SEAT_TIMEOUT_MS: u64 = 3000;
+/// How long deferred seating may wait for the vehicle (and the game's seat checks) before it gives up.
+const SEAT_TIMEOUT_MS: u64 = 5000;
+/// How long after spawning a vehicle (finalized into the scene and physics by then) the player is
+/// seated in it. Seating sooner can get the game's seat command to
+/// run (it clears the player's tasks first) and still not seat them, leaving them unable to move
+/// (issue #7); 1.5 s after spawning has seated reliably.
+const SEAT_SETTLE_MS: u64 = 1500;
 /// The time between the steps of unloading a movie (the game may still draw it for a frame or two).
 const MOVIE_RELEASE_STEP_MS: u64 = 1000;
 /// How often invincibility is checked and re-applied if the game changed it.
@@ -203,6 +208,16 @@ struct PendingVehicle {
 }
 
 impl State {
+    /// Whether `veh` is a vehicle this mod spawned that isn't ready for seating yet: not finalized
+    /// into the world, or spawned less than [`SEAT_SETTLE_MS`] ago.
+    fn vehicle_settling(&self, veh: usize, slot: u32, now: u64) -> bool {
+        self.vehicle_params
+            .iter()
+            .any(|v| v.veh == veh && v.slot == slot && (!v.finalized || now.saturating_sub(v.created) < SEAT_SETTLE_MS))
+    }
+}
+
+impl State {
     pub(crate) fn with_model_wait(ms: u64) -> Self {
         let mut s = Self::default();
         s.scheduler.model_wait_ms = ms;
@@ -248,29 +263,40 @@ impl State {
                 self.models.release(m.hash(), true);
             }
         }
-        self.seating.retain(|s| {
+        let mut seating = core::mem::take(&mut self.seating);
+        seating.retain(|s| {
             if Pool::Peds.slot_of(s.ped) != Some(s.ped_slot) || Pool::Vehicles.slot_of(s.veh) != Some(s.veh_slot) {
                 return false;
             }
+            let timed_out = now.saturating_sub(s.since) >= SEAT_TIMEOUT_MS;
             // SAFETY: both slot checks above prove the ped and vehicle are still the same live entities.
             unsafe {
-                if !engine::vehicle_seat_ready(s.veh) {
-                    if now.saturating_sub(s.since) >= SEAT_TIMEOUT_MS {
+                if !engine::vehicle_seat_ready(s.veh) || self.vehicle_settling(s.veh, s.veh_slot, now) {
+                    if timed_out {
                         crate::log!("vehicle never finished setup for seating");
-                        return false;
                     }
-                    return true;
+                    return !timed_out;
                 }
-                if engine::seat_ped(s.ped, s.veh, s.seat) {
-                    return false;
+                match engine::try_seat_ped(s.ped, s.veh, s.seat) {
+                    engine::SeatOutcome::Seated => false,
+                    // The game refuses for now and nothing was done to the ped: ask again later.
+                    engine::SeatOutcome::NotReady => {
+                        if timed_out {
+                            crate::log!("the player can't be seated: the game refused the seat");
+                        }
+                        !timed_out
+                    }
+                    // The seat command ran and failed: never run it again (each run clears the
+                    // player's tasks).
+                    engine::SeatOutcome::Failed => {
+                        crate::log!("the player can't be seated: the game's seat command did not seat them");
+                        false
+                    }
                 }
-                if now.saturating_sub(s.since) >= SEAT_TIMEOUT_MS {
-                    crate::log!("the player can't be seated");
-                    return false;
-                }
-                true
             }
         });
+        seating.append(&mut self.seating);
+        self.seating = seating;
         self.arming.retain(|a| {
             if Pool::Peds.slot_of(a.ped) != Some(a.slot) {
                 return false;
@@ -869,13 +895,16 @@ impl Player<'_> {
 
     /// Puts the player in the driver's seat of `vehicle`.
     ///
-    /// If `vehicle` was just spawned and the world manager has not finished setting up its seats
-    /// yet, seating is deferred until the vehicle is ready (usually within a frame or two).
+    /// A vehicle this mod just spawned is entered once it has settled in the world (about 1.5 s),
+    /// and one whose seats the game hasn't set up yet once they are: `Ok` then means the seating is
+    /// pending, and it is dropped (with a line in the log, the player left as they are) if the
+    /// game still refuses it after a few seconds.
     pub fn enter(&self, vehicle: &Vehicle<'_>) -> Result<()> {
         let (ped, veh) = (self.live()?, vehicle.live()?);
         // SAFETY: both checked live.
         unsafe {
-            if !engine::vehicle_seat_ready(veh) {
+            let settling = self.state.borrow().vehicle_settling(veh, vehicle.slot, self.now);
+            if settling || !engine::vehicle_seat_ready(veh) {
                 let mut st = self.state.borrow_mut();
                 st.seating.retain(|s| s.ped != ped);
                 st.seating.push(PendingSeat {

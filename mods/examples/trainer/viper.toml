@@ -32,6 +32,8 @@ look = "Shift+F12"
 # trainer copies the nearest ped (or the player) and the nearest prop.
 # companion = "0x95460BFDB3907738"
 # prop = "0x..."
+# Seat the player in a vehicle they spawn on foot (once it has settled, about 1.5 s).
+enter_spawned = true
 # Weapons to give (comma-separated names) and the ammo for each.
 # e.g. weapons = "0x63701876, 0x77080f3e" (names or 32-bit hashes)
 ammo = 250

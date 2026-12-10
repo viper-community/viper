@@ -1670,18 +1670,41 @@ pub unsafe fn can_seat_ped(ped: usize, veh: usize, seat: u32) -> bool {
     }
 }
 
-/// Seats a ped in a vehicle at once. Returns `false` without disturbing the ped's tasks if the
-/// vehicle or ped is not ready to be seated.
+/// What [`try_seat_ped`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeatOutcome {
+    /// The ped is in the seat.
+    Seated,
+    /// The game's checks refuse the seat for now; nothing was done to the ped.
+    NotReady,
+    /// The game's seat command ran (it clears the ped's tasks first) but the ped isn't seated.
+    Failed,
+}
+
+/// Seats a ped in a vehicle at once, unless the game's own checks refuse it ([`can_seat_ped`]), in
+/// which case the ped is left alone.
+///
+/// # Safety
+/// `ped` and `veh` must be a live `CPed` and `CVehicle`.
+pub unsafe fn try_seat_ped(ped: usize, veh: usize, seat: u32) -> SeatOutcome {
+    if !can_seat_ped(ped, veh, seat) {
+        return SeatOutcome::NotReady;
+    }
+    // The game's own command: clears the ped's tasks first, which a direct seat call doesn't.
+    game_fn!(g::PED_INTO_VEHICLE, fn(usize, usize, u8, u32))(ped, veh, 0, seat);
+    if ped_vehicle(ped) == Some(veh) {
+        SeatOutcome::Seated
+    } else {
+        SeatOutcome::Failed
+    }
+}
+
+/// [`try_seat_ped`], `true` when the ped is seated.
 ///
 /// # Safety
 /// `ped` and `veh` must be a live `CPed` and `CVehicle`.
 pub unsafe fn seat_ped(ped: usize, veh: usize, seat: u32) -> bool {
-    if !can_seat_ped(ped, veh, seat) {
-        return false;
-    }
-    // The game's own command: clears the ped's tasks first, which a direct seat call doesn't.
-    game_fn!(g::PED_INTO_VEHICLE, fn(usize, usize, u8, u32))(ped, veh, 0, seat);
-    ped_vehicle(ped) == Some(veh)
+    try_seat_ped(ped, veh, seat) == SeatOutcome::Seated
 }
 
 // --- Weapons -------------------------------------------------------------------------------------------

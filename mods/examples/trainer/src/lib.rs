@@ -11,7 +11,7 @@
 //!
 //! | Action            | Default   | What it does                                                         |
 //! |-------------------|-----------|----------------------------------------------------------------------|
-//! | `spawn_vehicle`   | F5        | Spawns a vehicle 5 m ahead of the player and seats them in it.       |
+//! | `spawn_vehicle`   | F5        | Spawns a vehicle 5 m ahead of the player and seats them in it.¹      |
 //! | `give_weapons`    | F6        | Gives the configured weapons with ammo and draws the first.          |
 //! | `clear_wanted`    | F7        | Clears the wanted level.                                             |
 //! | `never_wanted`    | F8        | Toggles "never wanted" (no wanted level, police ignore your crimes). |
@@ -21,6 +21,9 @@
 //! | `inspect`         | F12       | Entity inspector: logs the nearest people, vehicles and objects.     |
 //! | `look`            | Shift+F12 | "What am I looking at": what lies straight ahead, shown on screen.   |
 //!
+//! ¹ Once it has settled (about 1.5 s). With `enter_spawned = false` (or *Vehicle → Get in spawned
+//! vehicles* off) the vehicle is only placed; in a vehicle already, it is placed 7 m ahead.
+//!
 //! Settings (`[mod]` in viper.toml):
 //! * `vehicle`: the vehicle to spawn, by the name the game shows (`"Banshee"`, `"Bravado Banshee"`;
 //!   the best search match is used) or by 64-bit model hash. Default: the model of the nearest
@@ -28,6 +31,7 @@
 //! * `companion` / `prop`: the ped and object models `spawn_companion` and `spawn_prop` use (64-bit
 //!   model hashes). Default: the model of the nearest ped (or the player's own) and of the nearest
 //!   prop. A model that isn't in memory is requested; the spawn happens once it is.
+//! * `enter_spawned`: seat the player in a vehicle they spawn (default `true`).
 //! * `weapons`: comma-separated weapons, by name or by 32-bit hash (`0x63701876`); `ammo` (default
 //!   250). No default: GTA VI's weapon names differ from earlier games'.
 //!
@@ -40,6 +44,7 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
 use viper::{
@@ -49,6 +54,10 @@ use viper::{
 
 /// How far ahead of the player the vehicle appears.
 const SPAWN_DISTANCE_M: f32 = 5.0;
+/// How far ahead it appears when the player is in a vehicle already (clear of its nose).
+const SPAWN_DISTANCE_DRIVING_M: f32 = 7.0;
+/// Whether a spawned vehicle is entered (`[mod] enter_spawned`, *Get in spawned vehicles*).
+static ENTER_SPAWNED: AtomicBool = AtomicBool::new(true);
 /// How far around the player `inspect` looks, and how many of each kind it lists.
 const INSPECT_RADIUS_M: f32 = 50.0;
 const INSPECT_EACH: usize = 5;
@@ -86,11 +95,8 @@ fn register(m: &mut Mod) {
     };
     let ammo = m.setting_u64("ammo").map_or(250, |a| a.min(9999) as u32);
 
+    ENTER_SPAWNED.store(m.setting_bool("enter_spawned").unwrap_or(true), Ordering::Relaxed);
     m.action("spawn_vehicle", Key::F5, move |g| {
-        let me = g.player()?;
-        if me.vehicle()?.is_some() {
-            return Err(Error::Refused("already in a vehicle"));
-        }
         let model = match &configured {
             Some(Choice::Hash(m)) => *m,
             Some(Choice::Name(name)) => match g.find_vehicle_models(name).first() {
@@ -221,15 +227,22 @@ fn inspect(g: &Game<'_>) -> Result<()> {
     }
 }
 
-/// Spawns `model` ahead of the player and seats them in it. A model that isn't in memory yet makes
-/// `spawn_vehicle` request it and return `ModelStreaming`, which makes VIper run the action (or
-/// timer step) again until the model is in.
+/// Spawns `model` ahead of the player and, with *Get in spawned vehicles* on and the player on
+/// foot, seats them in it. A model that isn't in memory yet makes `spawn_vehicle` request it and
+/// return `ModelStreaming`, which makes VIper run the action (or timer step) again until the model
+/// is in.
+///
+/// `enter` doesn't seat at once: VIper waits until the new vehicle has settled in the world, as
+/// seating it on the frame it appears can leave the player unable to move (issue #7).
 fn spawn(g: &Game<'_>, model: Model) -> Result<()> {
     let me = g.player()?;
-    if me.vehicle()?.is_some() {
-        return Err(Error::Refused("already in a vehicle"));
+    let driving = me.vehicle()?.is_some();
+    let distance = if driving { SPAWN_DISTANCE_DRIVING_M } else { SPAWN_DISTANCE_M };
+    let car = g.spawn_vehicle(model, me.ahead(distance)?, me.heading()?)?;
+    if driving || !ENTER_SPAWNED.load(Ordering::Relaxed) {
+        say(g, "Vehicle spawned ahead of you");
+        return Ok(());
     }
-    let car = g.spawn_vehicle(model, me.ahead(SPAWN_DISTANCE_M)?, me.heading()?)?;
     me.enter(&car)
 }
 
@@ -269,6 +282,7 @@ const VEHICLE_BOOST: usize = 2;
 const VEHICLE_INVINCIBLE: usize = 3;
 const VEHICLE_ENGINE: usize = 4;
 const VEHICLE_POWER: usize = 5;
+const VEHICLE_ENTER_SPAWNED: usize = 6;
 /// The power change "More power" applies, in percent.
 const POWER_PERCENT: f32 = 50.0;
 /// The speed "Boost" sends the vehicle forward at, in m/s (about 180 km/h).
@@ -496,6 +510,8 @@ impl TrainerMenu {
                 Row::toggle("Invincible vehicle", invincible).description("The vehicle you're in takes no damage."),
                 Row::toggle("Engine", engine).description("Starts or stops the engine; a stopped engine stays off."),
                 Row::toggle("More power", power).description("Half again the top speed and pull."),
+                Row::toggle("Get in spawned vehicles", ENTER_SPAWNED.load(Ordering::Relaxed))
+                    .description("Seats you in a vehicle you spawn on foot, once it has settled."),
             ],
         )
     }
@@ -657,6 +673,10 @@ impl MenuHandler for TrainerMenu {
                     _ => Ok(""),
                 })?;
                 say(g, what);
+            }
+            Event::Toggled { page: VEHICLE, row: VEHICLE_ENTER_SPAWNED, on } => {
+                ENTER_SPAWNED.store(on, Ordering::Relaxed);
+                say(g, &alloc::format!("Get in spawned vehicles: {}", on_off(on)));
             }
             Event::Toggled { page: VEHICLE, row: VEHICLE_POWER, on } => {
                 with_vehicle(g, |v| v.set_power_percent(if on { POWER_PERCENT } else { 0.0 }))?;
