@@ -25,7 +25,7 @@ const AUTO_ASSIGN_MODIFIERS: &[&str] = &["", "Shift+", "Ctrl+", "Alt+", "Ctrl+Sh
 /// so auto-assignment must not hand them out. An action of `"*"` means the name is unknown (a
 /// binary-only mod): always reserved.
 const COMPILED_DEFAULT_KEYS: &[(&str, &[(&str, &str)])] = &[
-    ("viper_better_snapmatic", &[("snap_photo", "NumpadDivide"), ("record_reel", "NumpadMultiply"), ("take_screenshot", "Pause"), ("clean_frame", "NumpadDecimal")]),
+    ("viper_better_snapmatic", &[("snap_photo", "X"), ("record_reel", "NumpadMultiply"), ("take_screenshot", "Pause"), ("clean_frame", "NumpadDecimal")]),
     ("viper_call_911", &[("call_911", "Alt+9")]),
     ("viper_crime_syndicate", &[("syndicate_backup", "I"), ("syndicate_scan", "O"), ("syndicate_dismiss", "U")]),
     ("viper_dive_and_shoot", &[("dive_shoot", "1")]),
