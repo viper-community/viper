@@ -311,6 +311,14 @@ struct UiStoreMod {
     maintenance_notes: Option<String>,
     #[serde(default)]
     warning: Option<String>,
+    /// The id of the catalog mod that replaces this one. Superseded mods are hidden from the
+    /// marketplace; an installed one is offered a migration to its successor.
+    #[serde(default)]
+    superseded_by: Option<String>,
+    /// A stand-in for a mod the signed store index lists as replaced (`[[replaced]]`): migrating
+    /// it goes through `viper_patch::store::migrate`, which only touches the store's own builds.
+    #[serde(skip)]
+    from_index: bool,
 }
 
 fn default_true() -> bool {
@@ -329,8 +337,18 @@ struct UiInstalledMod {
     store_version: Option<String>,
     latest_version: Option<String>,
     has_update: bool,
+    /// Set when the catalog says this mod was replaced by another one (`supersededBy`).
+    replaced_by: Option<UiReplacement>,
     config_text: String,
     custom_ui_html: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UiReplacement {
+    id: String,
+    name: String,
+    version: String,
 }
 
 #[derive(Serialize)]
@@ -423,6 +441,8 @@ enum IpcAction {
     StoreRefresh,
     StoreInstall { id: String },
     StoreRemove { id: String },
+    /// Replace an installed superseded mod with its successor.
+    StoreMigrate { id: String },
     StoreUpgradeAll,
     ModsRefresh,
     ModToggle { name: String, enabled: bool },
@@ -803,10 +823,17 @@ fn scan_installed_mods(game_dir: &Path, store_mods: &[UiStoreMod]) -> Vec<UiInst
             .and_then(|m| m.installed.clone())
             .or_else(|| mp_match.map(|(_, r)| r.version.clone()))
             .or_else(|| store_match.map(|(_, i)| i.version.clone()));
-        let has_update = match (catalog_match, installed_version.as_deref()) {
-            (Some(c), Some(inst)) => inst != c.version && c.compatible,
-            _ => false,
-        };
+        let replaced_by = catalog_match.and_then(|c| catalog_successor(store_mods, c)).map(|n| UiReplacement {
+            id: n.id.clone(),
+            name: n.name.clone(),
+            version: n.version.clone(),
+        });
+        let has_update = replaced_by.is_some()
+            || match (catalog_match, installed_version.as_deref()) {
+                (Some(c), Some(inst)) => inst != c.version && c.compatible,
+                _ => false,
+            };
+        let latest_version = replaced_by.as_ref().map(|r| r.version.clone()).or(latest_version);
 
         out.push(UiInstalledMod {
             name: stem,
@@ -818,6 +845,7 @@ fn scan_installed_mods(game_dir: &Path, store_mods: &[UiStoreMod]) -> Vec<UiInst
             store_version: installed_version,
             latest_version,
             has_update,
+            replaced_by,
             config_text,
             custom_ui_html,
         });
@@ -1046,6 +1074,228 @@ fn remove_from_cloudflare(game_dir: &Path, id: &str, cached: Option<UiStoreMod>)
     Ok(format!("Removed {}", m.name))
 }
 
+/// `(id, sha256)` of every mod this launcher's marketplace records say it installed: those copies
+/// count as the store's when the store replaces a mod.
+fn marketplace_installs(game_dir: &Path) -> Vec<(String, String)> {
+    MarketplaceState::load(&viper_patch::mods::dir(game_dir))
+        .installed
+        .into_iter()
+        .map(|(id, r)| (id, r.sha256))
+        .collect()
+}
+
+/// Swaps installed mods the signed store index lists as replaced for the mods that took them over
+/// (`viper_patch::store::check_replaced`: installs the replacement, keeps on/off state and hotkeys,
+/// removes the old store DLL, never a user's own build), then drops this launcher's records of the
+/// ones swapped. Returns the index's replaced list (empty when it can't be read: nothing changes,
+/// and it is tried again next time). The player is told through `viper_patch::store::take_notices`.
+pub(crate) fn apply_store_replacements(game_dir: &Path) -> Vec<viper_patch::signed::Replaced> {
+    let also = marketplace_installs(game_dir);
+    match viper_patch::store::check_replaced(game_dir, &also, |l| println!("{l}")) {
+        Ok(list) => {
+            forget_replaced_records(game_dir, &list);
+            list
+        }
+        Err(e) => {
+            eprintln!("VIper: replaced mods not checked: {e}");
+            Vec::new()
+        }
+    }
+}
+
+/// Drops the marketplace records (and assets no other mod uses) of replaced mods that are gone.
+fn forget_replaced_records(game_dir: &Path, list: &[viper_patch::signed::Replaced]) {
+    let mods_dir = viper_patch::mods::dir(game_dir);
+    let mut st = MarketplaceState::load(&mods_dir);
+    let mut changed = false;
+    for r in list {
+        if mods_dir.join(&r.file).exists() || mods_dir.join(format!("{}.disabled", r.file)).exists() {
+            continue;
+        }
+        if let Some(rec) = st.installed.remove(&r.id) {
+            let keep: Vec<String> = st.installed.values().flat_map(|x| x.assets.clone()).collect();
+            let stale: Vec<String> = rec.assets.into_iter().filter(|a| !keep.contains(a)).collect();
+            remove_mod_assets(&mods_dir, &stale);
+            changed = true;
+        }
+    }
+    if changed {
+        st.save(&mods_dir);
+    }
+}
+
+/// Puts in the settings page of a replacement the store installed (the signed index carries no
+/// page), when the catalog has one and it isn't there yet.
+fn install_missing_successor_uis(game_dir: &Path, catalog: &[UiStoreMod], list: &[viper_patch::signed::Replaced]) {
+    let mods_dir = viper_patch::mods::dir(game_dir);
+    for r in list {
+        let Some(m) = catalog.iter().find(|m| m.id == r.replaced_by) else { continue };
+        let installed = mods_dir.join(&m.file).is_file() || mods_dir.join(format!("{}.disabled", m.file)).is_file();
+        if installed && !mods_dir.join(format!("{}.ui.html", mod_stem(&m.file))).exists() {
+            install_mod_ui(&mods_dir, &m.file, m.ui_url.as_deref());
+        }
+    }
+}
+
+/// Adds a hidden stand-in catalog entry for every replaced mod the catalog no longer lists, so a
+/// copy left in place (a user's own build, or a replacement that couldn't be installed yet) shows
+/// "Replaced by ..." in the installed list.
+fn add_replaced_stubs(catalog: &mut Vec<UiStoreMod>, list: &[viper_patch::signed::Replaced]) {
+    for r in list {
+        if catalog.iter().any(|m| m.id == r.id || m.file.eq_ignore_ascii_case(&r.file)) {
+            continue;
+        }
+        let v = serde_json::json!({
+            "id": r.id, "name": if r.name.trim().is_empty() { &r.id } else { &r.name },
+            "version": "", "author": {"name": ""}, "description": r.reason, "file": r.file, "size": 0,
+            "supersededBy": r.replaced_by,
+        });
+        if let Ok(mut m) = serde_json::from_value::<UiStoreMod>(v) {
+            m.from_index = true;
+            catalog.push(m);
+        }
+    }
+}
+
+/// Migrates catalog mod `id` to its successor: through the signed store for a mod the index lists
+/// as replaced, else the catalog's `supersededBy` path.
+fn migrate_any(game_dir: &Path, id: &str, catalog: &[UiStoreMod]) -> Result<String, String> {
+    let Some(stub) = catalog.iter().find(|m| m.id == id && m.from_index) else {
+        return migrate_from_cloudflare(game_dir, id, catalog);
+    };
+    let msg = viper_patch::store::migrate(game_dir, id, &marketplace_installs(game_dir), |l| println!("{l}"))?;
+    let done = [viper_patch::signed::Replaced {
+        id: stub.id.clone(),
+        name: stub.name.clone(),
+        file: stub.file.clone(),
+        replaced_by: stub.superseded_by.clone().unwrap_or_default(),
+        sha256s: Vec::new(),
+        reason: String::new(),
+        keys: Default::default(),
+    }];
+    forget_replaced_records(game_dir, &done);
+    install_missing_successor_uis(game_dir, catalog, &done);
+    Ok(msg)
+}
+
+/// The catalog entry that replaces `m` (its `supersededBy`), if the catalog has it.
+fn catalog_successor<'a>(catalog: &'a [UiStoreMod], m: &UiStoreMod) -> Option<&'a UiStoreMod> {
+    let id = m.superseded_by.as_deref().map(str::trim).filter(|id| !id.is_empty() && *id != m.id)?;
+    catalog.iter().find(|x| x.id == id && x.superseded_by.is_none())
+}
+
+/// The folder a mod keeps its own files in (`mods/<package>/`, see `viper::storage`): the Cargo
+/// package name, which is the DLL stem with `_` back to `-`.
+fn mod_package_dir(mods_dir: &Path, file: &str) -> PathBuf {
+    mods_dir.join(mod_stem(file).replace('_', "-"))
+}
+
+/// Copies `from` to `to` unless `to` already exists (or `from` doesn't).
+fn copy_if_absent(from: &Path, to: &Path) -> Result<bool, String> {
+    if to.exists() || !from.is_file() {
+        return Ok(false);
+    }
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| viper_patch::fetch::format_io_error("cannot create", parent, &e))?;
+    }
+    std::fs::copy(from, to).map_err(|e| viper_patch::fetch::format_io_error("cannot copy", from, &e))?;
+    Ok(true)
+}
+
+/// Moves an installed mod `old` to the mod that supersedes it, `new`.
+///
+/// If `new` is not installed yet: the old mod's settings (`mods/<old_stem>.toml` and its saved
+/// `mods/<old-package>/settings.toml`) are copied to the new mod's names where it has none, then
+/// `install` puts the new mod in, and it is disabled again if the old one was disabled. Then the
+/// old DLL, its UI, its assets (those the new mod doesn't also use) and its marketplace record
+/// are removed. The old settings files stay where they are.
+fn migrate_superseded(
+    game_dir: &Path,
+    old: &UiStoreMod,
+    new: &UiStoreMod,
+    install: impl FnOnce() -> Result<String, String>,
+) -> Result<String, String> {
+    if !is_safe_mod_file(&old.file) {
+        return Err(format!("invalid mod filename `{}`", old.file));
+    }
+    if !is_safe_mod_file(&new.file) {
+        return Err(format!("invalid mod filename `{}`", new.file));
+    }
+    if old.file.eq_ignore_ascii_case(&new.file) {
+        return Err(format!("{} and {} use the same file", old.name, new.name));
+    }
+    let mods_dir = viper_patch::mods::dir(game_dir);
+    let old_active = mods_dir.join(&old.file);
+    let old_disabled = mods_dir.join(format!("{}.disabled", old.file));
+    let old_was_disabled = !old_active.is_file() && old_disabled.is_file();
+    let new_active = mods_dir.join(&new.file);
+    let new_installed = new_active.is_file() || mods_dir.join(format!("{}.disabled", new.file)).is_file();
+
+    // Hotkeys the new mod doesn't bind yet come along under the same action names (never
+    // overwriting one it has), also when it was already installed.
+    let carry_keys = || {
+        if let Err(e) = viper_patch::store::carry_keys(
+            &mods_dir.join(format!("{}.toml", mod_stem(&old.file))),
+            &mods_dir.join(format!("{}.toml", mod_stem(&new.file))),
+            &Default::default(),
+        ) {
+            eprintln!("VIper: {e}");
+        }
+    };
+    let msg = if new_installed {
+        carry_keys();
+        format!("Removed {} ({} is already installed)", old.name, new.name)
+    } else {
+        copy_if_absent(
+            &mods_dir.join(format!("{}.toml", mod_stem(&old.file))),
+            &mods_dir.join(format!("{}.toml", mod_stem(&new.file))),
+        )?;
+        copy_if_absent(
+            &mod_package_dir(&mods_dir, &old.file).join("settings.toml"),
+            &mod_package_dir(&mods_dir, &new.file).join("settings.toml"),
+        )?;
+        install()?;
+        carry_keys();
+        if old_was_disabled && new_active.is_file() {
+            let disabled = mods_dir.join(format!("{}.disabled", new.file));
+            std::fs::rename(&new_active, &disabled)
+                .map_err(|e| viper_patch::fetch::format_io_error("cannot disable", &new_active, &e))?;
+        }
+        format!("Replaced {} with {} v{}", old.name, new.name, new.version)
+    };
+
+    for p in [&old_active, &old_disabled] {
+        match std::fs::remove_file(p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(viper_patch::fetch::format_io_error("cannot delete", p, &e)),
+        }
+    }
+    let _ = std::fs::remove_file(mods_dir.join(format!("{}.ui.html", mod_stem(&old.file))));
+    let mut mp_state = MarketplaceState::load(&mods_dir);
+    let keep: Vec<String> = mp_state.installed.get(&new.id).map(|r| r.assets.clone()).unwrap_or_default();
+    if let Some(rec) = mp_state.installed.remove(&old.id) {
+        let stale: Vec<String> = rec.assets.into_iter().filter(|a| !keep.contains(a)).collect();
+        remove_mod_assets(&mods_dir, &stale);
+    }
+    mp_state.installed.retain(|_, r| !r.file.eq_ignore_ascii_case(&old.file));
+    mp_state.save(&mods_dir);
+    // A record in the older signed store, if the mod came from there.
+    let _ = viper_patch::store::remove(game_dir, &old.id);
+    Ok(msg)
+}
+
+/// [`migrate_superseded`] for the catalog mod `old_id`, installing its successor from the marketplace.
+fn migrate_from_cloudflare(game_dir: &Path, old_id: &str, catalog: &[UiStoreMod]) -> Result<String, String> {
+    let old = catalog
+        .iter()
+        .find(|m| m.id == old_id)
+        .ok_or_else(|| format!("marketplace has no mod `{old_id}`"))?;
+    let new = catalog_successor(catalog, old)
+        .ok_or_else(|| format!("{} has no replacement in the marketplace", old.name))?;
+    migrate_superseded(game_dir, old, new, || install_from_cloudflare(game_dir, &new.id, Some(new.clone())))
+}
+
 /// Fetches the Mod Marketplace catalog directly from the Marketplace JSON endpoint
 /// (tracking per-mod versions & SHA-256 against `game_dir/mods` when `game_dir` is known).
 fn fetch_store_mods(game_dir: Option<&Path>) -> Result<Vec<UiStoreMod>, String> {
@@ -1117,7 +1367,7 @@ fn auto_update_built_ins(hwnd: HWND, game_dir: &Path, catalog: &[UiStoreMod]) {
     static TRIED: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let due: Vec<UiStoreMod> = catalog
         .iter()
-        .filter(|m| m.compatible && !m.url.is_empty() && !m.sha256.is_empty())
+        .filter(|m| m.compatible && m.superseded_by.is_none() && !m.url.is_empty() && !m.sha256.is_empty())
         .filter(|m| viper_patch::mods::wants_built_in_store_update(game_dir, &m.file, &m.version))
         .filter(|m| {
             let key = format!("{}@{}", m.id, m.version);
@@ -2059,7 +2309,15 @@ fn refresh_saves_in_state(s: &mut Shared) {
 fn spawn_store_refresh(hwnd: HWND, game_dir: Option<PathBuf>) {
     let hwnd_raw = hwnd as isize;
     std::thread::spawn(move || {
-        let res = fetch_store_mods(game_dir.as_deref());
+        // Mods the store replaced are swapped first, so the list shows what is really installed.
+        let replaced = game_dir.as_deref().map(apply_store_replacements).unwrap_or_default();
+        let res = fetch_store_mods(game_dir.as_deref()).map(|mut mods| {
+            if let Some(dir) = game_dir.as_deref() {
+                install_missing_successor_uis(dir, &mods, &replaced);
+            }
+            add_replaced_stubs(&mut mods, &replaced);
+            mods
+        });
         post_msg(hwnd_raw as HWND, Msg::StoreLoaded(res));
     });
 }
@@ -2649,6 +2907,29 @@ fn handle_ipc(hwnd: HWND, body: &str) {
                 });
             }
         }
+        IpcAction::StoreMigrate { id } => {
+            let (game_dir, cached_mods) = {
+                let mut s = state();
+                s.store_busy_id = Some(id.clone());
+                (s.game_dir.clone(), s.store_mods.clone())
+            };
+            redraw_state();
+            if let Some(dir) = game_dir {
+                let hwnd_raw = hwnd as isize;
+                std::thread::spawn(move || {
+                    let catalog = if cached_mods.is_empty() {
+                        fetch_store_mods(Some(&dir)).unwrap_or_default()
+                    } else {
+                        cached_mods
+                    };
+                    let msg = match migrate_any(&dir, &id, &catalog) {
+                        Ok(m) => m,
+                        Err(e) => format!("Migration failed: {e}"),
+                    };
+                    post_msg(hwnd_raw as HWND, Msg::StoreActionDone(Some(msg)));
+                });
+            }
+        }
         IpcAction::StoreUpgradeAll => {
             let (game_dir, cached_mods) = {
                 let mut s = state();
@@ -2669,7 +2950,14 @@ fn handle_ipc(hwnd: HWND, body: &str) {
                         cached_mods
                     };
                     let mut last_err = None;
-                    for m in mods {
+                    for m in &mods {
+                        if m.installed.is_some() && catalog_successor(&mods, m).is_some() {
+                            match migrate_any(&dir, &m.id, &mods) {
+                                Ok(_) => updated += 1,
+                                Err(e) => last_err = Some(e),
+                            }
+                            continue;
+                        }
                         if m.compatible && m.installed.as_deref().is_some_and(|v| v != m.version) {
                             match install_from_cloudflare(&dir, &m.id, Some(m.clone())) {
                                 Ok(_) => updated += 1,
@@ -3361,6 +3649,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                             if let Some(dir) = s.game_dir.clone() {
                                 s.installed_mods = scan_installed_mods(&dir, &s.store_mods);
                                 auto_update_built_ins(hwnd, &dir, &s.store_mods);
+                                // Told once: "Partner Slap is now part of Partner Interactions: ..."
+                                let notices = viper_patch::store::take_notices(&dir);
+                                if !notices.is_empty() {
+                                    s.toast = Some(notices.iter().map(|n| n.message.as_str()).collect::<Vec<_>>().join("\n"));
+                                }
                             }
                         }
                         Err(e) => s.store_error = Some(e),
@@ -3850,5 +4143,200 @@ fn restore_victory_settings() -> bool {
         true
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod supersede_tests {
+    use super::*;
+
+    fn tmp_game(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("viper-supersede-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(viper_patch::mods::dir(&dir)).unwrap();
+        dir
+    }
+
+    fn catalog_mod(id: &str, name: &str, file: &str, superseded_by: Option<&str>) -> UiStoreMod {
+        let mut v = serde_json::json!({
+            "id": id, "name": name, "version": "1.0.0", "author": {"name": "t"},
+            "description": "", "file": file, "size": 0,
+        });
+        if let Some(s) = superseded_by {
+            v["supersededBy"] = serde_json::json!(s);
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn pair() -> (UiStoreMod, UiStoreMod) {
+        (
+            catalog_mod("character-swap", "Character Swap", "viper_character_swap.dll", Some("model-replacement")),
+            catalog_mod("model-replacement", "Model Replacement", "viper_model_replacement.dll", None),
+        )
+    }
+
+    /// Stands in for the download: writes the new DLL and its marketplace record.
+    fn fake_install(game: &Path, m: &UiStoreMod, assets: &[&str]) -> Result<String, String> {
+        let mods = viper_patch::mods::dir(game);
+        std::fs::write(mods.join(&m.file), b"new").unwrap();
+        let mut st = MarketplaceState::load(&mods);
+        st.installed.insert(
+            m.id.clone(),
+            MarketplaceRecord {
+                file: m.file.clone(),
+                name: m.name.clone(),
+                version: m.version.clone(),
+                assets: assets.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            },
+        );
+        st.save(&mods);
+        Ok(String::new())
+    }
+
+    fn record_old(mods: &Path, old: &UiStoreMod, assets: &[&str]) {
+        let mut st = MarketplaceState::load(mods);
+        st.installed.insert(
+            old.id.clone(),
+            MarketplaceRecord {
+                file: old.file.clone(),
+                name: old.name.clone(),
+                version: "0.2.11".into(),
+                assets: assets.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            },
+        );
+        st.save(mods);
+    }
+
+    #[test]
+    fn catalog_field_is_optional_and_unknown_fields_are_ignored() {
+        let m: UiStoreMod = serde_json::from_value(serde_json::json!({
+            "id": "a", "name": "A", "version": "1", "author": {"name": "x"}, "description": "",
+            "file": "a.dll", "size": 1, "someFutureField": [1, 2, 3],
+        }))
+        .unwrap();
+        assert!(m.superseded_by.is_none());
+        let (old, new) = pair();
+        let catalog = vec![old.clone(), new];
+        assert_eq!(catalog_successor(&catalog, &old).map(|m| m.id.as_str()), Some("model-replacement"));
+        // A successor missing from the catalog, or pointing at itself, is no successor.
+        let lone = vec![old.clone()];
+        assert!(catalog_successor(&lone, &old).is_none());
+        let selfish = catalog_mod("x", "X", "x.dll", Some("x"));
+        assert!(catalog_successor(std::slice::from_ref(&selfish), &selfish).is_none());
+    }
+
+    #[test]
+    fn migrates_config_enabled_state_and_removes_old_files() {
+        let game = tmp_game("enabled");
+        let mods = viper_patch::mods::dir(&game);
+        let (old, new) = pair();
+        std::fs::write(mods.join("viper_character_swap.dll"), b"old").unwrap();
+        std::fs::write(mods.join("viper_character_swap.ui.html"), b"<html>").unwrap();
+        std::fs::write(mods.join("viper_character_swap.toml"), "[keys]\nmenu = \"F6\"\n[mod]\nto = \"lucia\"\n").unwrap();
+        std::fs::create_dir_all(mods.join("viper-character-swap")).unwrap();
+        std::fs::write(mods.join("viper-character-swap/settings.toml"), "[mod]\nenabled = true\n").unwrap();
+        std::fs::create_dir_all(mods.join("models")).unwrap();
+        std::fs::write(mods.join("models/only_old.glb"), b"x").unwrap();
+        std::fs::write(mods.join("models/shared.glb"), b"x").unwrap();
+        record_old(&mods, &old, &["models/only_old.glb", "models/shared.glb"]);
+
+        let msg = migrate_superseded(&game, &old, &new, || fake_install(&game, &new, &["models/shared.glb"])).unwrap();
+        assert!(msg.contains("Model Replacement"), "{msg}");
+
+        assert!(mods.join("viper_model_replacement.dll").is_file());
+        assert_eq!(
+            std::fs::read_to_string(mods.join("viper_model_replacement.toml")).unwrap(),
+            "[keys]\nmenu = \"F6\"\n[mod]\nto = \"lucia\"\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(mods.join("viper-model-replacement/settings.toml")).unwrap(),
+            "[mod]\nenabled = true\n"
+        );
+        assert!(!mods.join("viper_character_swap.dll").exists());
+        assert!(!mods.join("viper_character_swap.ui.html").exists());
+        assert!(!mods.join("models/only_old.glb").exists());
+        assert!(mods.join("models/shared.glb").exists(), "an asset the new mod uses stays");
+        let st = MarketplaceState::load(&mods);
+        assert!(!st.installed.contains_key("character-swap"));
+        assert!(st.installed.contains_key("model-replacement"));
+        let _ = std::fs::remove_dir_all(&game);
+    }
+
+    #[test]
+    fn keeps_disabled_state_and_existing_new_config() {
+        let game = tmp_game("disabled");
+        let mods = viper_patch::mods::dir(&game);
+        let (old, new) = pair();
+        std::fs::write(mods.join("viper_character_swap.dll.disabled"), b"old").unwrap();
+        std::fs::write(mods.join("viper_character_swap.toml"), "[mod]\nto = \"old\"\n").unwrap();
+        std::fs::write(mods.join("viper_model_replacement.toml"), "[mod]\nto = \"mine\"\n").unwrap();
+        record_old(&mods, &old, &[]);
+
+        migrate_superseded(&game, &old, &new, || fake_install(&game, &new, &[])).unwrap();
+
+        assert!(!mods.join("viper_model_replacement.dll").exists());
+        assert!(mods.join("viper_model_replacement.dll.disabled").is_file());
+        assert!(!mods.join("viper_character_swap.dll.disabled").exists());
+        assert_eq!(
+            std::fs::read_to_string(mods.join("viper_model_replacement.toml")).unwrap(),
+            "[mod]\nto = \"mine\"\n",
+            "an existing config of the new mod is never overwritten"
+        );
+        let _ = std::fs::remove_dir_all(&game);
+    }
+
+    #[test]
+    fn both_installed_only_removes_the_old_one() {
+        let game = tmp_game("both");
+        let mods = viper_patch::mods::dir(&game);
+        let (old, new) = pair();
+        std::fs::write(mods.join("viper_character_swap.dll"), b"old").unwrap();
+        std::fs::write(mods.join("viper_character_swap.toml"), "[mod]\nto = \"old\"\n").unwrap();
+        std::fs::write(mods.join("viper_model_replacement.dll.disabled"), b"new").unwrap();
+        record_old(&mods, &old, &[]);
+
+        let mut installed = false;
+        migrate_superseded(&game, &old, &new, || {
+            installed = true;
+            Ok(String::new())
+        })
+        .unwrap();
+
+        assert!(!installed, "nothing is downloaded when the successor is already there");
+        assert!(!mods.join("viper_character_swap.dll").exists());
+        assert!(mods.join("viper_model_replacement.dll.disabled").is_file(), "its state is left alone");
+        assert!(!mods.join("viper_model_replacement.toml").exists(), "no config copied");
+        assert!(!MarketplaceState::load(&mods).installed.contains_key("character-swap"));
+        let _ = std::fs::remove_dir_all(&game);
+    }
+
+    #[test]
+    fn failed_install_keeps_the_old_mod() {
+        let game = tmp_game("fail");
+        let mods = viper_patch::mods::dir(&game);
+        let (old, new) = pair();
+        std::fs::write(mods.join("viper_character_swap.dll"), b"old").unwrap();
+        record_old(&mods, &old, &[]);
+
+        assert!(migrate_superseded(&game, &old, &new, || Err("offline".into())).is_err());
+        assert!(mods.join("viper_character_swap.dll").is_file());
+        assert!(MarketplaceState::load(&mods).installed.contains_key("character-swap"));
+        let _ = std::fs::remove_dir_all(&game);
+    }
+
+    #[test]
+    fn installed_list_shows_the_replacement_as_an_update() {
+        let game = tmp_game("scan");
+        let mods = viper_patch::mods::dir(&game);
+        let (old, new) = pair();
+        std::fs::write(mods.join("viper_character_swap.dll"), b"old").unwrap();
+        let list = scan_installed_mods(&game, &[old, new]);
+        let m = list.iter().find(|m| m.file == "viper_character_swap.dll").unwrap();
+        assert!(m.has_update);
+        assert_eq!(m.replaced_by.as_ref().map(|r| r.id.as_str()), Some("model-replacement"));
+        assert_eq!(m.latest_version.as_deref(), Some("1.0.0"));
+        let _ = std::fs::remove_dir_all(&game);
     }
 }
