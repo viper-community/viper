@@ -221,6 +221,13 @@ impl Mod {
         self.config.get(&alloc::format!("{SECTION_MOD}.{key}"))
     }
 
+    /// The raw `[keys]` entry for `action` (e.g. `"F7"`, `"F4, M"`, `"none"`), or `None` when the
+    /// config does not bind it. Use it to tell the player which key opens the mod's menu
+    /// (`key_setting("menu")`, assigned by the launcher's Key Bindings tab).
+    pub fn key_setting(&self, action: &str) -> Option<&str> {
+        self.config.get(&alloc::format!("{SECTION_KEYS}.{action}"))
+    }
+
     /// A `[mod]` setting as a number (decimal or `0x` hex). A malformed value is logged and ignored.
     pub fn setting_u64(&mut self, key: &str) -> Option<u64> {
         let v = self.setting(key)?;
