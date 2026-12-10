@@ -20,35 +20,36 @@ pub const AUTO_ASSIGN_KEYS: &[&str] = &["F5", "F6", "F7", "F8", "F9", "F10", "F1
 const AUTO_ASSIGN_MODIFIERS: &[&str] = &["", "Shift+", "Ctrl+", "Alt+", "Ctrl+Shift+"];
 
 /// Compiled default bindings of store mods' actions other than `menu` (which the launcher
-/// assigns), keyed by DLL stem. The SDK binds these when the mod's toml has no `keys.<action>`,
+/// assigns), keyed by DLL stem. Our mods' defaults are plain keys no other store mod, VIper or
+/// Keyboard and Mouse Settings uses (the 2026-12-10 sweep); retired mods keep their old ones. The SDK binds these when the mod's toml has no `keys.<action>`,
 /// so auto-assignment must not hand them out. An action of `"*"` means the name is unknown (a
 /// binary-only mod): always reserved.
 const COMPILED_DEFAULT_KEYS: &[(&str, &[(&str, &str)])] = &[
-    ("viper_better_snapmatic", &[("snap_photo", "Alt+K"), ("record_reel", "Alt+R"), ("take_screenshot", "Ctrl+F12"), ("clean_frame", "Ctrl+F9")]),
+    ("viper_better_snapmatic", &[("snap_photo", "NumpadDivide"), ("record_reel", "NumpadMultiply"), ("take_screenshot", "Pause"), ("clean_frame", "NumpadDecimal")]),
     ("viper_call_911", &[("call_911", "Alt+9")]),
-    ("viper_crime_syndicate", &[("syndicate_backup", "Alt+I"), ("syndicate_scan", "Alt+O"), ("syndicate_dismiss", "Alt+U")]),
-    ("viper_dive_and_shoot", &[("dive_shoot", "Alt+V")]),
+    ("viper_crime_syndicate", &[("syndicate_backup", "I"), ("syndicate_scan", "O"), ("syndicate_dismiss", "U")]),
+    ("viper_dive_and_shoot", &[("dive_shoot", "1")]),
     ("viper_fps", &[("fps_cull_now", "Ctrl+Delete"), ("fps_auto", "Ctrl+End"), ("fps_overlay", "Ctrl+Home"), ("fps_benchmark", "Ctrl+PageDown"), ("fps_tier_next", "Ctrl+PageUp")]),
     ("viper_fpv_drone", &[("*", "Ctrl+F6, Ctrl+F8")]),
     ("viper_first_person", &[("*", "Ctrl+Shift+F5")]),
-    ("viper_hostage_shield", &[("grab_hostage", "Alt+H"), ("throw_hostage", "Alt+J"), ("execute_hostage", "Alt+X")]),
-    ("viper_kidnap_ransom", &[("backseat_ambush", "Alt+B"), ("kidnap_npc", "Alt+T")]),
-    ("viper_lfr", &[("call_911", "Alt+9")]),
+    ("viper_hostage_shield", &[("grab_hostage", "2"), ("throw_hostage", "3"), ("execute_hostage", "4")]),
+    ("viper_kidnap_ransom", &[("kidnap_npc", "5"), ("backseat_ambush", "6")]),
+    ("viper_lfr", &[("call_911", "9")]),
     ("viper_manual_transmission", &[("transmission_mode", "End"), ("shift_up", "PageUp, Shift+PageUp"), ("shift_down", "PageDown, Shift+PageDown")]),
     ("viper_noclip", &[("*", "Delete")]),
     ("viper_epoch_mod_menu", &[("*", "Insert")]),
-    ("viper_outfit_lock", &[("npc_menu", "Shift+F8")]),
-    ("viper_partner_loot", &[("slap_partner", "Alt+G"), ("partner_loot", "Alt+L")]),
+    ("viper_outfit_lock", &[("npc_menu", "Numpad5")]),
+    ("viper_partner_loot", &[("partner_loot", "7"), ("slap_partner", "8")]),
     ("viper_partner_slap", &[("slap_partner", "Alt+G")]),
-    ("viper_passenger_seat_stash", &[("seat_stash_quick", "Alt+S")]),
+    ("viper_passenger_seat_stash", &[("seat_stash_quick", "Numpad3"), ("inventory_anywhere", "Numpad9")]),
     ("viper_remove_flight_ceiling", &[("weapons_menu", "Shift+F9")]),
     ("viper_safehouses", &[("hotel_interact", "E")]),
     ("viper_screenshot_mod", &[("take_screenshot", "F12")]),
-    ("viper_unlock_map", &[("save_waypoint", "Ctrl+F10"), ("go_waypoint", "Ctrl+F11"), ("toggle_reveal", "0")]),
-    ("viper_vicefy", &[("next_track", "Alt+N"), ("play_pause", "Alt+P")]),
+    ("viper_unlock_map", &[("save_waypoint", "Numpad1"), ("go_waypoint", "Numpad2"), ("toggle_reveal", "0")]),
+    ("viper_vicefy", &[("vicefy_play_pause", "Numpad7"), ("vicefy_next_track", "Numpad8")]),
     ("viper_vr", &[("recenter", "Home")]),
     ("viper_waypoint", &[("save_waypoint", "F10"), ("go_waypoint", "F11")]),
-    ("viper_weapon_cycle", &[("prev_weapon_in_category", "Alt+PageUp"), ("next_weapon_in_category", "Alt+PageDown")]),
+    ("viper_weapon_cycle", &[("prev_weapon_in_category", "NumpadSubtract"), ("next_weapon_in_category", "NumpadAdd")]),
 ];
 
 fn compiled_defaults(stem: &str) -> &'static [(&'static str, &'static str)] {
