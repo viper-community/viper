@@ -61,8 +61,10 @@ pub fn supports_allow_modded_env(bytes: &[u8]) -> bool {
         || find_next(bytes, 0, b"LARP_ALLOW_MODDED").is_some()
 }
 
-/// Replaces every non-overlapping occurrence of [`RETAIL_BUILD`] in `bytes` with `new_hash_hex`,
-/// returning the number of replacements made.
+/// Replaces every non-overlapping occurrence of [`RETAIL_BUILD`] (64-byte full hex) and any
+/// remaining standalone 16-byte prefix (`&RETAIL_BUILD[..16]`, used by LARP for vehicle controls
+/// and watchdog build-matching) in `bytes` with `new_hash_hex` / `&new_hash_hex[..16]`,
+/// returning the total number of replacements made.
 pub fn patch_bytes(bytes: &mut [u8], new_hash_hex: &str) -> Result<usize, String> {
     let needle = RETAIL_BUILD.as_bytes();
     let replacement = new_hash_hex.as_bytes();
@@ -85,6 +87,15 @@ pub fn patch_bytes(bytes: &mut [u8], new_hash_hex: &str) -> Result<usize, String
         bytes[found..found + needle.len()].copy_from_slice(replacement);
         count += 1;
         pos = found + needle.len();
+    }
+    // Also patch standalone 16-byte hash prefixes (e.g. LARP's vehicle controls & watchdog tables).
+    let short_needle = &needle[..16];
+    let short_replacement = &replacement[..16];
+    let mut short_pos = 0;
+    while let Some(found) = find_next(bytes, short_pos, short_needle) {
+        bytes[found..found + short_needle.len()].copy_from_slice(short_replacement);
+        count += 1;
+        short_pos = found + short_needle.len();
     }
     Ok(count)
 }
@@ -377,6 +388,36 @@ mod tests {
                 .filter(|w| *w == new_hash.as_bytes())
                 .count(),
             2
+        );
+    }
+
+    #[test]
+    fn patch_bytes_replaces_full_and_short_prefix_hashes() {
+        let new_hash = blake3::hash(b"modded-larp-exe").to_hex().to_string();
+        let mut buf = fake_victory_binary(2);
+        buf.extend_from_slice(b"---vehicle-controls---");
+        buf.extend_from_slice(&RETAIL_BUILD.as_bytes()[..16]);
+        buf.extend_from_slice(b"\x00\x00---watchdog---");
+        buf.extend_from_slice(&RETAIL_BUILD.as_bytes()[..16]);
+        let orig_len = buf.len();
+
+        let count = patch_bytes(&mut buf, &new_hash).unwrap();
+        assert_eq!(count, 4);
+        assert_eq!(buf.len(), orig_len);
+        assert!(!contains_retail_hash(&buf));
+        assert!(find_next(&buf, 0, &RETAIL_BUILD.as_bytes()[..16]).is_none());
+        assert_eq!(
+            buf.windows(64)
+                .filter(|w| *w == new_hash.as_bytes())
+                .count(),
+            2
+        );
+        // 2 inside the 64-byte replacements + 2 standalone 16-byte prefixes = 4
+        assert_eq!(
+            buf.windows(16)
+                .filter(|w| *w == &new_hash.as_bytes()[..16])
+                .count(),
+            4
         );
     }
 

@@ -900,6 +900,50 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
     if perf_mode {
         println!("performance    Series S (720p) + 30 FPS cap enabled");
     }
+    // Resolve the original runtime executable path early so LARP runtimes can honor sibling
+    // `options.ini` (`stream_budget` and `frame_rate`, matching `Larp/bin/launch.ps1`) and
+    // auto-populate sibling `dlss`/`fsr`/`shader-replace`/`cache`/`data` env vars.
+    let runtime_exe_path: Option<PathBuf> = match &chosen_runtime {
+        ChosenRuntime::Victory(rt) => Some(rt.clone()),
+        ChosenRuntime::Custom { command, .. } => {
+            let trimmed = command.trim();
+            let exe_token = if let Some(rest) = trimmed.strip_prefix('"') {
+                rest.split('"').next().unwrap_or("")
+            } else {
+                trimmed.split_whitespace().next().unwrap_or("")
+            };
+            (!exe_token.is_empty()).then(|| PathBuf::from(exe_token))
+        }
+        ChosenRuntime::Managed {
+            runtime: runtime::ManagedRuntime::Larp | runtime::ManagedRuntime::LarpAmd,
+            ..
+        } => managed_exe.clone(),
+        ChosenRuntime::Managed { .. } => None,
+    };
+    let is_larp_runtime = runtime_exe_path.as_deref().is_some_and(|p| {
+        p.file_name()
+            .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("larp"))
+    });
+    let larp_options = if is_larp_runtime {
+        runtime_exe_path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(|rt_dir| {
+                let larp_root = rt_dir.parent().unwrap_or(rt_dir);
+                read_larp_options_ini(&larp_root.join("options.ini"))
+            })
+            .unwrap_or_default()
+    } else {
+        LarpOptions::default()
+    };
+    let larp_stream_budget_arg = larp_options
+        .stream_budget
+        .as_deref()
+        .filter(|_| !has_cli_flag(&custom_args, "--stream-budget"));
+    if let Some(budget) = larp_stream_budget_arg {
+        println!("larp options   --stream-budget {budget} (from options.ini)");
+    }
     let mut cmd = match &chosen_runtime {
         ChosenRuntime::Victory(_) | ChosenRuntime::Managed { .. } => {
             let bin = launch_victory
@@ -915,6 +959,8 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
             ) || bin
                 .file_name()
                 .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("larp"));
+            let add_console_series_s =
+                uses_console_series_s && perf_mode && !has_cli_flag(&custom_args, "--console");
             #[cfg(windows)]
             let c = if show_console {
                 use std::os::windows::process::CommandExt;
@@ -924,9 +970,21 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
                     println!("runtime        {} play {}{} (console)", bin.display(), perf_flags, exe.display());
                     inner.push_str(&format!("play {perf_flags}\"{}\"", exe.display()));
                 } else {
-                    let console_flag = if uses_console_series_s && perf_mode { " --console series-s" } else { "" };
-                    println!("runtime        {} run {} --execute{} (console)", bin.display(), exe.display(), console_flag);
-                    inner.push_str(&format!("run \"{}\" --execute{console_flag}", exe.display()));
+                    let console_flag = if add_console_series_s { " --console series-s" } else { "" };
+                    let budget_flag = larp_stream_budget_arg
+                        .map(|b| format!(" --stream-budget {b}"))
+                        .unwrap_or_default();
+                    println!(
+                        "runtime        {} run {} --execute{}{} (console)",
+                        bin.display(),
+                        exe.display(),
+                        console_flag,
+                        budget_flag
+                    );
+                    inner.push_str(&format!(
+                        "run \"{}\" --execute{console_flag}{budget_flag}",
+                        exe.display()
+                    ));
                     for a in &game_args {
                         let s = a.to_string_lossy();
                         if s.contains(' ') || s.contains('\t') {
@@ -958,8 +1016,11 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
                     c.stdin(std::process::Stdio::null());
                 } else {
                     c.arg("run").arg(&exe).arg("--execute");
-                    if uses_console_series_s && perf_mode {
+                    if add_console_series_s {
                         c.arg("--console").arg("series-s");
+                    }
+                    if let Some(budget) = larp_stream_budget_arg {
+                        c.arg("--stream-budget").arg(budget);
                     }
                     c.args(&game_args);
                     c.args(&custom_args);
@@ -982,8 +1043,11 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
                     c.stdin(std::process::Stdio::null());
                 } else {
                     c.arg("run").arg(&exe).arg("--execute");
-                    if uses_console_series_s && perf_mode {
+                    if add_console_series_s {
                         c.arg("--console").arg("series-s");
+                    }
+                    if let Some(budget) = larp_stream_budget_arg {
+                        c.arg("--stream-budget").arg(budget);
                     }
                     c.args(&game_args);
                     c.args(&custom_args);
@@ -1109,28 +1173,8 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
     // LARP_CACHE_DIR, LARP_DATA_DIR, plus DLSS_PATH/DLSSG_PATH/FSR_PATH) when launching a managed
     // or custom LARP runtime (`larp.exe`) whose directory contains sibling `dlss`, `dlssg`, `fsr`,
     // or `shader-replace` folders, unless the user already set them in the environment.
-    let runtime_exe_path: Option<PathBuf> = match &chosen_runtime {
-        ChosenRuntime::Victory(rt) => Some(rt.clone()),
-        ChosenRuntime::Custom { command, .. } => {
-            let trimmed = command.trim();
-            let exe_token = if let Some(rest) = trimmed.strip_prefix('"') {
-                rest.split('"').next().unwrap_or("")
-            } else {
-                trimmed.split_whitespace().next().unwrap_or("")
-            };
-            (!exe_token.is_empty()).then(|| PathBuf::from(exe_token))
-        }
-        ChosenRuntime::Managed {
-            runtime: runtime::ManagedRuntime::Larp | runtime::ManagedRuntime::LarpAmd,
-            ..
-        } => managed_exe.clone(),
-        ChosenRuntime::Managed { .. } => None,
-    };
     if let Some(ref rt_exe) = runtime_exe_path {
-        let is_larp = rt_exe
-            .file_name()
-            .map(|n| n.to_string_lossy().to_ascii_lowercase().contains("larp"))
-            .unwrap_or(false);
+        let is_larp = is_larp_runtime;
         if let Some(rt_dir) = rt_exe.parent().filter(|d| !d.as_os_str().is_empty()) {
             // Ensure sibling DLLs next to the original runtime (e.g. `LARP\bin\*.dll`) remain
             // discoverable when launching a cached patched copy from a `.viper-rt-*` subfolder.
@@ -1160,6 +1204,17 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
             if is_larp {
                 if std::env::var_os("LARP_SDL_PATH").is_none() && rt_dir.join("SDL3.dll").is_file() {
                     cmd.env("LARP_SDL_PATH", rt_dir);
+                }
+                if std::env::var_os("LARP_DS_TRIGGERS").is_none() {
+                    cmd.env("LARP_DS_TRIGGERS", "1");
+                }
+                if std::env::var_os("LARP_PROMPTS").is_none() {
+                    cmd.env("LARP_PROMPTS", "auto");
+                }
+                if !perf_mode && std::env::var_os("LARP_FRAME_RATE").is_none() {
+                    if let Some(ref fps) = larp_options.frame_rate {
+                        cmd.env("LARP_FRAME_RATE", fps);
+                    }
                 }
                 // LARP's bin/launch.ps1 puts cache/ and data/ under the parent of bin/.
                 let larp_root = rt_dir.parent().unwrap_or(rt_dir);
@@ -1232,6 +1287,59 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
         }
     }
     Ok(exit_code)
+}
+
+/// Parsed values from LARP's `options.ini` (`frame_rate` and `stream_budget`), matching
+/// `Larp/bin/launch.ps1`.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LarpOptions {
+    frame_rate: Option<String>,
+    stream_budget: Option<String>,
+}
+
+fn read_larp_options_ini(path: &std::path::Path) -> LarpOptions {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return LarpOptions::default();
+    };
+    parse_larp_options_ini(&text)
+}
+
+fn parse_larp_options_ini(text: &str) -> LarpOptions {
+    let mut out = LarpOptions::default();
+    for raw in text.lines() {
+        let stripped = raw.split([';', '#']).next().unwrap_or("").trim();
+        let Some((k, v)) = stripped.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim().to_ascii_lowercase();
+        match key.as_str() {
+            "frame_rate" => {
+                if matches!(val.as_str(), "30" | "40" | "60") {
+                    out.frame_rate = Some(val);
+                }
+            }
+            "stream_budget" => {
+                if val != "default"
+                    && !val.is_empty()
+                    && val.len() <= 7
+                    && val.bytes().all(|b| b.is_ascii_digit())
+                    && !val.starts_with('0')
+                {
+                    out.stream_budget = Some(val);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Returns `true` when `args` already contains `flag` (as a separate token or `flag=...`).
+fn has_cli_flag(args: &[String], flag: &str) -> bool {
+    let prefix = format!("{flag}=");
+    args.iter()
+        .any(|a| a.eq_ignore_ascii_case(flag) || a.to_ascii_lowercase().starts_with(&prefix))
 }
 
 /// Appends extra CLI arguments to a shell command line (`cmd /C` or `sh -c`), quoting tokens that
@@ -1360,4 +1468,42 @@ fn switch_version(args: &[OsString]) -> Result<i32, String> {
         .spawn()
         .map_err(|e| format!("cannot start VIper {now}: {e}"))?;
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_larp_options_ini() {
+        let text = "\
+; comment line
+frame_rate = 30 ; inline comment
+stream_budget = 2000 # 6GB card cap
+";
+        assert_eq!(
+            parse_larp_options_ini(text),
+            LarpOptions {
+                frame_rate: Some("30".into()),
+                stream_budget: Some("2000".into()),
+            }
+        );
+
+        let default_text = "frame_rate = 60\nstream_budget = default\n";
+        assert_eq!(
+            parse_larp_options_ini(default_text),
+            LarpOptions {
+                frame_rate: Some("60".into()),
+                stream_budget: None,
+            }
+        );
+    }
+
+    #[test]
+    fn detects_existing_cli_flags() {
+        let args = vec!["--console".into(), "series-s".into(), "--stream-budget=2500".into()];
+        assert!(has_cli_flag(&args, "--console"));
+        assert!(has_cli_flag(&args, "--stream-budget"));
+        assert!(!has_cli_flag(&args, "--fps"));
+    }
 }
