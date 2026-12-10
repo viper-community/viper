@@ -2492,6 +2492,7 @@ pub fn cheat_spawn_vehicle(model_hash: u64) {
     game_fn!(g::CHEAT_SPAWN_VEHICLE, fn(u64))(model_hash);
 }
 
+pub mod controls;
 pub mod files;
 pub mod fire;
 pub mod gun;

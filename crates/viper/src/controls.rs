@@ -142,6 +142,19 @@ pub(crate) fn disable_raw(control: Control) {
     unsafe { raw::call(&cmd::DISABLE_CONTROL_ACTION, &a, 0) };
 }
 
+/// Every control action the player's controls have (unordered; names are hashed, so compare with
+/// [`Control::named`]). Empty if this game build's map isn't known. With [`pressed`], it shows what
+/// a button drives: hold it and see which actions read as held.
+pub fn all(_: &Game<'_>) -> alloc::vec::Vec<Control> {
+    viper_rt::engine::controls::action_hashes().into_iter().map(Control).collect()
+}
+
+/// Disables every control action of the player's controls (pad, keyboard and mouse alike) for
+/// `ms` milliseconds; the game keeps the deadline. `false` if this game build doesn't have it.
+pub fn disable_all_for(_: &Game<'_>, ms: u32) -> bool {
+    viper_rt::engine::controls::disable_all_for(ms)
+}
+
 /// Enables a disabled control action again.
 pub fn enable(_: &Game<'_>, control: Control) {
     let mut a = Args::new();

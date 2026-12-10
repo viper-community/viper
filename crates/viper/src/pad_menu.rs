@@ -1,9 +1,15 @@
 //! Mod menus with a controller, for every mod by default.
 //!
 //! - **Open:** hold both sticks in (L3 + R3). With one mod menu running it opens at once; with
-//!   several, one mod (the first on the bus with a menu) shows a "VIper Mods" picker and the chosen
-//!   mod opens its own menu. The same chord closes an open menu. `[viper] pad_menu = false` turns
-//!   the chord off.
+//!   several, one mod shows a "VIper Mods" picker and the chosen mod opens its own menu. The same
+//!   chord closes an open menu. `[viper] pad_menu = false` turns the chord off.
+//! - **Which mod:** mods built on different VIper revisions run side by side. Each lists its
+//!   controller-menu level on the bus ([`PAD_LEVEL`]; older mods list none), and the first mod with
+//!   the highest level hosts the chord and the picker ([`host_of`]). It moves its menu entry to the
+//!   front of the bus, where older mods look for the host, so they leave the chord to it. While
+//!   any menu is up it relays the pad it reads to the bus, so an older mod's menu opened from the
+//!   picker can be driven by a pad only the newer mod sees. Mods from before controller menus
+//!   aren't listed.
 //! - **In a menu:** D-pad or left stick move, A / Cross selects, B / Circle goes back (closes on
 //!   the first page), LB / RB (L1 / R1) page.
 //!
@@ -172,13 +178,45 @@ pub(crate) struct Entry {
     pub title: String,
 }
 
-/// Every running mod menu on the bus, in bus order (the first one hosts the picker).
-pub(crate) fn entries(b: &bus::Bus, now: u64) -> Vec<Entry> {
-    b.exports(now)
-        .into_iter()
+/// This framework's controller-menu level, listed on the bus as [`bus::KIND_PAD_HOST`]. Level 1:
+/// reads the game's own pad devices (a native DualSense under LARP), takes the chord and the picker
+/// over from older mods, and relays the pad to their menus. Older mods list no level (0).
+pub(crate) const PAD_LEVEL: u32 = 1;
+
+/// Every running mod menu on the bus (`exports`), in bus order.
+pub(crate) fn menus_of(exports: &[bus::ExportInfo]) -> Vec<Entry> {
+    exports
+        .iter()
         .filter(|e| e.kind == bus::KIND_MENU && e.running)
-        .map(|e| Entry { module: e.module, action: e.name, title: e.help })
+        .map(|e| Entry { module: e.module.clone(), action: e.name.clone(), title: e.help.clone() })
         .collect()
+}
+
+/// The mod that owns the L3 + R3 chord and shows the picker: of the running mods with a menu,
+/// the first in bus order among those with the highest [`PAD_LEVEL`]. Older mods take the first
+/// menu in bus order, so the host also moves its menu to the front ([`bus::Bus::promote_export`]).
+pub(crate) fn host_of(exports: &[bus::ExportInfo]) -> Option<String> {
+    let level = |module: &str| {
+        exports
+            .iter()
+            .filter(|e| e.kind == bus::KIND_PAD_HOST && e.running && e.module == module && e.name == bus::PAD_HOST_NAME)
+            .filter_map(|e| e.help.trim().parse::<u32>().ok())
+            .max()
+            .unwrap_or(0)
+    };
+    let menus = menus_of(exports);
+    let best = menus.iter().map(|m| level(&m.module)).max()?;
+    menus.into_iter().find(|m| level(&m.module) == best).map(|m| m.module)
+}
+
+/// What the host puts on the bus as the raw pad while a menu is up: the pad as GameInput and the
+/// game's devices read it (what older mods' menus can't see, e.g. a native DualSense under LARP),
+/// nothing while a key is down (a runtime's keyboard stand-in pad). Never what came from the bus.
+pub(crate) fn relay_buttons(s: &Sources) -> u16 {
+    if s.keyboard_busy {
+        return 0;
+    }
+    [s.gameinput, s.device].into_iter().flatten().fold(0, |b, p| b | p.buttons)
 }
 
 /// A readable title from a mod's name: `viper-manual-transmission` -> `Manual Transmission`.
@@ -255,6 +293,7 @@ pub(crate) fn picker(mut entries: Vec<Entry>, me: &str) -> Box<dyn MenuHandler> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn titles_from_mod_names() {
@@ -336,6 +375,53 @@ mod tests {
         assert!(menu_input_held(&table(&[]), &[], &b));
         let x = PadState { buttons: pad::BTN_X, connected: true, ..Default::default() };
         assert!(!menu_input_held(&table(&[]), &[], &x));
+    }
+
+    fn ex(module: &str, kind: u8, name: &str, help: &str) -> bus::ExportInfo {
+        bus::ExportInfo { module: module.into(), kind, name: name.into(), help: help.into(), running: true }
+    }
+
+    #[test]
+    fn the_newest_mod_hosts_the_chord_whatever_the_bus_order() {
+        // An older mod (no level, can't see a DualSense under LARP) registered first.
+        let mut all = vec![
+            ex("viper_old", bus::KIND_MENU, "menu", "Old"),
+            ex("viper_pre_pad", bus::KIND_EXPORT, "x", ""),
+            ex("viper_new", bus::KIND_MENU, "menu", "New"),
+            ex("viper_new", bus::KIND_PAD_HOST, bus::PAD_HOST_NAME, "1"),
+            ex("viper_new2", bus::KIND_MENU, "menu", "New 2"),
+            ex("viper_new2", bus::KIND_PAD_HOST, bus::PAD_HOST_NAME, "1"),
+        ];
+        assert_eq!(host_of(&all).as_deref(), Some("viper_new"), "first of the highest level");
+        assert_eq!(menus_of(&all).len(), 3, "every menu listed, older ones too; pre-pad mods not");
+        // Only older mods: the first in bus order, as they elect it themselves.
+        all.retain(|e| !e.module.starts_with("viper_new"));
+        assert_eq!(host_of(&all).as_deref(), Some("viper_old"));
+        // A level without a menu hosts nothing; a stopped mod doesn't count.
+        let all = vec![
+            ex("viper_tool", bus::KIND_PAD_HOST, bus::PAD_HOST_NAME, "1"),
+            bus::ExportInfo { running: false, ..ex("viper_gone", bus::KIND_MENU, "menu", "Gone") },
+        ];
+        assert_eq!(host_of(&all), None);
+        // A future level wins over ours.
+        let all = vec![
+            ex("viper_new", bus::KIND_MENU, "menu", "New"),
+            ex("viper_new", bus::KIND_PAD_HOST, bus::PAD_HOST_NAME, "1"),
+            ex("viper_next", bus::KIND_MENU, "menu", "Next"),
+            ex("viper_next", bus::KIND_PAD_HOST, bus::PAD_HOST_NAME, "2"),
+        ];
+        assert_eq!(host_of(&all).as_deref(), Some("viper_next"));
+    }
+
+    #[test]
+    fn the_relay_carries_only_what_older_mods_cant_read() {
+        let dev = PadState { buttons: pad::BTN_DPAD_UP, connected: true, ..Default::default() };
+        let gi = PadState { buttons: pad::BTN_A, connected: true, ..Default::default() };
+        let from_bus = PadState { buttons: pad::BTN_B, connected: true, ..Default::default() };
+        let s = Sources { xinput_bus: from_bus, gameinput: Some(gi), device: Some(dev), keyboard_busy: false };
+        assert_eq!(relay_buttons(&s), pad::BTN_DPAD_UP | pad::BTN_A, "never echoes the bus back");
+        assert_eq!(relay_buttons(&Sources { keyboard_busy: true, ..s }), 0, "a key's stand-in pad isn't relayed");
+        assert_eq!(relay_buttons(&Sources::default()), 0);
     }
 
     #[test]

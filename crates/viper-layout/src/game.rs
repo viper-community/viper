@@ -109,6 +109,44 @@ pub const PAD_DEVICE_BUTTON_BITS: [(u8, u32); 14] = [
     (15, 0x0100), // left
 ];
 
+// The player's control actions (what `DISABLE_CONTROL_ACTION` and the control queries act on).
+
+site!(
+    /// `CControl* Controls_OfPad0(u32 = 0)`: the control object of pad 0, the player's: the local
+    /// player ped's controls, or the default object when there is no player yet
+    /// (`DISABLE_CONTROL_ACTION` for pad 0 goes through it).
+    PLAYER_CONTROLS, 0x00A3_35F0, [0x48 0x83 0xec 0x28 0x89 0xca 0x48 0x8b 0x0d 0x3b 0x38 0x12 0x0a]);
+site!(
+    /// `void Controls_DisableAllFor(CControl*, u32 ms, u32 sources)`: disables every control action
+    /// of the object (the same per-action disable `DISABLE_CONTROL_ACTION` makes, for each action
+    /// in the object's action array) and keeps a deadline `now + ms` at `+0x381C` (the later of the
+    /// old and new). The game's own scripted "block the player's controls for a while" uses it.
+    CONTROLS_DISABLE_ALL_FOR, 0x0223_3910, [0x56 0x57 0x53 0x48 0x83 0xec 0x20 0x83 0xb9 0x1c 0x38 0x00 0x00 0x00]);
+/// u32: the disable-source mask the game passes to [`CONTROLS_DISABLE_ALL_FOR`] (`0xFFFFFFFF` in
+/// the file: every source).
+pub const CONTROL_DISABLE_SOURCES: u32 = 0x0A9B_3F54;
+/// The control object's action map: a hash table from a control action's name hash to its
+/// action (`Controls_FindAction` 0x00B1_B050 looks names up here; an unknown name finds nothing,
+/// so disabling it does nothing).
+pub mod control_map {
+    /// The map inside the control object.
+    pub const OF_CONTROLS: usize = 0x2C0;
+    /// u32: number of 16-slot groups (a power of two).
+    pub const GROUPS: usize = 0x30;
+    /// Pointer to the groups.
+    pub const GROUP_PTR: usize = 0x38;
+    /// One group: 16 control bytes (`hash & 0x7F` in a used slot, the top bit set in a free one),
+    /// then 16 slots of 8 bytes.
+    pub const GROUP_STRIDE: usize = 144;
+    pub const SLOTS: usize = 16;
+    pub const SLOT_START: usize = 16;
+    pub const SLOT_LEN: usize = 8;
+    /// u32 in a slot: the action's name hash (joaat).
+    pub const SLOT_HASH: usize = 0;
+    /// u32: number of actions in the action array (352 bytes each).
+    pub const ACTION_COUNT: usize = 0x44;
+}
+
 // =================================================================================================
 // Local player, entities, pools
 // =================================================================================================
@@ -3822,6 +3860,8 @@ pub const SUPPORTED: Build = Build {
         PED_WEAPON_MGR_COMPONENT,
         PED_INTELLIGENCE,
         TASK_FIND_ACTIVE_OF_TYPE,
+        PLAYER_CONTROLS,
+        CONTROLS_DISABLE_ALL_FOR,
         TASK18_PARAMS_DEFAULTS,
         TASK18_CTOR,
         TASK_POOL_READ,

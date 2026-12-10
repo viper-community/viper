@@ -149,6 +149,15 @@ struct Runtime {
     chord: crate::pad_menu::Chord,
     /// The "VIper Mods" picker's place in [`Runtime::menus`], once made.
     picker: Option<usize>,
+    /// Whether this mod hosts the chord and the picker ([`crate::pad_menu::host_of`]), and when
+    /// that was last worked out.
+    pad_host: bool,
+    pad_host_at: u64,
+    /// Whether the host is relaying the pad to the bus (a menu is up).
+    relaying: bool,
+    /// Whether the host is blocking the game's controls for another mod's menu (until its keys and
+    /// buttons are let go).
+    carry_block: bool,
 }
 
 enum Phase {
@@ -508,6 +517,7 @@ fn init(register: fn(&mut Mod), name: &str, version: &str, home: Option<u32>) ->
     // The first menu, for the controller menu picker of whichever mod hosts it.
     if let Some(&(index, _)) = menus.first() {
         listed.push((bus::KIND_MENU, m.actions[index].name.clone(), crate::pad_menu::title_of(name)));
+        listed.push((bus::KIND_PAD_HOST, bus::PAD_HOST_NAME.into(), alloc::format!("{}", crate::pad_menu::PAD_LEVEL)));
     }
     // SAFETY: BUSY is held (we are inside `dispatch`).
     unsafe { *EXPORTS.0.get() = exports };
@@ -554,6 +564,10 @@ fn init(register: fn(&mut Mod), name: &str, version: &str, home: Option<u32>) ->
         bus_name: name.into(),
         chord: Default::default(),
         picker: None,
+        pad_host: false,
+        pad_host_at: 0,
+        relaying: false,
+        carry_block: false,
     }))
 }
 
@@ -673,6 +687,24 @@ impl Runtime {
         if menu_block_until > now && !self.state.borrow().menu_allow_game_input {
             bus::set_menu_blocking_until(menu_block_until);
             block_menu_game_controls();
+        } else if self.pad_host && !self.state.borrow().menu_allow_game_input {
+            // Another mod's menu is up (or just closed). Mods from older VIper revisions disable a
+            // list of control names, many of which this game doesn't have (the phone, most melee),
+            // and let the game's controls back 350 ms after their menu closes even while the B /
+            // Esc that closed it is still held (a punch). The host blocks every control action for
+            // them, and keeps blocking until the menu's keys and buttons are let go.
+            let blocking = bus::any_menu_blocking(now);
+            let held = self.carry_block
+                && crate::pad_menu::menu_input_held(&table, &[], held_pad.get_or_insert_with(|| crate::pad_menu::menu_pad(&table, now)));
+            if blocking || held {
+                if !blocking {
+                    bus::set_menu_blocking_until(now.saturating_add(MENU_CLOSE_BLOCK_GRACE_MS));
+                }
+                self.carry_block = true;
+                block_menu_game_controls();
+            } else {
+                self.carry_block = false;
+            }
         }
         // Chord mask: the keys of a chord that fired stay marked on the bus until each is released,
         // so input mods (Keyboard & Mouse) ignore them meanwhile.
@@ -901,8 +933,34 @@ impl Runtime {
         if !self.settings.pad_menu {
             return;
         }
+        // Who hosts the chord, once a second: mods start, stop and reload. The host keeps its menu
+        // first on the bus, where older mods look for the host.
+        if self.menus.first().is_some_and(|mr| mr.index != usize::MAX)
+            && (self.pad_host_at == 0 || now.saturating_sub(self.pad_host_at) >= PAD_HOST_CHECK_MS)
+        {
+            self.pad_host_at = now.max(1);
+            if let Some(b) = &self.state.borrow().events.bus {
+                let host = crate::pad_menu::host_of(&b.exports(now));
+                let was = self.pad_host;
+                self.pad_host = host.as_deref() == Some(self.bus_name.as_str());
+                if self.pad_host && b.promote_export(bus::KIND_MENU) {
+                    crate::log!("pad menu: this mod hosts L3 + R3 (its menu moved first on the bus for older mods)");
+                } else if self.pad_host != was {
+                    crate::log!("pad menu: L3 + R3 hosted by {}", host.as_deref().unwrap_or("no mod"));
+                }
+            }
+        }
+        let sources = crate::pad_menu::Sources::read(table, now);
+        // While any menu is up, the host relays the pad to the bus for older mods' menus (they read
+        // the bus, not the game's own pad devices); a last empty reading when it stops.
+        if self.pad_host && bus::any_menu_blocking(now) {
+            bus::publish_raw_pad_buttons(crate::pad_menu::relay_buttons(&sources), now);
+            self.relaying = true;
+        } else if core::mem::take(&mut self.relaying) {
+            bus::publish_raw_pad_buttons(0, now);
+        }
         let chord = crate::pad_menu::CHORD;
-        let held = crate::pad_menu::menu_pad(table, now).buttons & chord == chord;
+        let held = sources.pad().buttons & chord == chord;
         if !self.chord.pressed(held) {
             return;
         }
@@ -917,11 +975,13 @@ impl Runtime {
             return; // another mod's menu is up: that mod closes it
         }
         let own = self.menus.first().is_some_and(|mr| mr.index != usize::MAX);
-        let list = self.state.borrow().events.bus.as_ref().map(|b| crate::pad_menu::entries(b, now)).unwrap_or_default();
-        match list.first() {
+        let exports = self.state.borrow().events.bus.as_ref().map(|b| b.exports(now)).unwrap_or_default();
+        let list = crate::pad_menu::menus_of(&exports);
+        let host = crate::pad_menu::host_of(&exports);
+        match host {
             None if own => self.toggle_menu(0, now),
             None => {}
-            Some(host) if host.module != self.bus_name => {} // the host mod shows the picker
+            Some(host) if host != self.bus_name => {} // the host mod shows the picker
             Some(_) if list.len() == 1 => {
                 crate::log!("pad menu: opened with L3 + R3");
                 self.toggle_menu(0, now);
@@ -1258,6 +1318,13 @@ impl MenuRuntime {
 /// Esc to close the menu doesn't also trigger the game's pause/map screen while Esc is released.
 const MENU_CLOSE_BLOCK_GRACE_MS: u64 = 350;
 
+/// How often a mod works out whether it hosts the controller menu chord.
+const PAD_HOST_CHECK_MS: u64 = 1000;
+
+/// How long each menu tick keeps every control action disabled for (the game holds this deadline
+/// itself, between VIper's hook calls).
+const MENU_BLOCK_ALL_MS: u32 = 120;
+
 /// Controls disabled each tick while the menu is open (and briefly after closing) when
 /// `menu_blocks_game_input` is enabled, so neither keyboard nor controller inputs leak through
 /// into gameplay, vehicles, phone, map, or pause menus in the background.
@@ -1414,6 +1481,11 @@ const MENU_BLOCKED_CONTROLS: &[crate::controls::Control] = &[
 ];
 
 fn block_menu_game_controls() {
+    // Every control action the player's pad has, whatever drives it (its face buttons, D-pad,
+    // shoulders, triggers and sticks, keys, mouse): the phone on D-pad up, melee on B / Circle and
+    // all the rest, with a deadline the game keeps between hook calls.
+    viper_rt::engine::controls::disable_all_for(MENU_BLOCK_ALL_MS);
+    // And by name, with the actions bound to the same input (also where the above is missing).
     for &ctrl in MENU_BLOCKED_CONTROLS {
         crate::controls::disable_with_related_raw(ctrl);
     }

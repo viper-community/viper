@@ -142,7 +142,13 @@ m.action("panic_button", Chord::new(Key::K).ctrl().shift(), |g| { ... });
   left stick moves, A / Cross selects, B / Circle goes back (and closes on the first page), and
   LB / RB (L1 / R1) page. The pad is read below the game's controls (the game's own pad devices,
   GameInput, XInput and the bus), so it works with any runtime's pad, a native DualSense under LARP
-  included, and the pad's game actions stay blocked while the menu is open. Keys and buttons that
+  included, and every one of the game's control actions (about 700: the phone on D-pad up, melee on
+  B / Circle, all of them, whatever drives them) stays disabled while the menu is open, through the
+  game's own "disable all controls for a while" with a deadline it keeps between VIper's calls.
+  Mods built on different VIper versions share the chord: the newest one hosts it and the picker
+  (it lists its level on the bus and moves its menu ahead of older mods', where they look for the
+  host), lists older mods' menus (mods from before controller menus aren't listed), relays the pad
+  to their menus, and blocks the game's controls for them too. Keys and buttons that
   worked the menu (arrows, Enter, Esc, Backspace, the menu's hotkey, D-pad, A, B) keep the game's
   controls blocked until they are let go, so backing out never reaches the game as a punch or the
   pause menu. Each menu open logs a `pad sources:` line (what each source reads) to the mod's log.
@@ -619,7 +625,12 @@ apply to the weapon in hand. See `mods/examples/loadouts`.
 `pressed`, `released`, `just_pressed`, `just_released`, `value` (-1.0 to 1.0 for sticks),
 `raw_value`. Name one with `control!("INPUT_JUMP")` or use the constants (`controls::AIM`, ...).
 `controls::disable` blocks a control for the game's current input update only; the game clears it
-at the next one, so it can't be held from a mod.
+at the next one, so it can't be held from a mod. `controls::disable_all_for(g, ms)` disables every
+control action (pad, keyboard and mouse) and the game keeps them disabled for `ms`.
+`controls::all(g)` lists every control action the game has, by name hash: with `pressed` it shows
+what a button drives. Many GTA V names don't exist in this game (`INPUT_PHONE_UP`, every
+`INPUT_CELLPHONE_*`, `INPUT_MELEE_ATTACK_ALTERNATE`, `INPUT_PAUSE_MENU`, ...); disabling an unknown
+name does nothing, so check a name against `all` before relying on it.
 
 ## Settings
 

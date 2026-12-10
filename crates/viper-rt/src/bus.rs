@@ -70,6 +70,12 @@ pub const KIND_COMMAND: u8 = 2;
 /// mod can offer every mod's menu in the controller menu picker. Calling it with this kind queues
 /// the action instead of running an export. Older mods answer [`CALL_NO_EXPORT`].
 pub const KIND_MENU: u8 = 3;
+/// A mod's controller-menu capability (name [`PAD_HOST_NAME`], help the level as decimal text, e.g.
+/// `"2"`): the mods with the highest level elect the one that owns the L3 + R3 chord and the "VIper
+/// Mods" picker. Mods from before it have none, and read as level 0. Calling it does nothing.
+pub const KIND_PAD_HOST: u8 = 4;
+/// The name of a [`KIND_PAD_HOST`] export.
+pub const PAD_HOST_NAME: &str = "pad_host";
 
 pub const CALL_OK: i32 = 0;
 pub const CALL_NO_EXPORT: i32 = -1;
@@ -434,6 +440,24 @@ impl Bus {
             n += 1;
         }
         n
+    }
+
+    /// Moves our first export of `kind` ahead of every other mod's export of that kind, so readers
+    /// that take the first one in bus order (older mods electing the controller menu host) take
+    /// ours. Swaps two slots under the lock; each slot keeps its owner, kind, name and help.
+    /// Returns `true` when something moved.
+    pub fn promote_export(&self, kind: u8) -> bool {
+        let Some(me) = self.me else { return false };
+        let owner = me as u16 + 1;
+        let mut l = self.lock();
+        let b = l.block();
+        let Some(mine) = b.exports.iter().position(|e| e.owner == owner && e.kind == kind) else { return false };
+        let Some(first) = b.exports.iter().position(|e| e.owner != 0 && e.kind == kind) else { return false };
+        if first >= mine {
+            return false;
+        }
+        b.exports.swap(first, mine);
+        true
     }
 
     /// Every export of every mod: `(mod name, kind, export name, help, running)`.
@@ -1281,6 +1305,17 @@ mod tests {
         assert_eq!(a.set_exports(&[(KIND_EXPORT, "count", "how many"), (KIND_COMMAND, "tp", "x y z")]), 2);
         assert_eq!(c.set_exports(&[(KIND_EXPORT, "ping", "")]), 1);
         assert_eq!(a.set_exports(&[(KIND_EXPORT, "count", "how many")]), 1, "replaces, doesn't add");
+        assert_eq!(c.set_exports(&[(KIND_EXPORT, "ping", ""), (KIND_MENU, "menu_c", "C")]), 2);
+        assert!(!a.promote_export(KIND_MENU), "no menu of ours");
+        assert_eq!(a.set_exports(&[(KIND_EXPORT, "count", "how many"), (KIND_MENU, "menu_a", "A")]), 2);
+        let menus = |b: &Bus| b.exports(1000).into_iter().filter(|e| e.kind == KIND_MENU).map(|e| e.module).collect::<Vec<_>>();
+        assert_eq!(menus(&a), ["mod_c", "mod_a"], "c listed its menu first");
+        assert!(a.promote_export(KIND_MENU));
+        assert_eq!(menus(&a), ["mod_a", "mod_c"], "ours first now");
+        assert!(!a.promote_export(KIND_MENU), "already first");
+        assert_eq!(c.exports(1000).iter().filter(|e| e.module == "mod_c").count(), 2, "c keeps both exports");
+        assert_eq!(c.set_exports(&[(KIND_EXPORT, "ping", "")]), 1);
+        assert_eq!(a.set_exports(&[(KIND_EXPORT, "count", "how many")]), 1);
         let ex = a.exports(1000);
         assert_eq!(ex.len(), 2);
         assert!(ex.iter().any(|e| e.module == "mod_a" && e.name == "count" && e.help == "how many" && e.running));
