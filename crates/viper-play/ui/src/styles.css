@@ -2120,6 +2120,41 @@ body {
   grid-column: 1 / -1;
 }
 
+.upload-grid .field-hint,
+.upload-grid .field-error {
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.upload-grid .field-hint {
+  color: var(--text-muted);
+}
+
+.upload-grid .field-error {
+  color: #fca5a5;
+}
+
+.upload-grid .modal-input[aria-invalid="true"] {
+  border-color: rgba(239, 68, 68, 0.6);
+}
+
+.upload-optional {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+
+.upload-optional > summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.upload-optional[open] > summary {
+  margin-bottom: 10px;
+}
+
 .socials-inline {
   display: grid;
   grid-template-columns: 1fr 1fr 1fr;
@@ -3425,4 +3460,49 @@ button {
   background: rgba(255, 255, 255, 0.08);
   border: 1px solid rgba(255, 255, 255, 0.12);
   color: var(--text);
+}
+
+.mod-replaced-notice {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: rgba(255, 154, 68, 0.12);
+  border: 1px solid rgba(255, 154, 68, 0.4);
+  color: #fcd9b6;
+  font-size: 12.5px;
+}
+
+.mod-replaced-notice > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mod-replaced-notice strong {
+  color: var(--amber);
+  font-size: 13px;
+}
+
+.dev-source-banner {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 14px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: #fdba74;
+  background: rgba(251, 146, 60, 0.1);
+  border-top: 1px solid rgba(251, 146, 60, 0.5);
+  cursor: default;
+}
+
+.dev-source-banner.in-modal {
+  margin: 0 0 14px;
+  border: 1px solid rgba(251, 146, 60, 0.5);
+  border-radius: 8px;
+  font-size: 13px;
 }

@@ -224,6 +224,7 @@ async function handle(msg: Record<string, any>) {
             version: msg.version,
             description: msg.description,
             authorName: msg.author_name,
+            discordUsername: msg.discord_username || "",
             authorSocials: JSON.stringify(socials),
             videoUrl: msg.video_url || "",
             source: msg.source || "",

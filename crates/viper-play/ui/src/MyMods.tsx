@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { FilePickerField, formatCount, modMonogram, send, type StoreModItem } from "./App";
+import { FilePickerField, formatCount, GITHUB_SOURCE_HINT, githubSourceError, modMonogram, send, type StoreModItem } from "./App";
 
 export interface DevPendingUpload {
   id: string;
@@ -30,7 +30,7 @@ export interface DevAccount {
   devId: string;
   name: string;
   totalDownloads: number;
-  mods: (StoreModItem & { downloads: number })[];
+  mods: (StoreModItem & { downloads: number; discordUsername?: string | null; needsGithubSource?: boolean })[];
   pending: DevPendingUpload[];
   rejected?: DevRejectedUpload[];
 }
@@ -55,6 +55,9 @@ function authorName(a: StoreModItem["author"]): string {
   return typeof a === "string" ? a : a?.name || "";
 }
 
+export const GITHUB_SOURCE_REQUIRED_NOTICE =
+  "Add a GitHub source link: it's required for your next update. Players use it to read the code and send pull requests.";
+
 function timeAgo(iso: string): string {
   const t = Date.parse(iso);
   if (!t) return "";
@@ -74,7 +77,7 @@ export function MyMods(p: Props) {
   const [fLicense, setFLicense] = useState("");
 
   const editing = p.account?.mods.find((m) => m.id === editId) ?? null;
-  const openEdit = (m: StoreModItem) => {
+  const openEdit = (m: StoreModItem, focusSource = false) => {
     setEditId(m.id);
     setFName(m.name);
     setFDesc(m.description);
@@ -82,9 +85,11 @@ export function MyMods(p: Props) {
     setFSource(m.source || "");
     setFLicense(m.license || "");
     p.setThumbPath("");
+    if (focusSource) window.setTimeout(() => document.getElementById("dev-source")?.focus(), 0);
   };
+  const fSourceError = githubSourceError(fSource);
   const saveEdit = () => {
-    if (!editing || !fName.trim() || !fDesc.trim()) return;
+    if (!editing || !fName.trim() || !fDesc.trim() || fSourceError) return;
     send({
       type: "dev_edit",
       id: editing.id,
@@ -227,6 +232,14 @@ export function MyMods(p: Props) {
                     <span className="mod-poster-author">Click to edit</span>
                   </div>
                 </div>
+                {m.needsGithubSource && (
+                  <div className="dev-source-banner" role="alert" onClick={(e) => e.stopPropagation()}>
+                    <span>{GITHUB_SOURCE_REQUIRED_NOTICE}</span>
+                    <button type="button" className="btn-play btn-sm" onClick={() => openEdit(m, true)}>
+                      Add GitHub link
+                    </button>
+                  </div>
+                )}
               </article>
             ))}
           </div>
@@ -371,6 +384,11 @@ export function MyMods(p: Props) {
                 </div>
               </div>
             </div>
+            {editing.needsGithubSource && (
+              <div className="dev-source-banner in-modal" role="alert">
+                <span>{GITHUB_SOURCE_REQUIRED_NOTICE} Paste your public repo link below and save.</span>
+              </div>
+            )}
             <div className="upload-grid">
               <div className="modal-field">
                 <label htmlFor="dev-name">Name *</label>
@@ -392,8 +410,24 @@ export function MyMods(p: Props) {
                 />
               </div>
               <div className="modal-field">
-                <label htmlFor="dev-source">Source URL</label>
-                <input id="dev-source" className="modal-input" value={fSource} onChange={(e) => setFSource(e.target.value)} />
+                <label htmlFor="dev-source">GitHub Source Repo *</label>
+                <input
+                  id="dev-source"
+                  className="modal-input"
+                  type="url"
+                  required
+                  placeholder="https://github.com/owner/repo"
+                  autoComplete="off"
+                  spellCheck={false}
+                  aria-invalid={Boolean(fSourceError)}
+                  value={fSource}
+                  onChange={(e) => setFSource(e.target.value)}
+                />
+                {fSourceError ? (
+                  <span className="field-error">{fSourceError}</span>
+                ) : (
+                  <span className="field-hint">{GITHUB_SOURCE_HINT}</span>
+                )}
               </div>
               <div className="modal-field">
                 <label htmlFor="dev-license">License</label>
@@ -430,7 +464,7 @@ export function MyMods(p: Props) {
               <button
                 type="button"
                 className="btn-play btn-sm"
-                disabled={p.busy || !fName.trim() || !fDesc.trim()}
+                disabled={p.busy || !fName.trim() || !fDesc.trim() || Boolean(fSourceError)}
                 onClick={saveEdit}
               >
                 {p.busy ? "Saving..." : "Save"}

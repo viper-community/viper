@@ -459,6 +459,10 @@ enum IpcAction {
         version: String,
         description: String,
         author_name: String,
+        /// Private contact for moderators (required by the server; may be omitted only for a
+        /// new version of a mod that already has one on file).
+        #[serde(default)]
+        discord_username: String,
         #[serde(default)]
         author_github: String,
         #[serde(default)]
@@ -3332,6 +3336,7 @@ fn handle_ipc(hwnd: HWND, body: &str) {
             version,
             description,
             author_name,
+            discord_username,
             author_github,
             author_discord,
             author_x,
@@ -3381,7 +3386,12 @@ fn handle_ipc(hwnd: HWND, body: &str) {
                         Field::Text("authorSocials", socials_json),
                         Field::File("dll", dll),
                     ];
-                    for (k, v) in [("videoUrl", &video_url), ("source", &source), ("updatesModId", &updates_mod_id)] {
+                    for (k, v) in [
+                        ("discordUsername", &discord_username),
+                        ("videoUrl", &video_url),
+                        ("source", &source),
+                        ("updatesModId", &updates_mod_id),
+                    ] {
                         if !v.trim().is_empty() {
                             form.push(Field::Text(k, v.trim().into()));
                         }

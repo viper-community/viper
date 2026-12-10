@@ -49,6 +49,14 @@ export interface StoreModItem {
   status?: string | null;
   maintenanceNotes?: string | null;
   warning?: string | null;
+  /** The id of the mod that replaces this one; such mods are hidden from the marketplace. */
+  supersededBy?: string | null;
+}
+
+export interface ModReplacement {
+  id: string;
+  name: string;
+  version: string;
 }
 
 export interface InstalledModItem {
@@ -61,6 +69,8 @@ export interface InstalledModItem {
   storeVersion: string | null;
   latestVersion: string | null;
   hasUpdate: boolean;
+  /** Set when the catalog replaced this mod with another one: updating migrates to it. */
+  replacedBy?: ModReplacement | null;
   configText: string;
   customUiHtml: string | null;
 }
@@ -821,6 +831,58 @@ interface FilePickerFieldProps {
   onChange: (value: string) => void;
 }
 
+/// Discord usernames: trimmed, no leading "@", lowercased unless it is a legacy `name#1234`.
+export function normalizeDiscordUsername(raw: string): string {
+  let v = raw.trim().replace(/^@+/, "");
+  if (!v.includes("#")) v = v.toLowerCase();
+  return v;
+}
+
+/// Why a Discord username is not acceptable, or null when it is. Mirrors the server check.
+export function discordUsernameError(raw: string): string | null {
+  const v = normalizeDiscordUsername(raw);
+  if (!v) return "Discord username is required.";
+  if (/^(?!.*\.\.)[a-z0-9_.]{2,32}$/.test(v) || /^[^@#:`]{2,32}#\d{4}$/.test(v)) return null;
+  return "Use your Discord username: 2-32 lowercase letters, digits, _ or . (or a legacy name#1234).";
+}
+
+export const GITHUB_SOURCE_HINT = "Public GitHub repo with the mod's source; players use it to send PRs";
+
+/// Why a mod's GitHub source link is not acceptable, or null when it is. Mirrors the server check:
+/// https only, host exactly github.com, at least an owner and a repo.
+export function githubSourceError(raw: string): string | null {
+  const s = raw.trim();
+  if (!s) return "A GitHub source link is required.";
+  let u: URL | null = null;
+  try {
+    u = new URL(s);
+  } catch {
+    u = null;
+  }
+  if (!u || s.length > 300 || /\s/.test(s) || !/^https:\/\/github\.com\//i.test(s) || u.host !== "github.com" || u.username || u.password) {
+    return "Use an https://github.com/owner/repo link.";
+  }
+  const [owner, repo] = u.pathname.split("/").filter(Boolean);
+  if (!owner || !repo || !/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(owner) || !/^[A-Za-z0-9._-]{1,100}$/.test(repo) || repo === "." || repo === "..") {
+    return "Include the owner and the repo: https://github.com/owner/repo.";
+  }
+  return null;
+}
+
+/// The GitHub profile URL of a source link's owner (https://github.com/owner), or null when the
+/// link has no valid owner yet. Used to fill the Author GitHub field from the source repo.
+export function githubOwnerUrl(raw: string): string | null {
+  let u: URL;
+  try {
+    u = new URL(raw.trim());
+  } catch {
+    return null;
+  }
+  if (u.protocol !== "https:" || u.host !== "github.com") return null;
+  const [owner] = u.pathname.split("/").filter(Boolean);
+  return owner && /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(owner) ? `https://github.com/${owner}` : null;
+}
+
 export function FilePickerField({
   label,
   target,
@@ -935,10 +997,9 @@ export default function App() {
   const [sugVersion, setSugVersion] = useState("0.1.0");
   const [sugDesc, setSugDesc] = useState("");
   const [sugAuthor, setSugAuthor] = useState("");
+  // Private: only moderators (and the developer in My Mods) see it. Required on every upload.
+  const [sugDiscordUser, setSugDiscordUser] = useState("");
   const [sugGithub, setSugGithub] = useState("");
-  const [sugDiscord, setSugDiscord] = useState("");
-  const [sugX, setSugX] = useState("");
-  const [sugWebsite, setSugWebsite] = useState("");
   const [sugVideo, setSugVideo] = useState("");
   const [sugSource, setSugSource] = useState("");
   const [sugDll, setSugDll] = useState("");
@@ -1586,6 +1647,49 @@ export default function App() {
     }
   };
 
+  /** Replaces an installed superseded mod with its successor (settings and on/off state carry over). */
+  const handleStoreMigrate = (id: string) => {
+    if (!state.gameDir) {
+      requireGameDir();
+      return;
+    }
+    if (isNative) {
+      send({ type: "store_migrate", id });
+    } else {
+      setState((s) => {
+        const old = s.installedMods.find((m) => m.storeId === id);
+        const next = old?.replacedBy;
+        if (!old || !next) return s;
+        const successor = s.storeMods.find((m) => m.id === next.id);
+        const already = s.installedMods.some((m) => m.storeId === next.id);
+        const migrated: InstalledModItem[] = already
+          ? []
+          : [
+              {
+                ...old,
+                name: (successor?.file || next.id).replace(/\.dll$/i, ""),
+                displayName: next.name,
+                file: successor?.file || `${next.id}.dll`,
+                storeId: next.id,
+                storeVersion: next.version,
+                latestVersion: next.version,
+                hasUpdate: false,
+                replacedBy: null,
+                customUiHtml: null,
+              },
+            ];
+        return {
+          ...s,
+          installedMods: [...s.installedMods.filter((m) => m !== old), ...migrated],
+          storeMods: s.storeMods.map((m) =>
+            m.id === id ? { ...m, installed: null } : m.id === next.id ? { ...m, installed: m.version } : m
+          ),
+          toast: `Replaced ${old.displayName} with ${next.name} v${next.version}`,
+        };
+      });
+    }
+  };
+
   const handleOpenModsFolder = () => {
     if (!state.gameDir) {
       requireGameDir();
@@ -1631,8 +1735,23 @@ export default function App() {
     }
   };
 
+  const sugUpdatesMod = sugUpdatesId ? state.devAccount?.mods.find((m) => m.id === sugUpdatesId) ?? null : null;
+  // New mods need a thumbnail; a new version may keep the live one (if the mod has one).
+  const sugThumbRequired = !sugUpdatesMod?.thumbnailUrl;
+  const sugDiscordError = discordUsernameError(sugDiscordUser);
+  const sugSourceError = githubSourceError(sugSource);
+  const sugMissing: string[] = [
+    !sugName.trim() && "mod name",
+    !sugDesc.trim() && "description",
+    !sugAuthor.trim() && "author name",
+    sugDiscordError && "Discord username",
+    sugSourceError && "GitHub source",
+    !sugDll.trim() && "release DLL",
+    sugThumbRequired && !sugThumb.trim() && "thumbnail image",
+  ].filter((x): x is string => Boolean(x));
+
   const handleSubmitSuggestion = () => {
-    if (!sugName.trim() || !sugDesc.trim() || !sugAuthor.trim() || !sugDll.trim()) return;
+    if (sugMissing.length) return;
     if (isNative) {
       send({
         type: "submit_suggestion",
@@ -1640,10 +1759,8 @@ export default function App() {
         version: sugVersion.trim() || "0.1.0",
         description: sugDesc.trim(),
         author_name: sugAuthor.trim(),
+        discord_username: normalizeDiscordUsername(sugDiscordUser),
         author_github: sugGithub.trim(),
-        author_discord: sugDiscord.trim(),
-        author_x: sugX.trim(),
-        author_website: sugWebsite.trim(),
         video_url: sugVideo.trim(),
         source: sugSource.trim(),
         dll_path: sugDll.trim(),
@@ -1768,10 +1885,19 @@ export default function App() {
     }
   };
 
+  // Mods replaced by another catalog entry are not offered any more (installed ones migrate).
+  const visibleStoreMods = useMemo(
+    () =>
+      state.storeMods.filter(
+        (m) => !(m.supersededBy && state.storeMods.some((x) => x.id === m.supersededBy && x.id !== m.id))
+      ),
+    [state.storeMods]
+  );
+
   const filteredStore = useMemo(() => {
     const q = search.trim().toLowerCase();
     // Most downloaded first (the server sends them in that order too).
-    const sorted = state.storeMods
+    const sorted = visibleStoreMods
       .map((m, i) => ({ m, i }))
       .sort((a, b) => (b.m.downloads || 0) - (a.m.downloads || 0) || a.i - b.i)
       .map(({ m }) => m);
@@ -1783,14 +1909,16 @@ export default function App() {
         normalizeAuthor(m.author).name.toLowerCase().includes(q) ||
         m.description.toLowerCase().includes(q)
     );
-  }, [state.storeMods, search]);
+  }, [visibleStoreMods, search]);
 
   const statusLines = state.status
     .split("\n")
     .map((l) => l.trim())
     .filter(Boolean);
 
-  const hasUpgrades = state.storeMods.some((m) => m.installed && m.installed !== m.version && m.compatible);
+  const hasUpgrades =
+    visibleStoreMods.some((m) => m.installed && m.installed !== m.version && m.compatible) ||
+    state.installedMods.some((m) => Boolean(m.replacedBy));
 
   return (
     <div className="app">
@@ -1987,8 +2115,8 @@ export default function App() {
             {drawerOpen && (
               <>
                 <span className="nav-label">Mod Marketplace</span>
-                {state.storeMods.length > 0 && (
-                  <span className="nav-badge">{state.storeMods.length}</span>
+                {visibleStoreMods.length > 0 && (
+                  <span className="nav-badge">{visibleStoreMods.length}</span>
                 )}
               </>
             )}
@@ -3509,9 +3637,11 @@ export default function App() {
                       <p className="view-sub">
                         {activeMod.file} · {activeMod.enabled ? "Enabled" : "Disabled"}
                         {activeMod.storeVersion ? ` · v${activeMod.storeVersion}` : ""}
-                        {activeMod.hasUpdate && activeMod.latestVersion
-                          ? ` (v${activeMod.latestVersion} available)`
-                          : ""}
+                        {activeMod.replacedBy
+                          ? ` · Replaced by ${activeMod.replacedBy.name}`
+                          : activeMod.hasUpdate && activeMod.latestVersion
+                            ? ` (v${activeMod.latestVersion} available)`
+                            : ""}
                       </p>
                     </div>
                   </div>
@@ -3529,7 +3659,19 @@ export default function App() {
                         <span className="toggle-thumb" />
                       </span>
                     </label>
-                    {activeMod.hasUpdate && activeMod.storeId && (
+                    {activeMod.replacedBy && activeMod.storeId ? (
+                      <button
+                        type="button"
+                        className="btn-play btn-sm"
+                        disabled={state.storeBusyId === activeMod.storeId}
+                        title={`Installs ${activeMod.replacedBy.name}, keeps your settings and removes ${activeMod.displayName || activeMod.name}`}
+                        onClick={() => handleStoreMigrate(activeMod.storeId!)}
+                      >
+                        {state.storeBusyId === activeMod.storeId
+                          ? "Migrating..."
+                          : `Migrate to ${activeMod.replacedBy.name}`}
+                      </button>
+                    ) : activeMod.hasUpdate && activeMod.storeId && (
                       <button
                         type="button"
                         className="btn-play btn-sm"
@@ -3564,6 +3706,18 @@ export default function App() {
                 </div>
 
                 {savedNotice && <div className="saved-banner">{savedNotice}</div>}
+
+                {activeMod.replacedBy && (
+                  <div className="mod-replaced-notice">
+                    <div>
+                      <strong>Replaced by {activeMod.replacedBy.name}</strong>
+                      <span>
+                        This mod is no longer maintained. Migrating installs {activeMod.replacedBy.name} v
+                        {activeMod.replacedBy.version} with your current settings and removes this one.
+                      </span>
+                    </div>
+                  </div>
+                )}
 
                 <section className="card mod-detail" style={{ flex: 1 }}>
                   <div className="mod-interface-host">
@@ -3847,6 +4001,8 @@ export default function App() {
               setSugVersion(next);
               setSugDesc(m.description);
               setSugAuthor(author.name);
+              const devMod = state.devAccount?.mods.find((x) => x.id === m.id);
+              setSugDiscordUser(devMod?.discordUsername || "");
               setSugSource(m.source || "");
               setSugDll("");
               setSugUi("");
@@ -3935,15 +4091,27 @@ export default function App() {
                   />
                 </div>
                 <div className="modal-field">
-                  <label htmlFor="sug-video">Demo Video URL (optional)</label>
+                  <label htmlFor="sug-discord-user">Discord Username *</label>
                   <input
-                    id="sug-video"
+                    id="sug-discord-user"
                     className="modal-input"
                     type="text"
-                    placeholder="https://youtube.com/... or streamable link"
-                    value={sugVideo}
-                    onChange={(e) => setSugVideo(e.target.value)}
+                    placeholder="e.g. your_name"
+                    autoComplete="off"
+                    spellCheck={false}
+                    aria-invalid={Boolean(sugDiscordUser.trim() && sugDiscordError)}
+                    value={sugDiscordUser}
+                    onChange={(e) => setSugDiscordUser(e.target.value)}
                   />
+                  {sugDiscordUser.trim() && sugDiscordError ? (
+                    <span className="field-error">{sugDiscordError}</span>
+                  ) : (
+                    <span className="field-hint">
+                      {sugUpdatesId && !sugUpdatesMod?.discordUsername
+                        ? "Required to upload a new version: this mod has no Discord username on file yet."
+                        : "Only moderators see it, to reach you about your mod."}
+                    </span>
+                  )}
                 </div>
                 <FilePickerField
                   label="Release DLL *"
@@ -3966,80 +4134,81 @@ export default function App() {
                   onChange={setSugUi}
                 />
                 <FilePickerField
-                  label="Thumbnail Image (optional)"
+                  label={sugThumbRequired ? "Thumbnail Image *" : "New Thumbnail Image (optional)"}
                   target="suggestion_thumb"
                   accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
-                  emptyLabel="Choose thumbnail image"
+                  emptyLabel={sugThumbRequired ? "Choose thumbnail image" : "Keep the current thumbnail"}
                   hint="PNG, JPG, or WebP"
                   value={sugThumb}
                   isNative={isNative}
                   onChange={setSugThumb}
                 />
                 <div className="modal-field">
-                  <label htmlFor="sug-source">Source Repo URL (optional)</label>
+                  <label htmlFor="sug-source">GitHub Source Repo *</label>
                   <input
                     id="sug-source"
                     className="modal-input"
-                    type="text"
-                    placeholder="https://github.com/..."
+                    type="url"
+                    required
+                    placeholder="https://github.com/owner/repo"
+                    autoComplete="off"
+                    spellCheck={false}
+                    aria-invalid={Boolean(sugSource.trim() && sugSourceError)}
                     value={sugSource}
-                    onChange={(e) => setSugSource(e.target.value)}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      setSugSource(v);
+                      const owner = githubOwnerUrl(v);
+                      if (owner) setSugGithub(owner);
+                    }}
                   />
+                  {sugSource.trim() && sugSourceError ? (
+                    <span className="field-error">{sugSourceError}</span>
+                  ) : (
+                    <span className="field-hint">{GITHUB_SOURCE_HINT}</span>
+                  )}
                 </div>
                 <div className="modal-field">
-                  <label htmlFor="sug-gh">Author GitHub (optional)</label>
+                  <label htmlFor="sug-gh">Author GitHub</label>
                   <input
                     id="sug-gh"
                     className="modal-input"
                     type="text"
-                    placeholder="https://github.com/..."
+                    placeholder="Filled from the source repo"
                     value={sugGithub}
                     onChange={(e) => setSugGithub(e.target.value)}
                   />
-                </div>
-                <div className="modal-field">
-                  <label htmlFor="sug-dc">Author Discord / X / Website (optional)</label>
-                  <div className="socials-inline">
-                    <input
-                      id="sug-dc"
-                      className="modal-input"
-                      type="text"
-                      placeholder="Discord URL"
-                      value={sugDiscord}
-                      onChange={(e) => setSugDiscord(e.target.value)}
-                    />
-                    <input
-                      className="modal-input"
-                      type="text"
-                      placeholder="X URL"
-                      value={sugX}
-                      onChange={(e) => setSugX(e.target.value)}
-                    />
-                    <input
-                      className="modal-input"
-                      type="text"
-                      placeholder="Website"
-                      value={sugWebsite}
-                      onChange={(e) => setSugWebsite(e.target.value)}
-                    />
-                  </div>
+                  <span className="field-hint">Filled in from the GitHub source repo's owner.</span>
                 </div>
               </div>
 
+              <details className="upload-optional">
+                <summary>Optional</summary>
+                <div className="upload-grid">
+                  <div className="modal-field full">
+                    <label htmlFor="sug-video">Demo Video URL</label>
+                    <input
+                      id="sug-video"
+                      className="modal-input"
+                      type="text"
+                      placeholder="https://youtube.com/... or streamable link"
+                      value={sugVideo}
+                      onChange={(e) => setSugVideo(e.target.value)}
+                    />
+                  </div>
+                </div>
+              </details>
+
               <div className="editor-foot">
                 <span className="hint-text">
-                  Uploaded directly to the VIper Mod Library under the <code>Suggestion</code> tag for moderator review.
+                  {sugMissing.length
+                    ? `Still needed: ${sugMissing.join(", ")}.`
+                    : <>Uploaded directly to the VIper Mod Library under the <code>Suggestion</code> tag for moderator review.</>}
                 </span>
                 <button
                   type="button"
                   className="btn-play btn-sm"
-                  disabled={
-                    Boolean(state.suggestionSubmitting) ||
-                    !sugName.trim() ||
-                    !sugDesc.trim() ||
-                    !sugAuthor.trim() ||
-                    !sugDll.trim()
-                  }
+                  disabled={Boolean(state.suggestionSubmitting) || sugMissing.length > 0}
                   onClick={handleSubmitSuggestion}
                 >
                   {state.suggestionSubmitting ? "Uploading..." : "Submit Mod Suggestion"}
