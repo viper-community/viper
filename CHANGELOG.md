@@ -2,6 +2,24 @@
 
 All notable changes to VIper are documented here.
 
+Each release starts with a `> ` summary of at most 3 sentences: it is what the launcher's
+update card shows (the publish script refuses a release without one). The bullets below
+it are the full details, shown under "Full changelog".
+
+## v0.2.25-beta.4 - 2026-12-10
+> The bundled F4 Trainer is the full Default Mod again (0.2.42) with the seating, font and Characters & Warp fixes, and VIper never offers an older store version as an update. Mods that aren't VIper mods are shown as skipped, custom runtimes can be removed, and the Mod Marketplace gets filters, favorites, tags and source links.
+
+- **Default Mod 0.2.42 bundled**: beta.3 bundled an older, smaller trainer by mistake. 0.2.42 is the full Default Mod (everything 0.2.41 has) plus: spawning while driving places the vehicle 7 m ahead instead of refusing, seating waits until a spawned vehicle has settled and never retries a failed seat (#7), vehicle and weapon names the menu font can't draw show their hash (#6), and the Character page can warp to or take control of a nearby character (#8). Its source is now in the repository.
+- **No downgrade "updates"**: a mod is offered (and Update all applies) only a strictly newer store version. beta.3 offered "Update to v0.2.41" for its bundled 0.2.42 and installed it. The store's Default Mod is fetched automatically only when it is newer than the copy built into this launcher, and Refresh or the problem window show the version actually installed.
+- **Skipped DLLs aren't mods**: a DLL in the mods folder that isn't a VIper mod (a LARP mod, say) gets no hotkey or settings file, isn't counted among the linked mods or listed in Key Bindings, and shows as **Skipped** with where LARP mods go.
+- **Remove a custom runtime**: the × next to a saved custom runtime removes it (Auto is selected again if it was the chosen one), and it stays removed after a restart.
+- **Mod Marketplace**: filter by creator (Official VIper / Community), by status (Favorites, Installed, Updates Available, Not Installed) and by tag; sort by Featured, Favorites first, Name or Installed first; star mods as favorites; an Official badge; and a **Source & PRs on GitHub** button on every mod.
+- **Changelog**: the update card's **Full changelog »** opens this tab at that version, and each release shows its short summary.
+- **LARP**: VIper reads LARP's `options.ini` like LARP's own launcher (`stream_budget` → `--stream-budget`, `frame_rate`), enables DualSense triggers and automatic prompts unless you set them, and also patches LARP's short build-hash tables.
+- **Performance Mode** judges the GPU with the most video memory (the discrete one on laptops), not the first one Windows lists.
+- **Become Beta Tester** is in the window that opens after a problem too, and that window's footer names the runtime VIper starts.
+- `launcher.log` starts with the VIper version, and a runtime the launcher starts can write into it.
+
 ## v0.2.25-beta.3 - 2026-12-10
 > LARP mods in the game's mods folder no longer stop the launch: VIper leaves them out and tells you where LARP looks for them. After the game stops, the launcher keeps your game, mods and key bindings, and Auto shows the runtime it really starts. The F4 Trainer 0.2.42 seats you in a spawned vehicle reliably and shows vehicle names in any language.
 
@@ -27,6 +45,8 @@ All notable changes to VIper are documented here.
 - **Hotkey chords are marked for input mods** (SDK): when a mod's chord fires (`Ctrl+F9`), its key and modifiers are marked on the mods' shared bus until each is released, so Keyboard & Mouse can ignore them meanwhile (`viper::input::chord_held`). The mark lives in the bus's spare room: mods on older SDKs share the same bus and simply never mark their chords.
 
 ## v0.2.24 - 2026-12-08
+> Saves are now shared across VIctory, Darner and LARP, with a new Saves manager in Settings. You can set custom runtime flags and environment variables right from Settings. LARP gets Series S Performance Mode and a PlayStation touchpad fix, and the F4 Trainer adds Max All Stats and Infinite Focus.
+
 - **Unified Saves Across All Runtimes & Saves Manager**: Added a **Saves** card in Settings with **Share Saves Across Runtimes** (enabled by default, unifying `VICTORY_DATA_DIR`, `DARNER_DATA_DIR`, and `LARP_DATA_DIR` at `%LOCALAPPDATA%\VIper\data` and automatically backing up & syncing any strictly newer save from VIctory/Darner/LARP/custom folders on launch), plus **Open Folder**, **Scan / Refresh**, and **Import from Folder…** (with automatic timestamped backups before importing).
 - **Custom Runtime Settings (Extra CLI Flags & Env Vars)**: Added a **Custom Runtime Settings** card in Settings to configure custom `KEY=VALUE` environment variables (`VICTORY_*`, `DARNER_*`, `LARP_*`) and extra CLI arguments directly from the launcher GUI.
 - **LARP Series S Performance Mode & External LARP Input Fix**: Performance Mode now passes `--console series-s` automatically for both managed and direct `larp.exe` launches, and external `larp.exe` runtimes no longer inherit VIctory-NVIDIA's `VICTORY_MOUSE_CAPTURE` / `VICTORY_MOUSE_WARP` / `VICTORY_DUALSENSE` variables (fixing PlayStation controller touchpad cursor glitches).
@@ -34,6 +54,8 @@ All notable changes to VIper are documented here.
 - **Default Mod v0.2.38**: Updated the bundled F4 Trainer with **Player → Max All Stats** and **Player → Infinite Focus**.
 
 ## v0.2.23 - 2026-12-07
+> LARP and LARP (AMD) join the Runtime Picker, and a new Key Bindings tab lets you rebind mod hotkeys. The launcher now starts instantly with background update checks and an Offline Mode. Darner shaders are kept across mod updates, and a new Changelog tab shows release history.
+
 - **Managed LARP & LARP (AMD) Runtimes**: Added **LARP** (`larpcity/larp` v1.2.3) and **LARP (AMD)** (`iceboerg00/larp-amd` v2026.12.06-amd-4.5.1) directly to the launcher Runtime Picker (hosted on `viper-mods.com`), automatically wiring `LARP_CACHE_DIR`, `LARP_DATA_DIR`, `LARP_DLSS_PATH`, `LARP_FSR_PATH`, `LARP_SHADER_REPLACE`, and `LARP_SDL_PATH` (alongside `DLSS_PATH`, `DLSSG_PATH`, and `FSR_PATH`) for both managed and custom LARP runtimes.
 - **Beta Diagnostic Log Auto-Upload**: Beta clients automatically upload redacted `launcher.log`, `viper.log`, and recent per-mod logs (24-hour retention, 256 KB cap) after game exit/crash to speed up debugging and mod testing.
 - **Key Bindings Tab**: Added a dedicated **Key Bindings** tab to the launcher sidebar to view, rebind, reset, or auto-assign `F5`–`F12` menu and action hotkeys across all installed mods without hand-editing TOML files.
@@ -46,6 +68,8 @@ All notable changes to VIper are documented here.
 - **Changelog Tab & Default Mod v0.2.32**: Added a live **Changelog** tab to the launcher (backed by `viper-mods.com/changelog.json` with an offline embedded fallback) and updated the bundled Default Mod to `v0.2.32` (engine-level Never Wanted runtime patch, native `SET_EVERYONE_IGNORE_PLAYER` perception/detection ignore flags, fixed weapon categories, and `F4` / `M` menu defaults).
 
 ## v0.2.22 - 2026-12-03
+> A new card-based Runtime Picker auto-detects your GPU and picks the best runtime, with Darner as the NVIDIA default. FoxHound profiles adapt to VIper's patched game automatically. All runtimes and updates now download from viper-mods.com with checksum checks.
+
 - **Visual Runtime Picker & Hardware Auto-Detection**: Replaced the runtime dropdown with a card-based Runtime Picker supporting **Darner** (supersedes VIctory-NVIDIA as the default NVIDIA runtime), **ReVIctory (AMD)**, **FoxHound**, **VIctory-xmem (Experimental)**, and **VIctory-NVIDIA (Legacy)**, plus custom local runtimes. Auto-detects your discrete GPU (NVIDIA vs AMD) and Wine/Proton to pick the best default automatically.
 - **Automatic FoxHound `profile.toml` Adaptation**: Automatically generates a cached copy of the user's FoxHound `profile.toml` with `[image].blake3` updated to match VIper's patched game executable (linking sibling `.bin` tables via `VICTORY_TITLE_PROFILE_DIR`).
 - **Unified `viper-mods.com` Binary Hosting**: All managed runtime executables and VIper updates are now fetched directly from `viper-mods.com` with SHA-256 verification.
