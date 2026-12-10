@@ -356,6 +356,8 @@ pub struct Settings {
     pub profile_ms: u64,
     /// Time every action, timer, event handler and console command in the profiler.
     pub profile_actions: bool,
+    /// Holding both sticks in (L3 + R3) opens the mod menus with a controller.
+    pub pad_menu: bool,
 }
 
 impl Default for Settings {
@@ -367,6 +369,7 @@ impl Default for Settings {
             update: true,
             profile_ms: 0,
             profile_actions: false,
+            pad_menu: true,
         }
     }
 }
@@ -384,6 +387,7 @@ impl Settings {
                 "update" => parse_bool(v).map(|b| s.update = b).is_some(),
                 "profile_ms" => parse_u64(v).map(|ms| s.profile_ms = ms).is_some(),
                 "profile_actions" => parse_bool(v).map(|b| s.profile_actions = b).is_some(),
+                "pad_menu" => parse_bool(v).map(|b| s.pad_menu = b).is_some(),
                 // Read by the launcher (viper.exe), not in the game: another VIctory build to run with.
                 "runtime" => true,
                 _ => {

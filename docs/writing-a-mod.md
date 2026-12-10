@@ -136,6 +136,15 @@ m.action("panic_button", Chord::new(Key::K).ctrl().shift(), |g| { ... });
   `chord_held_mask()` read that, so an input mod such as Keyboard & Mouse skips them. The
   modifier's first press still reaches the game before the chord exists, so prefer plain keys
   that Keyboard & Mouse doesn't bind.
+* **Every menu works with a controller, with no code in the mod.** Holding both sticks in
+  (L3 + R3) opens the menus: one mod menu opens at once; with several, a "VIper Mods" list shows
+  them and the chosen mod opens its own. The same chord closes an open menu. In a menu the D-pad or
+  left stick moves, A / Cross selects, B / Circle goes back (and closes on the first page), and
+  LB / RB (L1 / R1) page. The pad is read through GameInput (Xbox pads and a DualSense the runtime
+  presents as a pad) and XInput, below the game's controls, so the pad's game actions stay blocked
+  while the menu is open. Design menus for it: changing a value is selecting its row (cycle through
+  values on Select, as left / right only reach pages the mod draws itself). The chord reaches
+  mods built on this version or later; `viper.pad_menu = false` turns it off.
 * **Menu text fits itself.** A page title (40 px bold) that doesn't fit shrinks to 28 px and a row
   label or right-side value (19 px) to 15 px; if it still doesn't fit it is cut with "…". A row
   label without right-side text uses the full row width. Short labels still read best.
@@ -619,6 +628,7 @@ embedded settings. With a single mod, `viper-patch --config` / `--set` embed set
 log_file = true          # viper.log next to the game
 model_wait_ms = 5000
 enabled = true           # false: run no actions
+pad_menu = true          # false: L3 + R3 doesn't open the mod menus
 
 [keys]                   # one line per action: a key, chord, comma-separated list ("F4, M"), or "none"
 menu = "F4, M"

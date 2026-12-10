@@ -66,6 +66,10 @@ pub type CallFn = unsafe extern "C" fn(kind: u32, name: *const u8, name_len: usi
 pub const KIND_EXPORT: u8 = 1;
 /// An export the console offers as a command.
 pub const KIND_COMMAND: u8 = 2;
+/// A mod's menu (its open/close action as the name, the menu's title as the help): listed so one
+/// mod can offer every mod's menu in the controller menu picker. Calling it with this kind queues
+/// the action instead of running an export. Older mods answer [`CALL_NO_EXPORT`].
+pub const KIND_MENU: u8 = 3;
 
 pub const CALL_OK: i32 = 0;
 pub const CALL_NO_EXPORT: i32 = -1;

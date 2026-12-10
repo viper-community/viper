@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use viper_rt::config::{Config, Settings};
 use viper_rt::keys::{self, Hotkeys, Key, KeyPresses, KeyState};
-use viper_rt::pad::{self, PadPresses};
+use viper_rt::pad::PadPresses;
 use viper_rt::ui;
 use viper_rt::layout::Link;
 use viper_rt::{link, log, sys};
@@ -143,6 +143,12 @@ struct Runtime {
     on_unload: Vec<crate::registry::StartFn>,
     menus: Vec<MenuRuntime>,
     images: ImageRuntime,
+    /// The mod's name on the bus (the controller menu picker lists it).
+    bus_name: String,
+    /// The controller open/close chord (L3 + R3).
+    chord: crate::pad_menu::Chord,
+    /// The "VIper Mods" picker's place in [`Runtime::menus`], once made.
+    picker: Option<usize>,
 }
 
 enum Phase {
@@ -206,8 +212,15 @@ pub(crate) fn local_exports(module: &str) -> Vec<ExportInfo> {
 }
 
 /// This mod's entry on the bus: another mod calls one of our exports (see `viper_rt::bus::CallFn`).
-unsafe extern "C" fn bus_call(_kind: u32, name: *const u8, name_len: usize, args: *const u8, args_len: usize, out: *mut u8, out_cap: usize, out_len: *mut usize) -> i32 {
+unsafe extern "C" fn bus_call(kind: u32, name: *const u8, name_len: usize, args: *const u8, args_len: usize, out: *mut u8, out_cap: usize, out_len: *mut usize) -> i32 {
     *out_len = 0;
+    if kind == bus::KIND_MENU as u32 {
+        // Another mod's controller menu picker: open our menu on our own next tick.
+        let Ok(name) = core::str::from_utf8(core::slice::from_raw_parts(name, name_len)) else { return bus::CALL_NO_EXPORT };
+        NAMED.lock().push(name.into());
+        NAMED_ANY.store(true, Ordering::Release);
+        return bus::CALL_OK;
+    }
     if BUSY.swap(true, Ordering::Acquire) {
         return bus::CALL_BUSY; // running on another thread now, or this is a call back into us
     }
@@ -491,7 +504,11 @@ fn init(register: fn(&mut Mod), name: &str, version: &str, home: Option<u32>) ->
     state.button_prompts = crate::button_prompt::Prompts::new(core::mem::take(&mut m.prompts), &hotkeys);
     let handlers = core::mem::take(&mut m.handlers);
     let exports = core::mem::take(&mut m.exports);
-    let listed: Vec<(u8, String, String)> = exports.iter().map(|e| (e.kind, e.name.clone(), e.help.clone())).collect();
+    let mut listed: Vec<(u8, String, String)> = exports.iter().map(|e| (e.kind, e.name.clone(), e.help.clone())).collect();
+    // The first menu, for the controller menu picker of whichever mod hosts it.
+    if let Some(&(index, _)) = menus.first() {
+        listed.push((bus::KIND_MENU, m.actions[index].name.clone(), crate::pad_menu::title_of(name)));
+    }
     // SAFETY: BUSY is held (we are inside `dispatch`).
     unsafe { *EXPORTS.0.get() = exports };
     match bus::Bus::open() {
@@ -534,6 +551,9 @@ fn init(register: fn(&mut Mod), name: &str, version: &str, home: Option<u32>) ->
             })
             .collect(),
         images: ImageRuntime::default(),
+        bus_name: name.into(),
+        chord: Default::default(),
+        picker: None,
     }))
 }
 
@@ -606,7 +626,7 @@ impl Runtime {
                         .into_iter()
                         .filter_map(|k| Input::from_key(k, shift)),
                 );
-                let pad_state = pad::read_game_pad(now);
+                let pad_state = crate::pad_menu::menu_pad(&table, now);
                 mr.queued.extend(
                     mr.pad_presses
                         .poll(&pad_state, now)
@@ -709,6 +729,7 @@ impl Runtime {
         {
             self.toggle_menu(0, now);
         }
+        self.pad_menu_tick(&table, now);
         self.start_prompt(now);
         self.drive_menu(now);
         crate::button_prompt::upkeep(&self.state, now);
@@ -849,8 +870,9 @@ impl Runtime {
         match mr.handler.open(&game) {
             Ok(page) => {
                 mr.menu.open(page);
-                mr.presses.sync(&keys::read_game_keyboard());
-                mr.pad_presses.sync(&pad::read_game_pad(now));
+                let table = keys::read_game_keyboard();
+                mr.presses.sync(&table);
+                mr.pad_presses.sync(&crate::pad_menu::menu_pad(&table, now));
                 mr.queued.clear();
                 mr.block_until = now.saturating_add(MENU_CLOSE_BLOCK_GRACE_MS);
                 if !self.state.borrow().menu_allow_game_input {
@@ -859,6 +881,54 @@ impl Runtime {
                 }
             }
             Err(e) => crate::log!("menu: can't open: {e}"),
+        }
+    }
+
+    /// L3 + R3 opens (or closes) the mod menus ([`crate::pad_menu`]). Home thread.
+    fn pad_menu_tick(&mut self, table: &keys::KeyTable, now: u64) {
+        if !self.settings.pad_menu {
+            return;
+        }
+        let chord = crate::pad_menu::CHORD;
+        let held = crate::pad_menu::menu_pad(table, now).buttons & chord == chord;
+        if !self.chord.pressed(held) {
+            return;
+        }
+        if let Some(k) = self.menus.iter().position(|mr| mr.menu.is_open()) {
+            if self.menus[k].prompt.is_none() {
+                crate::log!("pad menu: closed with L3 + R3");
+                self.toggle_menu(k, now);
+            }
+            return;
+        }
+        if bus::any_menu_blocking(now) {
+            return; // another mod's menu is up: that mod closes it
+        }
+        let own = self.menus.first().is_some_and(|mr| mr.index != usize::MAX);
+        let list = self.state.borrow().events.bus.as_ref().map(|b| crate::pad_menu::entries(b, now)).unwrap_or_default();
+        match list.first() {
+            None if own => self.toggle_menu(0, now),
+            None => {}
+            Some(host) if host.module != self.bus_name => {} // the host mod shows the picker
+            Some(_) if list.len() == 1 => {
+                crate::log!("pad menu: opened with L3 + R3");
+                self.toggle_menu(0, now);
+            }
+            Some(_) => {
+                let k = match self.picker {
+                    Some(k) => k,
+                    None => {
+                        let mut mr = MenuRuntime::new(usize::MAX, Box::new(NoMenu));
+                        mr.nth = self.menus.len() as u16;
+                        self.menus.push(mr);
+                        self.menus.len() - 1
+                    }
+                };
+                self.picker = Some(k);
+                crate::log!("pad menu: picker with {} mod menus", list.len());
+                self.menus[k].handler = crate::pad_menu::picker(list, &self.bus_name);
+                self.toggle_menu(k, now);
+            }
         }
     }
 
@@ -881,8 +951,9 @@ impl Runtime {
         }
         let (p, page) = crate::prompt::Prompt::open(req);
         mr.menu.open(page);
-        mr.presses.sync(&keys::read_game_keyboard());
-        mr.pad_presses.sync(&pad::read_game_pad(now));
+        let table = keys::read_game_keyboard();
+        mr.presses.sync(&table);
+        mr.pad_presses.sync(&crate::pad_menu::menu_pad(&table, now));
         mr.queued.clear();
         mr.prompt = Some(p);
         self.state.borrow_mut().prompt_open = true;

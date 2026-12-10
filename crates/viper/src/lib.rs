@@ -72,6 +72,7 @@ mod player_ped;
 pub mod query;
 pub mod profile;
 mod particles;
+mod pad_menu;
 mod prompt;
 mod registry;
 pub mod replace;

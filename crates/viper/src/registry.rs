@@ -103,7 +103,9 @@ impl Mod {
     /// Registers the mod's menu, opened and closed with `key` (rebindable as `[keys] menu = "..."`).
     /// While it is open, the player's key presses go to the menu (arrows or numpad to move, Enter
     /// to select, Backspace or Escape to go back, letters and digits to search) and no hotkey
-    /// action runs. A mod (or a bundle of mods) may register several menus: the first one's action
+    /// action runs. A controller works too, with nothing to add: L3 + R3 opens it (through the
+    /// "VIper Mods" list when several mods have menus), the D-pad or left stick moves, A selects,
+    /// B goes back, LB / RB page (see `pad_menu`). A mod (or a bundle of mods) may register several menus: the first one's action
     /// is `menu`, later ones are `menu_2`, `menu_3`, ... (or name them with [`Mod::named_menu`]).
     /// One menu is open at a time.
     ///

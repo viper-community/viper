@@ -202,6 +202,162 @@ pub fn read_game_pad(now_ms: u64) -> PadState {
     out
 }
 
+// --- GameInput -----------------------------------------------------------------------------------
+
+/// `GameInputGamepadButtons` -> `XINPUT_GAMEPAD_*`.
+const GAMEINPUT_BUTTONS: [(u32, u16); 14] = [
+    (0x0001, BTN_START),
+    (0x0002, BTN_BACK),
+    (0x0004, BTN_A),
+    (0x0008, BTN_B),
+    (0x0010, BTN_X),
+    (0x0020, BTN_Y),
+    (0x0040, BTN_DPAD_UP),
+    (0x0080, BTN_DPAD_DOWN),
+    (0x0100, BTN_DPAD_LEFT),
+    (0x0200, BTN_DPAD_RIGHT),
+    (0x0400, BTN_LB),
+    (0x0800, BTN_RB),
+    (0x1000, BTN_LEFT_THUMB),
+    (0x2000, BTN_RIGHT_THUMB),
+];
+
+/// `GameInputGamepadState`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GameInputGamepad {
+    pub buttons: u32,
+    pub left_trigger: f32,
+    pub right_trigger: f32,
+    pub left_x: f32,
+    pub left_y: f32,
+    pub right_x: f32,
+    pub right_y: f32,
+}
+
+impl GameInputGamepad {
+    /// The same pad as an XInput-style [`PadState`] (`connected`: there is a reading).
+    pub fn to_pad_state(&self) -> PadState {
+        let axis = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0) as i16;
+        let trigger = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u8;
+        PadState {
+            buttons: GAMEINPUT_BUTTONS.iter().filter(|(gi, _)| self.buttons & gi != 0).fold(0, |b, (_, x)| b | x),
+            left_stick_x: axis(self.left_x),
+            left_stick_y: axis(self.left_y),
+            left_trigger: trigger(self.left_trigger),
+            right_trigger: trigger(self.right_trigger),
+            connected: true,
+        }
+    }
+}
+
+/// The pad the game reads, through GameInput (the API the game takes its pad from): Xbox pads, a
+/// DualSense the runtime presents as a pad, a scripted test pad. Unlike the game's controls, it
+/// reads the same while the game's control actions are disabled (an open mod menu disables them),
+/// and unlike XInput it sees every pad the game sees. `None`: no GameInput or no pad reading.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub fn read_gameinput() -> Option<GameInputGamepad> {
+    use core::sync::atomic::{AtomicU8, AtomicUsize};
+    // 0 = not tried, 1 = being created, 2 = ready, 3 = unavailable.
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    static GAME_INPUT: AtomicUsize = AtomicUsize::new(0);
+    type Create = unsafe extern "system" fn(*mut usize) -> i32;
+    type CurrentReading = unsafe extern "system" fn(usize, u32, usize, *mut usize) -> i32;
+    type GamepadState = unsafe extern "system" fn(usize, *mut GameInputGamepad) -> bool;
+    type Release = unsafe extern "system" fn(usize) -> u32;
+    const KIND_GAMEPAD: u32 = 0x0004_0000;
+    match STATE.load(Ordering::Acquire) {
+        2 => {}
+        0 if STATE.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() => {
+            // SAFETY: the game image is mapped (we run inside it); `GameInputCreate` takes an out pointer.
+            let gi = unsafe { gameinput_create() }.and_then(|create| {
+                let create: Create = unsafe { core::mem::transmute(create) };
+                let mut gi = 0usize;
+                (unsafe { create(&mut gi) } >= 0 && gi != 0).then_some(gi)
+            });
+            match gi {
+                Some(gi) => {
+                    GAME_INPUT.store(gi, Ordering::Relaxed);
+                    STATE.store(2, Ordering::Release);
+                }
+                None => {
+                    STATE.store(3, Ordering::Release);
+                    return None;
+                }
+            }
+        }
+        _ => return None,
+    }
+    let gi = GAME_INPUT.load(Ordering::Relaxed);
+    // SAFETY: `gi` is an IGameInput (slot 4: GetCurrentReading); a reading is an IGameInputReading
+    // (slot 2: Release, slot 22: GetGamepadState), released after use.
+    unsafe {
+        let vt = *(gi as *const *const usize);
+        let current: CurrentReading = core::mem::transmute(*vt.add(4));
+        let mut reading = 0usize;
+        if current(gi, KIND_GAMEPAD, 0, &mut reading) < 0 || reading == 0 {
+            return None;
+        }
+        let rvt = *(reading as *const *const usize);
+        let mut state = GameInputGamepad::default();
+        let ok = core::mem::transmute::<usize, GamepadState>(*rvt.add(22))(reading, &mut state);
+        core::mem::transmute::<usize, Release>(*rvt.add(2))(reading);
+        ok.then_some(state)
+    }
+}
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+pub fn read_gameinput() -> Option<GameInputGamepad> {
+    None
+}
+
+/// `GameInputCreate`: the game's own import (`GameInput.dll`, ordinal 1), else the loaded module's export.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+unsafe fn gameinput_create() -> Option<usize> {
+    if crate::link::is_linked() {
+        if let Some(f) = import_by_ordinal(crate::link::game_base(), b"gameinput.dll", 1) {
+            return Some(f);
+        }
+    }
+    let base = crate::win32::find_module("GameInput.dll")?;
+    crate::win32::find_export(base, "GameInputCreate").map(|f| f as usize)
+}
+
+/// The resolved address in `base`'s import table of `dll`'s export `ordinal` (imported by ordinal).
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+unsafe fn import_by_ordinal(base: usize, dll: &[u8], ordinal: u16) -> Option<usize> {
+    use core::ptr::read_unaligned as rd;
+    let pe = base + rd((base + 0x3C) as *const u32) as usize;
+    // PE32+ optional header at +24; data directory 1 (imports) at +0x78 into it.
+    let imports = rd((pe + 24 + 0x78) as *const u32) as usize;
+    if imports == 0 {
+        return None;
+    }
+    let mut d = base + imports;
+    loop {
+        let (lookup, name, first) = (rd(d as *const u32), rd((d + 12) as *const u32), rd((d + 16) as *const u32));
+        if name == 0 && first == 0 {
+            return None;
+        }
+        let n = base + name as usize;
+        let len = (0..64).position(|i| rd((n + i) as *const u8) == 0).unwrap_or(64);
+        let same = len == dll.len() && (0..len).all(|i| rd((n + i) as *const u8).to_ascii_lowercase() == dll[i]);
+        if same {
+            let names = base + if lookup != 0 { lookup } else { first } as usize;
+            for i in 0.. {
+                let thunk = rd((names + i * 8) as *const u64);
+                if thunk == 0 {
+                    break;
+                }
+                if thunk >> 63 == 1 && thunk as u16 == ordinal {
+                    return Some(rd((base + first as usize + i * 8) as *const u64) as usize);
+                }
+            }
+        }
+        d += 20;
+    }
+}
+
 /// Edge-triggered press detection + smooth hold-to-repeat for controller menu navigation.
 #[derive(Clone, Debug, Default)]
 pub struct PadPresses {
@@ -274,6 +430,17 @@ impl PadPresses {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gameinput_pad_maps_to_xinput_bits() {
+        let g = GameInputGamepad { buttons: 0x0004 | 0x0080 | 0x0800 | 0x3000, left_y: 1.0, left_x: -0.5, right_trigger: 1.0, ..Default::default() };
+        let p = g.to_pad_state();
+        assert_eq!(p.buttons, BTN_A | BTN_DPAD_DOWN | BTN_RB | BTN_LEFT_THUMB | BTN_RIGHT_THUMB);
+        assert!(p.is_down(PadButton::Up), "stick up navigates up");
+        assert_eq!(p.left_stick_x, -16383);
+        assert_eq!(p.right_trigger, 255);
+        assert!(p.connected);
+    }
 
     #[test]
     fn stick_deadzone_and_dpad_navigation() {
