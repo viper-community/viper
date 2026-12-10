@@ -290,9 +290,19 @@ fn extract_changelog_section(changelog: &str, version: &str) -> Option<String> {
         return None;
     }
     let mut section = Vec::new();
+    let mut summary = Vec::new();
     for line in lines {
         if line.trim_start().starts_with("## ") {
             break;
+        }
+        // `> ...` lines are the short release summary shown in the launcher's
+        // update card; prefer it over the detailed bullets when present.
+        if let Some(rest) = line.trim().strip_prefix('>') {
+            let rest = rest.trim().replace("**", "");
+            if !rest.is_empty() {
+                summary.push(rest);
+            }
+            continue;
         }
         let cleaned = line
             .trim()
@@ -303,7 +313,9 @@ fn extract_changelog_section(changelog: &str, version: &str) -> Option<String> {
             section.push(cleaned);
         }
     }
-    if section.is_empty() {
+    if !summary.is_empty() {
+        Some(summary.join(" "))
+    } else if section.is_empty() {
         None
     } else {
         Some(section.join(" "))
@@ -546,6 +558,23 @@ fn write_toml<T: serde::Serialize>(out: &Path, v: &T) {
 }
 
 #[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_changelog_section_and_rejects_missing_or_empty() {
+        let md = "# Changelog\n\n## v0.2.15 - 2026-11-29\n- **VIctory Version Picker**: Pick any upstream release.\n- Cached in one request.\n\n## v0.2.14 - 2026-11-29\n\n## v0.2.13 - 2026-11-29\n- Older entry.\n";
+        assert_eq!(
+            extract_changelog_section(md, "0.2.15").as_deref(),
+            Some("VIctory Version Picker: Pick any upstream release. Cached in one request.")
+        );
+        assert_eq!(extract_changelog_section(md, "0.2.14"), None);
+        assert_eq!(extract_changelog_section(md, "0.2.1"), None);
+        assert_eq!(extract_changelog_section(md, "0.2.13").as_deref(), Some("Older entry."));
+    }
+}
+
+#[cfg(test)]
 mod key_tests {
     use super::*;
 
@@ -568,22 +597,5 @@ mod key_tests {
         }
         assert_eq!(doc_kind(b"kind = \"viper-store\"\n").as_deref(), Some(KIND_STORE));
         assert_eq!(doc_kind(b"not toml ["), None);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn extracts_changelog_section_and_rejects_missing_or_empty() {
-        let md = "# Changelog\n\n## v0.2.15 - 2026-11-29\n- **VIctory Version Picker**: Pick any upstream release.\n- Cached in one request.\n\n## v0.2.14 - 2026-11-29\n\n## v0.2.13 - 2026-11-29\n- Older entry.\n";
-        assert_eq!(
-            extract_changelog_section(md, "0.2.15").as_deref(),
-            Some("VIctory Version Picker: Pick any upstream release. Cached in one request.")
-        );
-        assert_eq!(extract_changelog_section(md, "0.2.14"), None);
-        assert_eq!(extract_changelog_section(md, "0.2.1"), None);
-        assert_eq!(extract_changelog_section(md, "0.2.13").as_deref(), Some("Older entry."));
     }
 }
