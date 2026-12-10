@@ -43,6 +43,20 @@ class MenuView extends Sprite {
 	static inline var TEXT_DARK = 0x101010;
 	static inline var SUB_TEXT = 0x8FB4E0;
 
+	// Text sizes, and the floors a line that doesn't fit is shrunk to before it is cut with "…".
+	static inline var TITLE_SIZE = 40;
+	static inline var TITLE_FLOOR = 28;
+	static inline var ROW_SIZE = 19;
+	static inline var ROW_FLOOR = 15;
+	static inline var SUB_SIZE = 18;
+	static inline var SUB_FLOOR = 14;
+	/** A text field's inner padding (2 px a side) plus a pixel of slack. */
+	static inline var GUTTER = 5.0;
+	/** Room a toggle's check box takes on the right of a row. */
+	static inline var CHECK_W = 32.0;
+	/** Gap between a row's label and its right-side text. */
+	static inline var GAP = 12.0;
+
 	var bg:Shape;
 	var title:TextField;
 	var sub:TextField;
@@ -52,6 +66,10 @@ class MenuView extends Sprite {
 	var description:TextField;
 	var regular:String;
 	var bold:String;
+	/** Each fitted field's last input and result, so a line is measured again only when it changes. */
+	var fits:haxe.ds.ObjectMap<TextField, FitState> = new haxe.ds.ObjectMap();
+	/** Off-screen fields that measure text, one per font. */
+	var measurers:Map<String, TextField> = new Map();
 
 
 	public function new() {
@@ -62,12 +80,12 @@ class MenuView extends Sprite {
 		bold = new MenuFontBold().fontName;
 		bg = new Shape();
 		addChild(bg);
-		title = text(bold, 40, TEXT, TextFormatAlign.CENTER);
-		sub = text(regular, 18, SUB_TEXT, TextFormatAlign.LEFT);
-		counter = text(regular, 18, SUB_TEXT, TextFormatAlign.RIGHT);
+		title = text(bold, TITLE_SIZE, TEXT, TextFormatAlign.CENTER);
+		sub = text(regular, SUB_SIZE, SUB_TEXT, TextFormatAlign.LEFT);
+		counter = text(regular, SUB_SIZE, SUB_TEXT, TextFormatAlign.RIGHT);
 		for (i in 0...MAX_ROWS) {
-			labels.push(text(regular, 19, TEXT, TextFormatAlign.LEFT));
-			details.push(text(regular, 19, TEXT, TextFormatAlign.RIGHT));
+			labels.push(text(regular, ROW_SIZE, TEXT, TextFormatAlign.LEFT));
+			details.push(text(regular, ROW_SIZE, TEXT, TextFormatAlign.RIGHT));
 		}
 		description = text(regular, 17, TEXT, TextFormatAlign.LEFT);
 		description.wordWrap = true;
@@ -96,6 +114,47 @@ class MenuView extends Sprite {
 		if (color != null) t.textColor = color;
 	}
 
+	/** The width `s` takes in `font` at `size`, padding included (what a field must be to show it). */
+	function measure(font:String, s:String, size:Int):Float {
+		var m = measurers.get(font);
+		if (m == null) {
+			m = new TextField();
+			m.embedFonts = true;
+			m.selectable = false;
+			m.visible = false;
+			m.width = 4000;
+			m.height = 100;
+			addChild(m);
+			measurers.set(font, m);
+		}
+		var f = new TextFormat(font, size);
+		m.defaultTextFormat = f;
+		m.text = s;
+		return m.textWidth + GUTTER;
+	}
+
+	/**
+	 * Like `place`, but fits `s` into width `w`: set smaller (down to `floor`) when it doesn't fit at
+	 * `size`, then cut with "…". Kept centred on the line's original middle. Returns the width the
+	 * shown text takes (0 for none).
+	 */
+	function fitPlace(t:TextField, font:String, size:Int, floor:Int, x:Float, y:Float, w:Float, h:Float, s:String, ?color:Int):Float {
+		if (s == null) s = "";
+		var st = fits.get(t);
+		if (st == null || st.s != s || st.w != w) {
+			var r = TextFit.fit(function(v, z) return measure(font, v, z), s, w, size, floor);
+			st = new FitState(s, w, r.size, r.text, r.text == "" ? 0 : measure(font, r.text, r.size));
+			fits.set(t, st);
+		}
+		var f = t.defaultTextFormat;
+		if (f.size != st.size) {
+			f.size = st.size;
+			t.defaultTextFormat = f;
+		}
+		place(t, x, y + (size - st.size) * 0.5, w, h, st.text, color);
+		return st.width;
+	}
+
 	function rect(x:Float, y:Float, w:Float, h:Float, color:Int, alpha:Float) {
 		bg.graphics.beginFill(color, alpha);
 		bg.graphics.drawRect(x, y, w, h);
@@ -114,12 +173,12 @@ class MenuView extends Sprite {
 		bg.graphics.clear();
 		var y = Y;
 		rect(X, y, W, BANNER_H, BANNER, 1.0);
-		place(title, X, y + (BANNER_H - 50) / 2, W, 54, titleText);
+		fitPlace(title, bold, TITLE_SIZE, TITLE_FLOOR, X, y + (BANNER_H - 50) / 2, W, 54, titleText);
 		y += BANNER_H;
 
 		rect(X, y, W, SUB_H, SUB_BG, 1.0);
 		var subText = search == null ? "" : "Search: " + search + "_";
-		place(sub, X + PAD, y + 8, W - 2 * PAD - 90, SUB_H, subText);
+		fitPlace(sub, regular, SUB_SIZE, SUB_FLOOR, X + PAD, y + 8, W - 2 * PAD - 90, SUB_H, subText);
 		place(counter, X + W - PAD - 90, y + 8, 90, SUB_H, counterText);
 		y += SUB_H;
 
@@ -139,8 +198,10 @@ class MenuView extends Sprite {
 				case "0", "1": "";
 				default: f.length > 2 ? f[2] : "";
 			}
-			place(labels[i], X + PAD, y + 7, W - 2 * PAD - 150, ROW_H, f.length > 1 ? f[1] : "", color);
-			place(details[i], X + W - PAD - 190, y + 7, 190, ROW_H, right, color);
+			// The right side first (at most 190 px), then the label takes what is left of the row.
+			var rightW = fitPlace(details[i], regular, ROW_SIZE, ROW_FLOOR, X + W - PAD - 190, y + 7, 190, ROW_H, right, color);
+			var reserve = kind == "0" || kind == "1" ? CHECK_W : rightW > 0 ? rightW + GAP : 0.0;
+			fitPlace(labels[i], regular, ROW_SIZE, ROW_FLOOR, X + PAD, y + 7, W - 2 * PAD - reserve, ROW_H, f.length > 1 ? f[1] : "", color);
 			if (kind == "0" || kind == "1") {
 				// Check box on the right.
 				var bx = X + W - PAD - 20, by = y + 9;
@@ -153,7 +214,7 @@ class MenuView extends Sprite {
 		if (lines.length == 0) {
 			rect(X, y, W, ROW_H, ROW_BG, 0.6);
 			labels[0].visible = true;
-			place(labels[0], X + PAD, y + 7, W - 2 * PAD, ROW_H, "No matches", TEXT);
+			fitPlace(labels[0], regular, ROW_SIZE, ROW_FLOOR, X + PAD, y + 7, W - 2 * PAD, ROW_H, "No matches", TEXT);
 			y += ROW_H;
 		}
 
@@ -173,6 +234,23 @@ class MenuView extends Sprite {
 	@:keep public function viper_hide():Bool {
 		visible = false;
 		return true;
+	}
+}
+
+/** What a fitted field was last given (`s` in width `w`) and what it shows for it. */
+class FitState {
+	public var s:String;
+	public var w:Float;
+	public var size:Int;
+	public var text:String;
+	public var width:Float;
+
+	public function new(s:String, w:Float, size:Int, text:String, width:Float) {
+		this.s = s;
+		this.w = w;
+		this.size = size;
+		this.text = text;
+		this.width = width;
 	}
 }
 

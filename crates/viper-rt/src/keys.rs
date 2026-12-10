@@ -248,6 +248,17 @@ impl Chord {
         self
     }
 
+    /// The virtual-key codes of the chord's key and modifiers.
+    pub fn vks(&self) -> Vec<u8> {
+        let mut v = alloc::vec![self.key.vk()];
+        for (on, k) in [(self.ctrl, Key::Ctrl), (self.shift, Key::Shift), (self.alt, Key::Alt)] {
+            if on {
+                v.push(k.vk());
+            }
+        }
+        v
+    }
+
     /// Whether the chord is held in `ks`.
     pub fn is_held(&self, ks: &dyn KeyState) -> bool {
         ks.is_down(self.key)
@@ -419,7 +430,8 @@ impl KeyTable {
         Self(t)
     }
 
-    fn vk_down(&self, vk: u8) -> bool {
+    /// Whether the virtual key `vk` is down.
+    pub fn vk_down(&self, vk: u8) -> bool {
         self.0[vk as usize] & viper_layout::game::KEY_DOWN != 0
     }
 }
@@ -788,6 +800,13 @@ mod tests {
         ks.set(&[Key::F5]);
         assert_eq!(h.poll(&ks), vec![f5], "releasing Ctrl while F5 is down counts as an F5 press");
         let _ = unbound;
+    }
+
+    #[test]
+    fn chord_virtual_keys() {
+        assert_eq!(Chord::new(Key::F9).vks(), vec![0x78]);
+        assert_eq!(Chord::new(Key::K).ctrl().shift().vks(), vec![0x4B, 0x11, 0x10]);
+        assert_eq!(Chord::new(Key::Alt).vks(), vec![0x12]);
     }
 
     #[test]

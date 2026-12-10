@@ -560,6 +560,7 @@ impl Runtime {
         crate::button_prompt::unload(&self.state);
         if let Some(b) = &self.state.borrow().events.bus {
             b.set_exports(&[]);
+            b.chord_clear();
         }
         if viper_rt::engine::is_never_wanted_patched() {
             // SAFETY: running on the home thread inside a linked game image.
@@ -642,6 +643,16 @@ impl Runtime {
         if menu_block_until > now && !self.state.borrow().menu_allow_game_input {
             bus::set_menu_blocking_until(menu_block_until);
             block_menu_game_controls();
+        }
+        // Chord mask: the keys of a chord that fired stay marked on the bus until each is released,
+        // so input mods (Keyboard & Mouse) ignore them meanwhile.
+        if let Some(b) = &self.state.borrow().events.bus {
+            for &i in &fired {
+                if let Some(c) = self.hotkeys.bindings(i).iter().find(|c| c.is_held(&table)) {
+                    b.chord_mark(&c.vks(), now);
+                }
+            }
+            b.chord_refresh(&|vk| table.vk_down(vk), now);
         }
         let thread = sys::thread_id();
         let moves = self.gate.moves;

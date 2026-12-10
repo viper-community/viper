@@ -57,6 +57,7 @@ mod game;
 pub mod glb;
 mod groups;
 pub mod hot;
+pub mod input;
 mod hud;
 mod ids;
 pub mod interior;

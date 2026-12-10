@@ -131,6 +131,14 @@ m.action("panic_button", Chord::new(Key::K).ctrl().shift(), |g| { ... });
 * A closure may capture and mutate its own state (`FnMut`); actions always run on one thread, inside the hook.
 * An action returns `viper::Result<()>`. Errors are logged with the action's name.
 * Actions must not panic: a panic is logged and ends the game process.
+* **Chord keys are masked for input mods.** When a chord fires (`Ctrl+F9`), VIper marks its key
+  and modifiers on the shared bus until each is released; `viper::input::chord_held(vk)` /
+  `chord_held_mask()` read that, so an input mod such as Keyboard & Mouse skips them. The
+  modifier's first press still reaches the game before the chord exists, so prefer plain keys
+  that Keyboard & Mouse doesn't bind.
+* **Menu text fits itself.** A page title (40 px bold) that doesn't fit shrinks to 28 px and a row
+  label or right-side value (19 px) to 15 px; if it still doesn't fit it is cut with "…". A row
+  label without right-side text uses the full row width. Short labels still read best.
 
 There is deliberately no callback that runs continuously: everything a mod does starts from an
 action, from a timer an action (or `Mod::on_start`) scheduled, or from `on_start` itself.

@@ -21,6 +21,11 @@
 //! * An event is written at `next_seq % EVENT_SLOTS` with its sequence number; each mod reads the
 //!   events after the last one it saw.
 //!
+//! The spare room after [`Block`] holds append-only extensions that older mods never touch, so
+//! adding one keeps [`VERSION`] at 1: the [`PromptTable`] at [`PROMPT_TABLE_OFFSET`], the
+//! [`ChordTable`] at [`CHORD_TABLE_OFFSET`], and the in-vehicle word in the last 8 bytes. Each
+//! starts with its own magic (zeroed memory reads as "not set up yet").
+//!
 //! ## Calls
 //!
 //! A mod's call entry is [`CallFn`]. Arguments and results are [`Args`] in their byte encoding
@@ -393,6 +398,8 @@ impl Bus {
         let generation = m.generation;
         drop(l);
         self.me = Some(i);
+        // A new copy of a mod doesn't inherit the keys its old copy held.
+        self.chord_clear();
         Some((i, generation))
     }
 
@@ -721,6 +728,227 @@ impl Bus {
         // only touched under the lock we hold.
         let t = unsafe { &mut *((self.block as usize + PROMPT_TABLE_OFFSET) as *mut PromptTable) };
         t.ready().then(|| f(t))
+    }
+}
+
+// --- Chord mask ------------------------------------------------------------------------------------
+//
+// The keys a mod's hotkey chord is holding: when a chord fires (Ctrl+F9), the SDK marks its key and
+// modifiers here, and clears each one as it is released. An input mod such as Keyboard & Mouse
+// reads the union and ignores those keys while they are held, so a hotkey's Ctrl doesn't also
+// dive. Like the prompt table, it sits in the bus block's spare room: mods built before it never
+// read or write there, so the bus [`VERSION`] stays 1.
+//
+// One row per mod slot, written only by that mod (with atomic ors/ands, so a mod hooked on several
+// threads stays consistent) and read lock-free by everyone. A row whose mod stops refreshing it
+// (crashed, unloaded without clearing) lapses after [`CHORD_STALE_MS`].
+
+/// Where the [`ChordTable`] sits in the bus block.
+pub const CHORD_TABLE_OFFSET: usize = SIZE - 6144;
+/// `"VIPRCHM1"`: the table is set up (zeroed memory reads as "not yet").
+pub const CHORD_MAGIC: u64 = u64::from_le_bytes(*b"VIPRCHM1");
+/// A row not refreshed for this long is ignored by readers.
+pub const CHORD_STALE_MS: u64 = 2000;
+
+/// One mod's held chord keys: a 256-bit Win32 virtual-key set, and when the mod last refreshed it.
+#[repr(C)]
+pub struct ChordRow {
+    pub vks: [u64; 4],
+    pub stamp_ms: u64,
+    pub _reserved: [u64; 3],
+}
+
+#[repr(C)]
+pub struct ChordTable {
+    pub magic: u64,
+    pub _reserved: [u64; 7],
+    pub rows: [ChordRow; MOD_SLOTS],
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<ChordRow>() == 64);
+    assert!(PROMPT_TABLE_OFFSET + core::mem::size_of::<PromptTable>() <= CHORD_TABLE_OFFSET);
+    assert!(CHORD_TABLE_OFFSET + core::mem::size_of::<ChordTable>() <= SIZE - 8);
+    assert!(CHORD_TABLE_OFFSET.is_multiple_of(64));
+};
+
+/// The virtual-key codes a key stands for in the mask: a modifier also marks its left and right
+/// codes (`VK_LCONTROL`/`VK_RCONTROL`...), since input mods read those.
+pub fn chord_vks(vk: u8) -> &'static [u8] {
+    match vk {
+        0x10 => &[0x10, 0xA0, 0xA1],
+        0x11 => &[0x11, 0xA2, 0xA3],
+        0x12 => &[0x12, 0xA4, 0xA5],
+        0xA0 | 0xA1 => &[0x10, 0xA0, 0xA1],
+        0xA2 | 0xA3 => &[0x11, 0xA2, 0xA3],
+        0xA4 | 0xA5 => &[0x12, 0xA4, 0xA5],
+        _ => &[],
+    }
+}
+
+fn vk_bits(vks: &[u8]) -> [u64; 4] {
+    let mut bits = [0u64; 4];
+    for &vk in vks {
+        let side = chord_vks(vk);
+        let all: &[u8] = if side.is_empty() { core::slice::from_ref(&vk) } else { side };
+        for &v in all {
+            bits[(v >> 6) as usize] |= 1u64 << (v & 63);
+        }
+    }
+    bits
+}
+
+/// Sets up a zeroed table (racing mods agree: compare-exchange). `false` if the memory holds
+/// something else.
+///
+/// # Safety
+/// `t` points at the table's place in a live bus block.
+unsafe fn chord_ready(t: *mut ChordTable) -> bool {
+    let m = AtomicU64::from_ptr(addr_of_mut!((*t).magic));
+    match m.compare_exchange(0, CHORD_MAGIC, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => true,
+        Err(v) => v == CHORD_MAGIC,
+    }
+}
+
+/// Marks `vks` as held by mod slot `row` at `now`.
+///
+/// # Safety
+/// As [`chord_ready`].
+pub unsafe fn chord_mark_at(t: *mut ChordTable, row: usize, vks: &[u8], now: u64) {
+    if row >= MOD_SLOTS || !chord_ready(t) {
+        return;
+    }
+    let r = addr_of_mut!((*t).rows[row]);
+    for (w, b) in vk_bits(vks).into_iter().enumerate() {
+        if b != 0 {
+            AtomicU64::from_ptr(addr_of_mut!((*r).vks[w])).fetch_or(b, Ordering::AcqRel);
+        }
+    }
+    AtomicU64::from_ptr(addr_of_mut!((*r).stamp_ms)).store(now, Ordering::Release);
+}
+
+/// Clears every key of mod slot `row` that `down` says is no longer held, and refreshes the row's
+/// stamp while anything is left. Returns whether the row still holds keys.
+///
+/// # Safety
+/// As [`chord_ready`].
+pub unsafe fn chord_refresh_at(t: *mut ChordTable, row: usize, down: &dyn Fn(u8) -> bool, now: u64) -> bool {
+    if row >= MOD_SLOTS || read_volatile(addr_of!((*t).magic)) != CHORD_MAGIC {
+        return false;
+    }
+    let r = addr_of_mut!((*t).rows[row]);
+    let mut any = false;
+    for w in 0..4 {
+        let a = AtomicU64::from_ptr(addr_of_mut!((*r).vks[w]));
+        let bits = a.load(Ordering::Acquire);
+        if bits == 0 {
+            continue;
+        }
+        let mut gone = 0u64;
+        for i in 0..64 {
+            if bits & (1u64 << i) == 0 {
+                continue;
+            }
+            let vk = (w * 64 + i) as u8;
+            // A modifier counts as held while either side (or the generic code) is down, and its
+            // codes are cleared together.
+            let side = chord_vks(vk);
+            let held = if side.is_empty() { down(vk) } else { side.iter().any(|&v| down(v)) };
+            if !held {
+                gone |= 1u64 << i;
+            }
+        }
+        if gone != 0 {
+            a.fetch_and(!gone, Ordering::AcqRel);
+        }
+        any |= bits & !gone != 0;
+    }
+    if any {
+        AtomicU64::from_ptr(addr_of_mut!((*r).stamp_ms)).store(now, Ordering::Release);
+    }
+    any
+}
+
+/// Drops every key of mod slot `row` (the mod is stopping, or a new copy took the slot).
+///
+/// # Safety
+/// As [`chord_ready`].
+pub unsafe fn chord_clear_at(t: *mut ChordTable, row: usize) {
+    if row >= MOD_SLOTS || read_volatile(addr_of!((*t).magic)) != CHORD_MAGIC {
+        return;
+    }
+    let r = addr_of_mut!((*t).rows[row]);
+    for w in 0..4 {
+        AtomicU64::from_ptr(addr_of_mut!((*r).vks[w])).store(0, Ordering::Release);
+    }
+}
+
+/// The union of every live row at `now`: bit `vk & 63` of word `vk >> 6` is set when `vk` is held
+/// by a fired chord.
+///
+/// # Safety
+/// As [`chord_ready`].
+pub unsafe fn chord_mask_at(t: *const ChordTable, now: u64) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    if read_volatile(addr_of!((*t).magic)) != CHORD_MAGIC {
+        return out;
+    }
+    let t = t as *mut ChordTable;
+    for row in 0..MOD_SLOTS {
+        let r = addr_of_mut!((*t).rows[row]);
+        let stamp = AtomicU64::from_ptr(addr_of_mut!((*r).stamp_ms)).load(Ordering::Acquire);
+        if stamp == 0 || now.saturating_sub(stamp) > CHORD_STALE_MS {
+            continue;
+        }
+        for (w, o) in out.iter_mut().enumerate() {
+            *o |= AtomicU64::from_ptr(addr_of_mut!((*r).vks[w])).load(Ordering::Acquire);
+        }
+    }
+    out
+}
+
+fn chord_table() -> Option<*mut ChordTable> {
+    cached_block().map(|b| (b as usize + CHORD_TABLE_OFFSET) as *mut ChordTable)
+}
+
+/// The keys held by any mod's fired hotkey chord at `now` (see [`chord_mask_at`]). All zero
+/// without a bus.
+pub fn chord_held_mask(now: u64) -> [u64; 4] {
+    // SAFETY: the table lies inside the committed bus block (checked at compile time).
+    chord_table().map_or([0; 4], |t| unsafe { chord_mask_at(t, now) })
+}
+
+/// Whether virtual key `vk` is held by any mod's fired hotkey chord at `now`.
+pub fn chord_held(vk: u8, now: u64) -> bool {
+    chord_held_mask(now)[(vk >> 6) as usize] & (1u64 << (vk & 63)) != 0
+}
+
+impl Bus {
+    fn chord_table(&self) -> *mut ChordTable {
+        (self.block as usize + CHORD_TABLE_OFFSET) as *mut ChordTable
+    }
+
+    /// Marks `vks` (a fired chord's key and modifiers) as held by this mod.
+    pub fn chord_mark(&self, vks: &[u8], now: u64) {
+        if let Some(me) = self.me {
+            // SAFETY: the table lies inside the committed bus block.
+            unsafe { chord_mark_at(self.chord_table(), me, vks, now) }
+        }
+    }
+
+    /// Clears this mod's chord keys that are no longer down; see [`chord_refresh_at`].
+    pub fn chord_refresh(&self, down: &dyn Fn(u8) -> bool, now: u64) -> bool {
+        // SAFETY: as above.
+        self.me.is_some_and(|me| unsafe { chord_refresh_at(self.chord_table(), me, down, now) })
+    }
+
+    /// Drops all of this mod's chord keys.
+    pub fn chord_clear(&self) {
+        if let Some(me) = self.me {
+            // SAFETY: as above.
+            unsafe { chord_clear_at(self.chord_table(), me) }
+        }
     }
 }
 
@@ -1137,5 +1365,63 @@ mod tests {
         // Memory that holds something else is left alone.
         unsafe { *((b as usize + PROMPT_TABLE_OFFSET) as *mut u64) = 0x1234 };
         assert!(bus.with_prompts(|_| ()).is_none());
+    }
+
+    #[test]
+    fn chord_mask_rows() {
+        let mut mem: Vec<u64> = alloc::vec![0; SIZE / 8];
+        let b = mem.as_mut_ptr() as *mut Block;
+        let t = (b as usize + CHORD_TABLE_OFFSET) as *mut ChordTable;
+        unsafe {
+            assert_eq!(chord_mask_at(t, 0), [0; 4], "zeroed: nothing held");
+            assert!(!chord_refresh_at(t, 0, &|_| false, 0), "refresh before set-up is a no-op");
+            // Mod 0 fires Ctrl+F9 (VK_CONTROL 0x11, F9 0x78); mod 1 fires Ctrl+K (0x4B).
+            chord_mark_at(t, 0, &[0x11, 0x78], 100);
+            chord_mark_at(t, 1, &[0x11, 0x4B], 100);
+            let has = |m: [u64; 4], vk: u8| m[(vk >> 6) as usize] & (1u64 << (vk & 63)) != 0;
+            let m = chord_mask_at(t, 100);
+            for vk in [0x11, 0xA2, 0xA3, 0x78, 0x4B] {
+                assert!(has(m, vk), "{vk:#x}");
+            }
+            assert!(!has(m, 0x10) && !has(m, 0xA0), "Shift untouched");
+            // F9 released, Ctrl (left side) still down: mod 0 keeps only Ctrl.
+            let ctrl_only = |vk: u8| vk == 0xA2;
+            assert!(chord_refresh_at(t, 0, &ctrl_only, 150));
+            let m = chord_mask_at(t, 150);
+            assert!(!has(m, 0x78) && has(m, 0xA2));
+            // Ctrl released: mod 0 is empty, but mod 1 still holds Ctrl until it sees the release.
+            assert!(!chord_refresh_at(t, 0, &|_| false, 200));
+            assert!(has(chord_mask_at(t, 200), 0xA3));
+            assert!(!chord_refresh_at(t, 1, &|_| false, 200));
+            assert_eq!(chord_mask_at(t, 200), [0; 4]);
+            // A row whose mod stops refreshing lapses.
+            chord_mark_at(t, 2, &[0x12], 1000);
+            assert!(has(chord_mask_at(t, 1000 + CHORD_STALE_MS), 0xA4));
+            assert_eq!(chord_mask_at(t, 1001 + CHORD_STALE_MS), [0; 4]);
+            chord_clear_at(t, 2);
+            chord_mark_at(t, MOD_SLOTS, &[0x41], 5000); // out of range: ignored
+            assert_eq!(chord_mask_at(t, 5000), [0; 4]);
+        }
+        // A new copy of a mod starts with an empty row.
+        unsafe extern "C" fn nothing(_: u32, _: *const u8, _: usize, _: *const u8, _: usize, _: *mut u8, _: usize, _: *mut usize) -> i32 {
+            0
+        }
+        let mut a = Bus { block: b, me: None };
+        a.register("mod_a", "1", nothing, 10);
+        a.chord_mark(&[0x41], 10);
+        assert!(chord_held_in(t, 0x41, 10));
+        a.register("mod_a", "2", nothing, 20);
+        assert!(!chord_held_in(t, 0x41, 20));
+        // Memory holding something else is left alone and reads as nothing held.
+        unsafe {
+            *(t as *mut u64) = 0x1234;
+            chord_mark_at(t, 0, &[0x41], 30);
+            assert_eq!(chord_mask_at(t, 30), [0; 4]);
+            assert_eq!(*(t as *const u64), 0x1234);
+        }
+    }
+
+    fn chord_held_in(t: *mut ChordTable, vk: u8, now: u64) -> bool {
+        unsafe { chord_mask_at(t, now)[(vk >> 6) as usize] & (1u64 << (vk & 63)) != 0 }
     }
 }
