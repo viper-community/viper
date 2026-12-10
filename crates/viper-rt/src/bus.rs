@@ -76,6 +76,14 @@ pub const KIND_MENU: u8 = 3;
 pub const KIND_PAD_HOST: u8 = 4;
 /// The name of a [`KIND_PAD_HOST`] export.
 pub const PAD_HOST_NAME: &str = "pad_host";
+/// A mod's NPC speech renderer level (name [`SPEECH_HOST_NAME`], help the level as decimal text):
+/// of the mods with the highest level, the first in bus order draws every mod's speech lines (sent
+/// as [`SPEECH_EVENT`] events). Calling it does nothing.
+pub const KIND_SPEECH_HOST: u8 = 5;
+/// The name of a [`KIND_SPEECH_HOST`] export.
+pub const SPEECH_HOST_NAME: &str = "speech_host";
+/// The event that carries a speech line (or a clear) from any mod to the speech host.
+pub const SPEECH_EVENT: &str = "viper.speech";
 
 pub const CALL_OK: i32 = 0;
 pub const CALL_NO_EXPORT: i32 = -1;

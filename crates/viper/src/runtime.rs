@@ -158,6 +158,9 @@ struct Runtime {
     /// Whether the host is blocking the game's controls for another mod's menu (until its keys and
     /// buttons are let go).
     carry_block: bool,
+    /// NPC speech: every mod's lines, drawn when this mod is the speech host.
+    speech: crate::speech::Host,
+    speech_cfg: viper_rt::config::SpeechSettings,
 }
 
 enum Phase {
@@ -409,6 +412,8 @@ fn init(register: fn(&mut Mod), name: &str, version: &str, home: Option<u32>) ->
     }
     let (settings, bad) = Settings::from_config(&cfg);
     problems.extend(bad);
+    let (speech_cfg, bad) = viper_rt::config::SpeechSettings::from_config(&cfg);
+    problems.extend(bad);
     // One of several mods: each logs to its own file, `mods\<name>.log`.
     let (index, count) = link::slot();
     if settings.log_file {
@@ -519,6 +524,8 @@ fn init(register: fn(&mut Mod), name: &str, version: &str, home: Option<u32>) ->
         listed.push((bus::KIND_MENU, m.actions[index].name.clone(), crate::pad_menu::title_of(name)));
         listed.push((bus::KIND_PAD_HOST, bus::PAD_HOST_NAME.into(), alloc::format!("{}", crate::pad_menu::PAD_LEVEL)));
     }
+    // Every mod can draw every mod's speech lines; the bus elects one.
+    listed.push((bus::KIND_SPEECH_HOST, bus::SPEECH_HOST_NAME.into(), alloc::format!("{}", crate::speech::HOST_LEVEL)));
     // SAFETY: BUSY is held (we are inside `dispatch`).
     unsafe { *EXPORTS.0.get() = exports };
     match bus::Bus::open() {
@@ -568,6 +575,8 @@ fn init(register: fn(&mut Mod), name: &str, version: &str, home: Option<u32>) ->
         pad_host_at: 0,
         relaying: false,
         carry_block: false,
+        speech: crate::speech::Host::default(),
+        speech_cfg,
     }))
 }
 
@@ -591,6 +600,7 @@ impl Runtime {
             mr.render();
         }
         self.images.render(String::new());
+        self.speech.shutdown(&game);
         crate::button_prompt::unload(&self.state);
         if let Some(b) = &self.state.borrow().events.bus {
             b.set_exports(&[]);
@@ -746,9 +756,8 @@ impl Runtime {
         }
         let timers_from = self.profiling().then(crate::profile::now_us);
         crate::schedule::run_due(&self.state, now);
-        if !self.handlers.is_empty() {
-            self.deliver(now);
-        }
+        // Always: speech lines from every mod come in as events.
+        self.deliver(now);
         if let Some(t) = timers_from {
             self.state.borrow_mut().profiler.add("timers", crate::profile::now_us().saturating_sub(t));
         }
@@ -777,6 +786,7 @@ impl Runtime {
         crate::button_prompt::upkeep(&self.state, now);
         let spec = crate::textures::image_spec(&self.state.borrow());
         self.images.render(spec);
+        self.speech_tick(now);
         let report = self.state.borrow_mut().profiler.due(now);
         if report {
             Game::new(&self.state, now).log_profile();
@@ -787,8 +797,8 @@ impl Runtime {
     fn deliver(&mut self, now: u64) {
         let profiling = self.profiling();
         let game = Game::new(&self.state, now);
-        let Runtime { handlers, watcher, .. } = self;
-        if !handlers.on.is_empty() {
+        let Runtime { handlers, watcher, speech, speech_cfg, .. } = self;
+        {
             let (mut raw, lost) = {
                 let mut s = game.state.borrow_mut();
                 let local = core::mem::take(&mut s.events.local);
@@ -807,6 +817,14 @@ impl Runtime {
             }
             for r in raw.drain(..) {
                 let Some(args) = Args::decode(&r.payload) else { continue };
+                if r.name == bus::SPEECH_EVENT {
+                    if let Some(w) = crate::speech::Wire::decode(&args, &r.sender) {
+                        speech.take(w, &r.sender, now, speech_cfg);
+                    }
+                }
+                if handlers.on.is_empty() {
+                    continue;
+                }
                 let ev = ModEvent { name: r.name, sender: r.sender, args };
                 for (name, f) in handlers.on.iter_mut().filter(|(n, _)| n == "*" || *n == ev.name) {
                     let from = profiling.then(crate::profile::now_us);
@@ -818,13 +836,6 @@ impl Runtime {
                         game.state.borrow_mut().profiler.add(&label, crate::profile::now_us().saturating_sub(t));
                     }
                 }
-            }
-        } else {
-            // Nobody listens: just keep up with the bus.
-            let mut s = game.state.borrow_mut();
-            s.events.local.clear();
-            if let Some(next) = s.events.bus.as_ref().map(|b| b.next_seq()) {
-                s.events.seen = next;
             }
         }
         let (game_paused, entities_paused) = {
@@ -873,6 +884,27 @@ impl Runtime {
                     }
                 }
             }
+        }
+    }
+
+    /// Works out (once a second) whether this mod draws everyone's speech, then draws it.
+    fn speech_tick(&mut self, now: u64) {
+        if self.speech.host_at == 0 || now.saturating_sub(self.speech.host_at) >= SPEECH_HOST_CHECK_MS {
+            self.speech.host_at = now.max(1);
+            let was = self.speech.is_host;
+            self.speech.is_host = match &self.state.borrow().events.bus {
+                Some(b) => crate::speech::host_of(&b.exports(now)).as_deref() == Some(self.bus_name.as_str()),
+                None => true,
+            };
+            if self.speech.is_host != was {
+                crate::log!("speech: {}", if self.speech.is_host { "this mod draws every mod's speech lines" } else { "another mod draws speech lines" });
+            }
+        }
+        let game = Game::new(&self.state, now);
+        let from = self.profiling().then(crate::profile::now_us);
+        self.speech.step(&game, now, &self.speech_cfg);
+        if let Some(t) = from {
+            game.state.borrow_mut().profiler.add("speech", crate::profile::now_us().saturating_sub(t));
         }
     }
 
@@ -1317,6 +1349,9 @@ impl MenuRuntime {
 /// How long (ms) to keep blocking conflicting game controls after the menu closes, so pressing
 /// Esc to close the menu doesn't also trigger the game's pause/map screen while Esc is released.
 const MENU_CLOSE_BLOCK_GRACE_MS: u64 = 350;
+
+/// How often a mod works out whether it draws every mod's speech lines.
+const SPEECH_HOST_CHECK_MS: u64 = 1000;
 
 /// How often a mod works out whether it hosts the controller menu chord.
 const PAD_HOST_CHECK_MS: u64 = 1000;

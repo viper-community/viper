@@ -80,6 +80,8 @@ pub struct State {
     pub(crate) menu_allow_game_input: bool,
     /// Context button prompts ([`crate::button_prompt`]).
     pub(crate) button_prompts: crate::button_prompt::Prompts,
+    /// This mod's speech styles and send rate ([`crate::speech`]).
+    pub(crate) speech_sender: crate::speech::Sender,
 }
 
 /// A point blip kept on an entity: moved to it on every hook call.
@@ -787,6 +789,25 @@ impl<'g> Ped<'g> {
     /// The point `distance` metres in front of the ped, at its height.
     pub fn ahead(&self, distance: f32) -> Result<Vec3> {
         Ok(self.position()? + math::forward(self.heading()?) * distance)
+    }
+
+    /// Where the ped's head bone is now, in the world (it follows animations, crouching, seats).
+    /// [`Error::Refused`] while the ped has no skeleton (not streamed in).
+    pub fn head_position(&self) -> Result<Vec3> {
+        use viper_rt::layout::game::native_mesh::BONE_HEAD;
+        let skel = crate::native_mesh::ped_skeleton(self);
+        if skel == 0 {
+            return Err(Error::Refused("the ped has no skeleton"));
+        }
+        let idx = crate::native_mesh::skeleton_bone_index(skel, BONE_HEAD).filter(|&i| i >= 0).ok_or(Error::Refused("the ped has no head bone"))?;
+        // SAFETY: `skel` is the live ped's skeleton.
+        let view = unsafe { crate::facial::SkeletonBufferView::from_skeleton(skel) }.ok_or(Error::Refused("the ped's skeleton isn't readable"))?;
+        let obj = view.bone_to_slot(idx as usize).and_then(|s| view.read_object(s)).ok_or(Error::Refused("the ped's head bone isn't readable"))?;
+        if !obj.trans.iter().take(3).all(|v| v.is_finite()) {
+            return Err(Error::Refused("the ped's head bone isn't readable"));
+        }
+        let [right, fwd, up] = self.basis()?;
+        Ok(self.position()? + right * obj.trans[0] + fwd * obj.trans[1] + up * obj.trans[2])
     }
 
     /// Moves the ped (instantly).

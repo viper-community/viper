@@ -181,12 +181,6 @@ pub(crate) struct Handlers {
     pub(crate) removed: Vec<(EntityKind, RemovedFn)>,
 }
 
-impl Handlers {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.on.is_empty() && self.game.is_empty() && self.created.is_empty() && self.removed.is_empty()
-    }
-}
-
 /// Events and the bus, in the runtime's `State` (reachable from [`Game`]).
 #[derive(Default)]
 pub(crate) struct EventState {

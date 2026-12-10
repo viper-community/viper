@@ -280,6 +280,72 @@ Blip types and styles are entries of the game's blip table, named `BLIP_STYLE_..
 `OBJECTIVE`, `CAR`, `RADIUS`; styles `FRIENDLY`, `ENEMY`, `NEUTRAL`, `FLASH`, `RED`, `GREEN`, `BLUE`,
 `YELLOW`, `PINK`). `g.blip_types()` lists every one the game has. See `mods/examples/marker`.
 
+### NPC speech: bubbles and subtitles
+
+`viper::speech` makes a ped say a line of text. VIper draws it, times it and takes it down: a bubble
+over the ped's head that follows them while they are in sight, or a subtitle line with the
+speaker's name at the bottom of the screen. Every mod's lines go over the bus to one mod (the one
+built on the newest VIper; the first in load order on a tie), which queues them together and
+draws them all, so two mods talking through the same ped take turns instead of drawing over each
+other.
+
+```rust
+use viper::speech::{self, Priority, SayOpts, Style};
+
+m.on_start(|g| {
+    // How this mod's speakers look: name tag colour, size, icon (and a default name).
+    speech::define_style(g, "crew", Style::new(0xE8A33D).icon('★'));
+    Ok(())
+});
+
+m.action("talk", Key::F9, |g| {
+    let ped = g.closest_ped(10.0)?;
+    speech::say(g, &ped, "Keep your head down.", SayOpts::new().name("Marco").style("crew"))?;
+    Ok(())
+});
+```
+
+| Call | What it does |
+|---|---|
+| `speech::say(g, &ped, text, opts)` | The ped says `text` once its earlier lines are done |
+| `speech::say_ambient(g, &ped, text)`, `say_ambient_styled(g, &ped, text, style)` | Chatter: only from a ped quiet for 25 s, never queued, never interrupts; players can turn it off |
+| `speech::clear(g, &ped)` | Takes the ped's line down and drops its waiting ones (every mod's) |
+| `speech::clear_mine(g)` | Takes down every line this mod said |
+| `speech::define_style(g, key, Style::new(0xRRGGBB).name(..).size(..).icon(..))` | A look for a gang, faction or character, picked per line with `.style(key)` |
+| `ped.head_position()` | Where the ped's head bone is (what bubbles hang from) |
+
+`SayOpts::new()` builders: `.secs(4.0)` (default: from the text's length, 2 to 9 s), `.name("Marco")`,
+`.color(0xFF8800)`, `.icon('★')` (one of `speech::ICONS`), `.style("crew")`, `.mode(Mode::Subtitle)`
+or `Mode::Bubble` (followed when the player's mode is `auto`), `.priority(Priority::High)`.
+
+How lines behave:
+
+* **One at a time per ped.** The next line waits for the current one to end, plus a short gap. A
+  line of higher priority (`Ambient` < `Low` < `Normal` < `High`) cuts the current one short. A ped
+  keeps at most four lines waiting. The same text from the same ped within 6 s is dropped, so
+  calling `say` every frame shows the line once.
+* **Bubble or subtitle.** A bubble shows while the ped is on screen, within the player's distance
+  and not behind a wall (the camera's line of sight is checked); it fades in and out, shrinks a
+  little with distance, and fades away when the ped leaves the view. A line whose speaker is out of
+  sight when it starts goes to the subtitle line instead (ambient lines are then not shown).
+* **Hidden** during cutscenes, while a VIper menu or text prompt is up, and while the game is paused
+  (pause menu, map, loading); lines keep their time meanwhile. The phone doesn't hide them yet.
+* **Text**: Latin letters with accents, dashes, curly quotes, "…" and `speech::ICONS`; anything else
+  shows as `?`. Bubbles wrap to four lines, subtitles to two, then end in "…".
+* A mod may send 12 lines a second; more fail with `Error::Busy`.
+
+Players set it up in `viper.toml`:
+
+```toml
+[speech]
+enabled = true      # false: no speech text from any mod
+mode = "auto"       # auto, bubble or subtitle
+size = 1.0          # text size, 0.5 to 2
+secs = 0            # 0: each line's own time; more: every line stays up at least this long
+distance = 25       # metres: bubbles further away fade out
+ambient = true      # false: no ambient chatter
+```
+
 
 ### Scaleform movies
 
@@ -644,6 +710,9 @@ log_file = true          # viper.log next to the game
 model_wait_ms = 5000
 enabled = true           # false: run no actions
 pad_menu = true          # false: L3 + R3 doesn't open the mod menus
+
+[speech]                 # NPC speech text from every mod (see "NPC speech" above)
+mode = "auto"            # auto, bubble or subtitle; also enabled, size, secs, distance, ambient
 
 [keys]                   # one line per action: a key, chord, comma-separated list ("F4, M"), or "none"
 menu = "F4, M"
