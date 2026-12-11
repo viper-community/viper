@@ -12,6 +12,17 @@ it are the full details, shown under "Full changelog".
 - **Controller menu chord**: `pad_menu_chord` under `[viper]` in `viper.toml` sets the buttons held to open and close the mod menus: two or more of A, B, X, Y, LB, RB, L3, R3, View, Menu and the D-pad (`"View+DPadDown"` by default, `"L3+R3"` for the old chord, `"LB+RB+DPadUp"`, `"View+Menu"`, ...; PlayStation names work too). Once all of them are down the game's controls are blocked until they are let go, so the held buttons do nothing in the game; with L3 + R3 a short press still reaches the game (focus mode). Held together, chord buttons never move the cursor in a menu.
 - Every mod built on this version uses the chord of the mod hosting the menus, so one `viper.toml` decides for all of them. Mods built on older versions open only on L3 + R3 and need a rebuild to follow the setting.
 
+## v0.2.26-beta.2 - 2026-12-11
+> Shared saves never put an older save over a newer one again. When viper-mods.com is blocked, the launcher uses its mirrors, Leila builds start like their own launcher starts them, and you can roll a mod back or get its beta versions. The mod details window scrolls, and mod tiles show clear status pills.
+
+- **Shared saves sync slot by slot**: with Shared saves on, the launch-time sync compared folders by their newest file of any kind, so a launcher writing a settings file or a cache could make an older save replace a newer one. Saves are now compared one slot at a time by the save time in the slot itself; an older save never replaces a newer one, every replaced slot is backed up first, launcher data folders of other runtimes (Vodka, Leila) are skipped, and file times are kept.
+- **Mirror fallback**: when the connection to viper-mods.com is blocked or reset (some internet providers break its TLS handshake), the store index, the Marketplace list and the launcher's own updates come from the GitLab, GitHub and Codeberg mirrors, each checked exactly like the primary. A failed download says which hosts it tried.
+- **Leila runtime**: a Leila build is recognised and started the way its own launcher starts it (its unpacked engine, console, resolution, DLSS, frame generation and FPS from its settings), instead of as a 4K Series X with no upscaler.
+- **Mod rollback and pins**: VIper keeps the last two builds of every mod it replaces; Roll back restores the previous one (checked against its recorded hash) and pins the mod, so it gets no update until you unpin it.
+- **Beta versions per mod**: a mod's "Get beta versions" setting offers its test builds when the author publishes one; everyone else stays on the stable build.
+- **Mod details scroll**: a long description no longer pushes Install / Update / Remove out of the window; the details scroll and the buttons stay in view.
+- **Status pills and search**: mod tiles show Installed, Update, Disabled, Pinned, Beta, Replaced and Skipped as labelled pills, and Mod Settings gets a search box (name, file, author, tags and the old names of merged mods).
+
 ## v0.2.26-beta.1 - 2026-12-11
 > VODKA builds start the way their own launcher starts them, so they no longer crash at launch through VIper. A store mod is never listed twice and Update always ends on the catalog's version, and a crash caused by frame generation now says so.
 
