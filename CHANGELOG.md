@@ -6,6 +6,14 @@ Each release starts with a `> ` summary of at most 3 sentences: it is what the l
 update card shows (the publish script refuses a release without one). The bullets below
 it are the full details, shown under "Full changelog".
 
+## v0.2.26-beta.1 - 2026-12-11
+> VODKA builds start the way their own launcher starts them, so they no longer crash at launch through VIper. A store mod is never listed twice and Update always ends on the catalog's version, and a crash caused by frame generation now says so.
+
+- **VODKA runtime**: a VODKA build (the LARP fork with `vodka-launcher.exe`) is recognised and started with its own launcher's settings from `launcher-config.json`: its data, cache and side folders, bindings, launch options, console (Series S), budgets and `-skipToIIS`. Its own data folder (saves and `settings.ini`) is kept, never swapped for VIper's shared one, and the patched copy VIper runs sees every file and folder beside the original runtime (streamline, `SDL3.dll`, `bindings.ini`).
+- **One row per store mod**: a mod with both an enabled and a disabled copy in the mods folder is listed once (the copy you use); installs and updates replace that copy and remove the stale second one.
+- **Update ends on the catalog version**: when the signed store index lags the catalog, Update and reinstall install the catalog's build, so the "update available" badge clears.
+- **Frame-generation crashes say so**: when the game stops after a GPU failure (device removed) and frame generation was on (forced by an MFG Unlocker / RTXMFG, `*_MFG_UNLOCKER`, `DARNER_FSR_FRAMEGEN`, or `frame_generation` in a runtime's `settings.ini`), VIper tells you to turn frame generation off instead of the generic driver advice.
+
 ## v0.2.25 - 2026-12-10
 > Mods merged into another mod are swapped for it automatically, keeping your settings and hotkeys, and VIper never offers an older version as an update. The Mod Marketplace gets filters, favorites, tags and source links, custom runtimes can be removed, LARP mods no longer stop the launch, and the full F4 Trainer 0.2.43 adds reliable vehicle seating and Characters & Warp.
 
