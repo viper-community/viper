@@ -73,7 +73,7 @@ impl Console {
         }
         for (name, usage) in BUILTINS {
             if name.starts_with(first) {
-                rows.push(Row::action(*name).detail("console").description(*usage));
+                rows.push(Row::action(*name).detail(crate::i18n::FRAMEWORK.t("console.command")).description(*usage));
                 self.shown.push((String::new(), name.to_string()));
             }
         }
@@ -146,7 +146,7 @@ impl MenuHandler for Console {
         self.refresh(g);
         self.line.clear();
         let rows = self.rows();
-        Ok(Page::new(PAGE, "Console", rows).with_search())
+        Ok(Page::new(PAGE, crate::i18n::FRAMEWORK.t("console.title"), rows).with_search())
     }
 
     fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {
@@ -168,9 +168,14 @@ impl MenuHandler for Console {
                 };
                 crate::log!("console: > {line} ({}{}{name}) -> {}", module, if module.is_empty() { "" } else { "." }, if ok { "ok" } else { "error" });
                 crate::log!("console: {shown}");
-                let _ = g.help_text(&shown, RESULT_MS);
+                let tr = &crate::i18n::FRAMEWORK;
+                let on_screen = match &result {
+                    Ok(r) => tr.f("console.result", &[("name", &name), ("result", &alloc::format!("{r}"))]),
+                    Err(e) => tr.f("console.result_failed", &[("name", &name), ("error", e.as_str())]),
+                };
+                let _ = g.help_text(&on_screen, RESULT_MS);
                 if let Some(p) = menu.page_mut() {
-                    p.title = if ok { "Console: done".into() } else { "Console: failed".into() };
+                    p.title = crate::i18n::FRAMEWORK.t(if ok { "console.done" } else { "console.failed" });
                 }
                 // Commands may have come or gone.
                 self.refresh(g);

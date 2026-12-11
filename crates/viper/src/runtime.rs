@@ -468,6 +468,15 @@ fn init(register: fn(&mut Mod), name: &str, version: &str, home: Option<u32>) ->
         link::config_text().len(),
         if file.is_some() { "read" } else { "not found" }
     );
+    crate::i18n::configure(&cfg);
+    if crate::i18n::requested().code != "en" {
+        crate::log!(
+            "language: {} ({}), menus in {}",
+            crate::i18n::requested().english,
+            crate::i18n::requested().code,
+            crate::i18n::language().english
+        );
+    }
     if !settings.enabled {
         crate::log!("viper.enabled = false: not running any actions");
         return Phase::Off;
@@ -964,7 +973,7 @@ impl Runtime {
         if mr.failed {
             // The menu can't be drawn: don't let an invisible menu take the keyboard.
             crate::log!("menu: not opened, it can't be shown (see the earlier `menu:` line)");
-            let _ = game.notify("VIper: the menu can't be shown in this game build");
+            let _ = game.notify(&crate::i18n::FRAMEWORK.t("runtime.menu_unsupported"));
             return;
         }
         match mr.handler.open(&game) {
@@ -1408,6 +1417,8 @@ impl MenuRuntime {
                 let counter = alloc::format!("{}/{}", v.position, v.count);
                 let rows = encode_rows(&v.rows);
                 let highlighted = v.highlighted.map_or(-1, |h| h as i32);
+                let search_label = crate::i18n::FRAMEWORK.t("menu.search");
+                let no_matches = crate::i18n::FRAMEWORK.t("menu.no_matches");
                 movie.invoke(
                     "root.viper_set",
                     &[
@@ -1417,6 +1428,8 @@ impl MenuRuntime {
                         ui::Arg::Str(&rows),
                         ui::Arg::Int(highlighted),
                         ui::Arg::Str(&v.description),
+                        ui::Arg::Str(&search_label),
+                        ui::Arg::Str(&no_matches),
                     ],
                 )
             }
@@ -1430,6 +1443,15 @@ impl MenuRuntime {
                     crate::log!("menu: the movie didn't take the update");
                 } else if self.shown.is_none() && view.is_some() {
                     crate::log!("menu: shown");
+                }
+                if ok {
+                    if let Some(v) = &view {
+                        if self.shown.as_ref().map(|s| &s.title) != Some(&v.title) {
+                            // One line per page opened: what the player reads, in which language.
+                            let labels: Vec<&str> = v.rows.iter().take(4).map(|r| r.label.as_str()).collect();
+                            crate::log!("menu: page \"{}\" [{}]: {}", v.title, crate::i18n::language().code, labels.join(" | "));
+                        }
+                    }
                 }
                 self.shown = view;
             }

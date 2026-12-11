@@ -29,13 +29,12 @@ pub trait MenuHandler {
     fn tick(&mut self, _: &Game<'_>, _: &mut Menu) {}
 }
 
-/// Whether the menu can draw `text`. Its font has Latin-1 only (U+0020-U+007E, U+00A0-U+00FF,
-/// plus "…" and "›"), so other characters, such as the Chinese, Japanese or Russian names the game
-/// gives vehicles and weapons in those languages, show as boxes. Show something else for text that
-/// isn't drawable (the model hash, for instance).
+/// Whether the menu can draw `text`. Its font has Latin (with Vietnamese), Greek and Cyrillic
+/// ([`viper_rt::lang::MENU_GLYPHS`]); other characters, such as the Chinese, Japanese or Korean
+/// names the game gives vehicles and weapons in those languages, would show as boxes. Show
+/// something else for text that isn't drawable (the model hash, for instance).
 pub fn drawable(text: &str) -> bool {
-    text.chars()
-        .all(|c| matches!(c, '\u{20}'..='\u{7e}' | '\u{a0}'..='\u{ff}' | '\u{2026}' | '\u{203a}'))
+    viper_rt::lang::menu_drawable(text)
 }
 
 /// What the player did in the menu.
@@ -378,11 +377,11 @@ pub struct View {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn drawable_is_latin_1() {
+    fn drawable_latin_greek_cyrillic() {
         assert!(super::drawable("Bravado Banshee"));
         assert!(super::drawable("Déclasse › Señora…"));
         assert!(!super::drawable("班西"));
-        assert!(!super::drawable("Банши"));
+        assert!(super::drawable("Банши"));
     }
 
     use super::*;

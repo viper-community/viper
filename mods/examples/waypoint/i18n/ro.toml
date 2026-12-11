@@ -1,0 +1,5 @@
+# Waypoint's in-game strings (Romanian). Keys and {placeholders} stay as they are in
+# every language; see docs/writing-a-mod.md, "Translations".
+
+# Shown when go_waypoint is pressed before save_waypoint.
+waypoint.none_saved = "Încă nu e salvat niciun waypoint (apasă întâi F10)"

@@ -33,6 +33,7 @@ pub mod hash;
 pub mod hooks;
 pub mod hot;
 pub mod keys;
+pub mod lang;
 pub mod link;
 pub mod log;
 pub mod math;

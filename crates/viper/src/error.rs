@@ -67,5 +67,33 @@ impl fmt::Display for Error {
     }
 }
 
+impl Error {
+    /// The reason in the player's language ([`crate::i18n`]), for showing on screen. `Display`
+    /// stays English, for logs.
+    pub fn localized(&self) -> alloc::string::String {
+        let t = &crate::i18n::FRAMEWORK;
+        let with = |key: &str, what: &str| t.f(key, &[("what", what)]);
+        match self {
+            Error::NotInGame => t.t("error.not_in_game"),
+            Error::EntityGone => t.t("error.entity_gone"),
+            Error::UnknownModel => t.t("error.unknown_model"),
+            Error::WrongModelKind => t.t("error.wrong_model_kind"),
+            Error::ModelStreaming => t.t("error.model_streaming"),
+            Error::ModelNotLoaded => t.t("error.model_not_loaded"),
+            Error::UnknownWeapon => t.t("error.unknown_weapon"),
+            Error::NoInventory => t.t("error.no_inventory"),
+            Error::NotFound => t.t("error.not_found"),
+            Error::InvalidArgument(w) => with("error.invalid_argument", w),
+            Error::Refused(w) => with("error.refused", w),
+            Error::Unsupported(w) => with("error.unsupported", w),
+            Error::Io(w) => with("error.io", w),
+            Error::NoSuchExport => t.t("error.no_such_export"),
+            Error::Busy => t.t("error.busy"),
+            Error::NotReady => t.t("error.not_ready"),
+            Error::Failed(w) => with("error.failed", w),
+        }
+    }
+}
+
 /// `Result` with VIper's [`Error`].
 pub type Result<T, E = Error> = core::result::Result<T, E>;

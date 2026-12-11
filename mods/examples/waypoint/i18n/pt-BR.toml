@@ -1,0 +1,5 @@
+# Textos do Waypoint no jogo (português do Brasil). As chaves e os {placeholders} não mudam;
+# veja docs/writing-a-mod.md, "Translations".
+
+# Mostrado quando go_waypoint é pressionado antes de save_waypoint.
+waypoint.none_saved = "Nenhum marcador salvo ainda (pressione F10 primeiro)"

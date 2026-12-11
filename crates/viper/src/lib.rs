@@ -58,6 +58,7 @@ pub mod glb;
 pub mod gun;
 mod groups;
 pub mod hot;
+pub mod i18n;
 pub mod input;
 mod hud;
 mod ids;
