@@ -160,6 +160,81 @@ update; the next newer release is. Nothing switches by itself: the player decide
 A new `viper.exe` is only installed after it passed `viper.exe --self-test`, reporting exactly the
 manifest's version, so a release whose program can't start can't be installed.
 
+## Known-bad versions
+
+A launcher release that turns out broken (0.2.26-beta.3 showed many players a blank window) is
+marked known-bad in the signed manifest:
+
+```sh
+scripts/mark-bad.sh 0.2.26-beta.3
+```
+
+It fetches the live `releases/latest/update-v1.toml` from KV, adds the version to its `bad` list
+(`viper-release mark-bad`, which refuses to mark a version the manifest offers), signs it with the
+release key from the Keychain, verifies it, uploads the document and its signature together and
+verifies the live pair. If the signature upload fails, it puts the original pair back.
+
+The list is part of the signed document, so a forged or unsigned list is refused like any bad
+manifest. A copy running a listed version checks the list at start, before it opens any window
+(so a broken page or WebView2 can't stop it), and, if the manifest offers a newer good release for
+its channel (the release for everyone, or its `[[test]]` release when Beta Tester is on), installs it
+without a click: download, signature, self-test of the new program, swap, restart. The new launcher
+says "VIper updated from vX (a known-bad version) to vY". If no newer good release exists yet, it
+only warns. It never does this with a game running (then before Play), never offline, and never as a
+downgrade. No listed version is ever offered as an update. Every other update stays click-to-apply.
+
+`viper-release update-manifest --keep-bad-from <live manifest>` carries the list into a new
+manifest (`scripts/publish.sh` does this), and `add-test`, `renew` and `sign` keep it. Check that
+the list is still there (`bad = [...]` near the top) before uploading a manifest built another way.
+
+## The Windows gate
+
+No launcher goes out without passing the Windows gate on the exact `viper.exe` being uploaded:
+
+```sh
+scripts/windows-gate.sh dist/viper.exe              # the first PC in the hosts file that answers
+scripts/windows-gate.sh dist/viper.exe --host NAME
+```
+
+The PCs come from a private hosts file outside the repository (`$VIPER_GATE_HOSTS`, or
+`~/.config/viper-gate/hosts`), one per line: `NAME USER@ADDRESS SSH_KEY GATE_FOLDER`. The PC needs a
+logged-on user (WebView2 runs in that session). It copies the exe to the PC, checks the copy's
+SHA-256, then:
+
+- **Defender**: an on-demand scan of that file (`MpCmdRun -Scan -ScanType 3 -DisableRemediation`),
+  and no Defender detection of it while the gate runs;
+- **`viper.exe --self-test`**: the program starts and its updater works;
+- **`viper.exe --self-test-ui`**: the real launcher page loads in WebView2 (off-screen, in the
+  logged-on user's session through an InteractiveToken task, on a hidden desktop, with a private
+  profile that never touches the player's settings) and reports that it rendered within 30 s.
+  0.2.26-beta.3 fails here: WebView2 refused its 2.2 MB inline page.
+
+It prints one line per check and `GATE PASS` / `GATE FAIL: <reasons>`, and exits non-zero on any
+failure or when no Windows PC answers. `scripts/publish.sh` runs it before uploading anything
+(`--gate-host` picks the PC). The local `./publish.sh` / `./publish-beta.sh` must run it too, right
+after copying the built `viper.exe` back and before the first `kv.sh put`:
+
+```sh
+"$ROOT/scripts/windows-gate.sh" "$STAGE/viper.exe" || die "the Windows gate refused this build"
+```
+
+When it fails, don't publish. `--self-test-ui` names the reason (WebView2 could not start, with
+its error and the runtime version; or no ready message from the page, with the last page-load
+event). Run the exe by hand on that PC to look, fix it, build again. A Defender hit on our own
+build is a false positive until shown otherwise: submit the file to Microsoft
+(microsoft.com/wdsi/filesubmission) and don't ship it until the verdict is clean.
+
+Two cargo tests guard the same failure in source: `crates/viper-play/tests/ui_delivery.rs` fails if
+the page is ever handed to WebView2 inline (`with_html`), checks that it loads from `viper://`, and
+fails above a 6 MB page budget (it warns above 1.5 MB).
+
+At run time, the launcher logs to `launcher.log` the WebView2 creation error and the runtime version
+when WebView2 can't start, and "launcher page rendered in N ms" when it can. If the page doesn't
+report its first render within 15 s, it logs "launcher page did not render: <reason>", sends the
+logs (Beta Testers), and switches the window to the plain Win32 controls. That window has an "Update
+to vX" button whenever a newer launcher is offered, so a launcher whose page can't show still
+updates with a click.
+
 ## Changing the document format
 
 The format number is in the file name (`update-v1.toml`). If the format must change, keep publishing

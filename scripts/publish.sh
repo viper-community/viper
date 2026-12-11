@@ -9,6 +9,9 @@
 #       release serves now are carried over unchanged, so installed copies see nothing new.
 #
 #   scripts/publish.sh ota TAG [--notes TEXT] [--dry-run]
+#
+#   Both run the Windows gate (scripts/windows-gate.sh) on the exact viper.exe first and publish
+#   nothing if it fails; --gate-host NAME picks the PC (default: the first in the hosts file that answers).
 #       Offers an already published release TAG to installed copies: signs an update-v1.toml for
 #       its viper.exe and puts it on the latest release (and on TAG).
 #
@@ -29,7 +32,7 @@ usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 [ $# -ge 2 ] || usage
 cmd=$1 tag=$2; shift 2
-zip='' ota=0 notes='' dry=0
+zip='' ota=0 notes='' dry=0 gate_host=''
 if [ "$cmd" = release ]; then
   [ $# -ge 1 ] || usage
   zip=$1; shift
@@ -39,6 +42,7 @@ while [ $# -gt 0 ]; do
     --ota) ota=1 ;;
     --notes) [ $# -ge 2 ] || die "--notes needs a text"; notes=$2; shift ;;
     --dry-run) dry=1 ;;
+    --gate-host) [ $# -ge 2 ] || die "--gate-host needs a PC name from the gate hosts file"; gate_host=$2; shift ;;
     *) die "unknown option $1" ;;
   esac
   shift
@@ -61,13 +65,32 @@ need_key() {
   [ -n "${VIPER_SIGNING_KEY:-}" ] || die "set VIPER_SIGNING_KEY to sign the update documents"
 }
 
+# The Windows gate (scripts/windows-gate.sh): the exact viper.exe $1 is about to go out, so it must
+# pass --self-test, --self-test-ui (its launcher page renders in WebView2) and a Defender scan on a
+# real Windows PC. Nothing is uploaded when it fails, --dry-run included.
+gate() {
+  local size
+  if [ -f crates/viper-play/ui/dist/index.html ]; then
+    size=$(wc -c < crates/viper-play/ui/dist/index.html | tr -d ' ')
+    echo "publish.sh: launcher page bundle: $size bytes"
+    [ "$size" -gt 1500000 ] && echo "publish.sh: !!! the launcher page bundle is over 1.5 MB ($size bytes): it loads (viper://), but check what grew" >&2
+  fi
+  "$(dirname "$0")/windows-gate.sh" "$1" ${gate_host:+--host "$gate_host"} ||
+    die "the Windows gate refused $1: nothing was published (see the lines above)"
+}
+
 # Writes and signs a fresh update-v1.toml for $tag, whose viper.exe is $1, into $work/docs.
+# The known-bad list of the manifest offered now is carried over (it's signed with the rest).
 fresh_manifest() {
   need_key
   mkdir -p "$work/pkg" "$work/docs"
   cp "$1" "$work/pkg/viper.exe"
+  local keep=()
+  if curl -fsSL -o "$work/live-update-v1.toml" "https://github.com/$REPO/releases/latest/download/update-v1.toml"; then
+    keep=(--keep-bad-from "$work/live-update-v1.toml")
+  fi
   # One asset per file: every installed updater, the oldest included, reads that.
-  "$vr" update-manifest --version "$version" --base-url "$base" --notes "$notes" \
+  "$vr" update-manifest --version "$version" --base-url "$base" --notes "$notes" "${keep[@]}" \
     --out "$work/docs/update-v1.toml" "$work/pkg"
   "$vr" sign "$work/docs/update-v1.toml"
 }
@@ -110,6 +133,7 @@ case $cmd in
       die "$zip is not viper-$version-windows.zip: release $tag must carry VIper $version"
     unzip -q -o "$zip" viper.exe -d "$work/zip" || die "$zip holds no viper.exe"
     exe="$work/zip/viper.exe"
+    gate "$exe"
     assets=("$zip" "$exe")
     if [ $ota = 1 ]; then
       fresh_manifest "$exe"
@@ -138,6 +162,7 @@ case $cmd in
     was=$(offered)
     "$GH" release download "$tag" -R "$REPO" -p viper.exe -D "$work/rel" ||
       die "release $tag has no viper.exe"
+    gate "$work/rel/viper.exe"
     fresh_manifest "$work/rel/viper.exe"
     if [ "$(printf '%s\n%s\n' "$was" "$version" | sort -V | tail -1)" != "$version" ]; then
       echo "publish.sh: note: $version is older than $was, which was offered until now; copies on $was keep it (nothing is downgraded)" >&2

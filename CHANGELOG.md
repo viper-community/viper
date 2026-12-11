@@ -13,6 +13,14 @@ it are the full details, shown under "Full changelog".
 - Every mod built on this version uses the chord of the mod hosting the menus, so one `viper.toml` decides for all of them. Mods built on older versions open only on L3 + R3 and need a rebuild to follow the setting.
 - **No more double presses in mod menus**: with several mods, a short press of an arrow key, Enter, the D-pad or A / Cross could count twice (moving two rows, or selecting and then closing). The mod hosting the menus copied the controller onto the shared bus for older mods, and the open menu read that copy too, a moment after the real press had ended. The host now copies it only while a mod from before controller menus is running, and mods on this version ignore the copy when they read the controller themselves. One updated mod with a menu is enough to stop it for every menu.
 
+## v0.2.26-beta.5 - 2026-12-11
+> A launcher whose page doesn't show now says why in launcher.log and switches to the plain window, which has an Update button. A version marked known-bad moves itself to a newer good one at start. Every release now passes a Windows render and Defender check before it ships.
+
+- **No more silent blank windows**: when WebView2 can't start, launcher.log names the error and the WebView2 version. When the page doesn't report that it rendered within 15 seconds, the launcher logs why, sends the logs (Beta Testers), and switches to the plain window instead of staying blank.
+- **The plain window can update itself**: it shows an "Update to vX" button whenever a newer launcher is offered.
+- **Known-bad versions**: the signed update manifest can list broken launcher versions. A copy running one moves to the newest good release for its channel at start, before any window opens, and says so ("VIper updated from vX (a known-bad version) to vY"). If no fixed version exists yet, it warns instead. Never with a game running, never a downgrade; every other update stays click-to-apply.
+- **Release gate**: every launcher is checked on a real Windows PC before upload: its page must render in WebView2 (`viper.exe --self-test-ui`), `--self-test` must pass, and Defender must find nothing.
+
 ## v0.2.26-beta.4 - 2026-12-11
 > Fixes the blank launcher window in 0.2.26-beta.3: the translated launcher page was too big for the way VIper handed it to WebView2. Everything from beta.3 is kept: the launcher in 29 languages and the Game language picker.
 
