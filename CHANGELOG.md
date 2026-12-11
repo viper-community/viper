@@ -12,6 +12,11 @@ it are the full details, shown under "Full changelog".
 - **Controller menu chord**: `pad_menu_chord` under `[viper]` in `viper.toml` sets the buttons held to open and close the mod menus: two or more of A, B, X, Y, LB, RB, L3, R3, View, Menu and the D-pad (`"View+DPadDown"` by default, `"L3+R3"` for the old chord, `"LB+RB+DPadUp"`, `"View+Menu"`, ...; PlayStation names work too). Once all of them are down the game's controls are blocked until they are let go, so the held buttons do nothing in the game; with L3 + R3 a short press still reaches the game (focus mode). Held together, chord buttons never move the cursor in a menu.
 - Every mod built on this version uses the chord of the mod hosting the menus, so one `viper.toml` decides for all of them. Mods built on older versions open only on L3 + R3 and need a rebuild to follow the setting.
 
+## v0.2.26-beta.4 - 2026-12-11
+> Fixes the blank launcher window in 0.2.26-beta.3: the translated launcher page was too big for the way VIper handed it to WebView2. Everything from beta.3 is kept: the launcher in 29 languages and the Game language picker.
+
+- **No more blank window**: the launcher page (2.2 MB with its 29 languages) went to WebView2 as an inline page, which WebView2 refuses above 2 MB, so beta.3 showed an empty window. VIper now serves the page from its own `viper://` address, which has no size limit.
+
 ## v0.2.26-beta.3 - 2026-12-11
 > The launcher speaks 29 languages: pick one in Settings (Auto follows Windows), and VIper's own in-game text and every translated mod's menus follow it. A Game language picker runs the game itself in any of its 13 languages, Japanese included.
 

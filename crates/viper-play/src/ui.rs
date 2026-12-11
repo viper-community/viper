@@ -37,6 +37,21 @@ use wry::{Rect as WryRect, WebView, WebViewBuilder};
 
 /// Embedded single-file React launcher UI built from `crates/viper-play/ui`.
 const UI_HTML: &str = include_str!("../ui/dist/index.html");
+/// Where the webview loads [`UI_HTML`] from (see [`ui_page_response`]).
+const UI_URL: &str = "viper://localhost/";
+/// WebView2's NavigateToString limit: an inline page this large or larger loads as a blank window.
+#[allow(dead_code)]
+const NAVIGATE_TO_STRING_LIMIT: usize = 2 * 1024 * 1024;
+
+/// The launcher page, served for every request on the `viper` protocol (the bundle is a single file).
+fn ui_page_response() -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
+    wry::http::Response::builder()
+        .status(200)
+        .header("Content-Type", "text/html; charset=utf-8")
+        .header("Cache-Control", "no-store")
+        .body(std::borrow::Cow::Borrowed(UI_HTML.as_bytes()))
+        .expect("static response")
+}
 
 /// Default Mod Marketplace catalog URL (fallback if signed store-v1.toml is unavailable).
 const MARKETPLACE_JSON_URL: &str = "https://viper-mods.com/mods.json";
@@ -2216,8 +2231,12 @@ fn window_thread(title: &str, steps: Vec<(String, State)>, log: PathBuf, ready: 
 
         // Try hosting the React UI in WebView2; fall back to plain Win32 controls if unavailable.
         let hwnd_raw = hwnd as isize;
+        // The page comes from a custom protocol (viper://localhost/ -> http://viper.localhost/ on
+        // Windows), not from with_html: that goes through WebView2's NavigateToString, which refuses
+        // more than 2 MB and leaves a blank window (0.2.26-beta.3's 2.2 MB bundle).
         let webview = WebViewBuilder::new()
-            .with_html(UI_HTML)
+            .with_custom_protocol("viper".into(), |_id, _req| ui_page_response())
+            .with_url(UI_URL)
             .with_background_color((10, 12, 19, 255))
             .with_devtools(false)
             .with_bounds(WryRect {
@@ -5376,5 +5395,21 @@ mod supersede_tests {
         assert!(!back.has_update && back.replaced_by.is_some());
         assert!(MarketplaceState::load(&mods).installed.contains_key(&old.id));
         let _ = std::fs::remove_dir_all(&game);
+    }
+}
+
+#[cfg(test)]
+mod ui_page_tests {
+    use super::*;
+
+    #[test]
+    fn the_page_is_served_whole_whatever_its_size() {
+        let r = ui_page_response();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers()["Content-Type"], "text/html; charset=utf-8");
+        assert_eq!(r.body().len(), UI_HTML.len());
+        // The bundle is bigger than an inline page may be; it loads through the protocol instead.
+        assert!(UI_URL.starts_with("viper://"));
+        let _ = NAVIGATE_TO_STRING_LIMIT;
     }
 }
