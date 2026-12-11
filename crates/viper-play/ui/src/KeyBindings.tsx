@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import type { InstalledModItem } from "./App";
+import { getLanguage, t, tn, tx } from "./i18n";
 
 const F_KEYS = [
   "F1",
@@ -18,18 +19,25 @@ const F_KEYS = [
 
 const AUTO_ASSIGN_KEYS = ["F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"] as const;
 
-const TRAINER_OPTIONAL_ACTIONS: { action: string; label: string }[] = [
-  { action: "spawn_vehicle", label: "Spawn Vehicle" },
-  { action: "give_weapons", label: "Give Weapons" },
-  { action: "clear_wanted", label: "Clear Wanted" },
-  { action: "never_wanted", label: "Never Wanted" },
-  { action: "invincible", label: "Toggle Invincible" },
-  { action: "spawn_companion", label: "Spawn Companion" },
-  { action: "spawn_prop", label: "Spawn Prop" },
-  { action: "teleport_waypoint", label: "Teleport to Waypoint" },
-  { action: "inspect", label: "Inspect Nearby" },
-  { action: "look", label: "Look Ahead" },
+/** The Default Mod's optional actions; `label()` is read at render so a language switch shows at once. */
+const TRAINER_OPTIONAL_ACTIONS: { action: string; label: () => string }[] = [
+  { action: "spawn_vehicle", label: () => t("keys.action.spawnVehicle") },
+  { action: "give_weapons", label: () => t("keys.action.giveWeapons") },
+  { action: "clear_wanted", label: () => t("keys.action.clearWanted") },
+  { action: "never_wanted", label: () => t("keys.action.neverWanted") },
+  { action: "invincible", label: () => t("keys.action.invincible") },
+  { action: "spawn_companion", label: () => t("keys.action.spawnCompanion") },
+  { action: "spawn_prop", label: () => t("keys.action.spawnProp") },
+  { action: "teleport_waypoint", label: () => t("keys.action.teleportWaypoint") },
+  { action: "inspect", label: () => t("keys.action.inspect") },
+  { action: "look", label: () => t("keys.action.look") },
 ];
+
+// Intl.ListFormat isn't in this project's TS lib yet; every WebView we run on has it.
+function joinList(items: string[], type: "conjunction" | "unit" = "conjunction"): string {
+  const LF = (Intl as unknown as { ListFormat?: new (l: string, o: object) => { format(v: string[]): string } }).ListFormat;
+  return LF ? new LF(getLanguage(), { style: "short", type }).format(items) : items.join(", ");
+}
 
 export function isDefaultTrainer(stem: string): boolean {
   return stem.toLowerCase() === "viper_trainer";
@@ -234,8 +242,8 @@ function keyboardEventToChord(e: KeyboardEvent): string | null {
 
 function prettifyAction(action: string): string {
   const known = TRAINER_OPTIONAL_ACTIONS.find((a) => a.action === action);
-  if (known) return known.label;
-  if (action === "menu") return "Mod Menu";
+  if (known) return known.label();
+  if (action === "menu") return t("keys.tag.modMenu");
   return action
     .split("_")
     .filter(Boolean)
@@ -270,7 +278,9 @@ export function KeyBindings({
 }: KeyBindingsProps) {
   // Which `(modName, action)` is currently listening for a keypress
   const [capturing, setCapturing] = useState<{ modName: string; action: string } | null>(null);
+  // A catalog key, translated at render.
   const [captureError, setCaptureError] = useState<string | null>(null);
+  const lang = getLanguage();
   const [showTrainerOptional, setShowTrainerOptional] = useState(false);
   const [selectedKeyFilter, setSelectedKeyFilter] = useState<string | null>(null);
 
@@ -310,7 +320,7 @@ export function KeyBindings({
           modDisplayName: mod.displayName,
           enabled: mod.enabled,
           action: "menu",
-          actionLabel: trainer ? "Trainer Menu" : "Mod Menu",
+          actionLabel: trainer ? t("keys.tag.trainerMenu") : t("keys.tag.modMenu"),
           chords,
           rawBinding: chords.length > 0 ? chords.join(", ") : "none",
           isMenu: true,
@@ -329,7 +339,7 @@ export function KeyBindings({
             modDisplayName: mod.displayName,
             enabled: mod.enabled,
             action: opt.action,
-            actionLabel: opt.label,
+            actionLabel: opt.label(),
             chords,
             rawBinding: chords.length > 0 ? chords.join(", ") : "none",
             isMenu: false,
@@ -375,7 +385,8 @@ export function KeyBindings({
       keyUsage: usage,
       conflicts: conflictList,
     };
-  }, [installedMods]);
+    // `lang` re-runs this on a language switch so the action labels follow.
+  }, [installedMods, lang]);
 
   // Listen for keypress while capturing
   useEffect(() => {
@@ -391,7 +402,7 @@ export function KeyBindings({
       const chord = keyboardEventToChord(e);
       if (!chord) return;
       if (chord.toUpperCase() === "F1") {
-        setCaptureError("F1 is reserved by VIctory's in-game overlay. Press another key or Esc to cancel.");
+        setCaptureError("keys.capture.f1Reserved");
         return;
       }
       setCaptureError(null);
@@ -451,10 +462,10 @@ export function KeyBindings({
           <div className="kb-row-title">
             <strong>{entry.modDisplayName}</strong>
             <span className={`kb-tag ${entry.isMenu ? "kb-tag-menu" : "kb-tag-action"}`}>
-              {entry.isMenu ? "Mod Menu" : entry.actionLabel}
+              {entry.isMenu ? t("keys.tag.modMenu") : entry.actionLabel}
             </span>
-            {!entry.enabled && <span className="kb-tag kb-tag-off">Disabled</span>}
-            {conflict && <span className="kb-tag kb-tag-conflict">Conflict</span>}
+            {!entry.enabled && <span className="kb-tag kb-tag-off">{t("keys.tag.disabled")}</span>}
+            {conflict && <span className="kb-tag kb-tag-conflict">{t("keys.tag.conflict")}</span>}
           </div>
           <div className="kb-row-sub">
             <code>
@@ -471,10 +482,10 @@ export function KeyBindings({
               setCaptureError(null);
               setCapturing(isCapturing ? null : { modName: entry.modName, action: entry.action });
             }}
-            title="Click then press any key or chord (Esc to cancel)"
+            title={t("keys.bind.title")}
           >
             {isCapturing ? (
-              <span className="kb-listening-label">Press a key… (Esc)</span>
+              <span className="kb-listening-label">{t("keys.bind.listening")}</span>
             ) : entry.chords.length > 0 ? (
               <span className="kb-chords">
                 {entry.chords.map((c) => (
@@ -484,36 +495,33 @@ export function KeyBindings({
                 ))}
               </span>
             ) : (
-              <span className="kb-unbound-label">Unbound — click to bind</span>
+              <span className="kb-unbound-label">{t("keys.bind.unbound")}</span>
             )}
           </button>
 
           <select
             className="kb-quick-select"
-            aria-label={`Quick key for ${entry.modDisplayName} ${entry.actionLabel}`}
+            aria-label={t("keys.quick.ariaLabel", { mod: entry.modDisplayName, action: entry.actionLabel })}
             value=""
             onChange={(e) => {
               if (!e.target.value) return;
               onSetKeybind(entry.modName, entry.action, e.target.value);
             }}
           >
-            <option value="">Pick…</option>
+            <option value="">{t("keys.quick.pick")}</option>
             {entry.isDefaultTrainer && entry.isMenu && (
-              <option value="F4, M">F4, M (Default)</option>
+              <option value="F4, M">{t("keys.quick.optionDefault", { keys: "F4, M" })}</option>
             )}
             <option value="F2">F2</option>
             <option value="F3">F3</option>
             <option value="F4">F4</option>
             {AUTO_ASSIGN_KEYS.map((k) => {
               const owners = keyUsage.get(k.toLowerCase()) ?? [];
-              const suffix =
-                owners.length > 0
-                  ? ` (${owners.map((o) => o.modDisplayName).join(", ")})`
-                  : " (free)";
               return (
                 <option key={k} value={k}>
-                  {k}
-                  {suffix}
+                  {owners.length > 0
+                    ? t("keys.quick.optionUsed", { key: k, owners: joinList(owners.map((o) => o.modDisplayName), "unit") })
+                    : t("keys.quick.optionFree", { key: k })}
                 </option>
               );
             })}
@@ -527,9 +535,9 @@ export function KeyBindings({
             className="btn-ghost btn-xs"
             disabled={entry.chords.length === 0}
             onClick={() => onSetKeybind(entry.modName, entry.action, "none")}
-            title="Unbind this action"
+            title={t("keys.row.unbindTitle")}
           >
-            Unbind
+            {t("keys.row.unbind")}
           </button>
 
           <button
@@ -538,13 +546,13 @@ export function KeyBindings({
             onClick={() => onResetKeybind(entry.modName, entry.action)}
             title={
               entry.isDefaultTrainer && entry.isMenu
-                ? "Reset to F4, M"
+                ? t("keys.row.resetToKeys", { keys: "F4, M" })
                 : entry.isMenu
-                  ? "Reset to next free F5–F12 key"
-                  : "Reset to unbound"
+                  ? t("keys.row.resetToFree", { range: "F5–F12" })
+                  : t("keys.row.resetToUnbound")
             }
           >
-            Reset
+            {t("keys.row.reset")}
           </button>
         </div>
       </div>
@@ -555,11 +563,9 @@ export function KeyBindings({
     <div className="view keybinds-view">
       <div className="view-head">
         <div>
-          <h2>Key Bindings</h2>
+          <h2>{t("keys.title")}</h2>
           <p className="view-sub">
-            Overview of what every key does in-game. <strong>F4 / M</strong> opens the Default Mod
-            trainer; newly enabled mods automatically receive the next free{" "}
-            <strong>F5–F12</strong> key for their Mod Menu button.
+            {tx("keys.subtitle", { trainerKeys: <strong>F4 / M</strong>, menuRange: <strong>F5–F12</strong> })}
           </p>
         </div>
         <div className="view-actions">
@@ -569,41 +575,43 @@ export function KeyBindings({
               className="btn-ghost btn-sm"
               onClick={() => setSelectedKeyFilter(null)}
             >
-              Clear filter ({selectedKeyFilter})
+              {t("keys.filter.clear", { key: selectedKeyFilter })}
             </button>
           )}
           <button type="button" className="btn-ghost btn-sm" onClick={onAutoAssign}>
-            Auto-Assign Free Keys
+            {t("keys.autoAssign")}
           </button>
         </div>
       </div>
 
       {captureError && (
         <div className="kb-banner kb-banner-warn">
-          <span>{captureError}</span>
+          <span>{t(captureError)}</span>
         </div>
       )}
 
       {conflicts.length > 0 && (
         <div className="kb-banner kb-banner-conflict">
           <div>
-            <strong>
-              {conflicts.length} key {conflicts.length === 1 ? "conflict" : "conflicts"} detected:
-            </strong>{" "}
-            {conflicts
-              .map(
-                (c) =>
-                  `${c.chord} (${c.entries.map((e) => `${e.modDisplayName} ${e.actionLabel}`).join(" & ")})`
-              )
-              .join(" · ")}
+            {tx("keys.conflict.banner", {
+              summary: <strong>{tn("keys.conflict.detected", conflicts.length)}</strong>,
+              list: conflicts
+                .map((c) =>
+                  t("keys.conflict.item", {
+                    key: c.chord,
+                    owners: joinList(c.entries.map((e) => t("keys.conflict.owner", { mod: e.modDisplayName, action: e.actionLabel }))),
+                  }),
+                )
+                .join(" · "),
+            })}
           </div>
         </div>
       )}
 
       <section className="kb-section">
         <div className="kb-section-head">
-          <h3>In-Game Key Map</h3>
-          <span className="kb-section-hint">Click any key to filter bindings below</span>
+          <h3>{t("keys.map.title")}</h3>
+          <span className="kb-section-hint">{t("keys.map.hint")}</span>
         </div>
         <div className="kb-map-grid">
           {keyTiles.map((keyLabel) => {
@@ -622,18 +630,18 @@ export function KeyBindings({
                 disabled={isF1}
                 title={
                   isF1
-                    ? "Reserved by VIctory's built-in in-game settings overlay"
+                    ? t("keys.map.f1Title")
                     : owners.length > 0
-                      ? owners.map((o) => `${o.modDisplayName}: ${o.actionLabel}`).join("\n")
-                      : `${keyLabel} is free`
+                      ? owners.map((o) => t("keys.map.ownerLine", { mod: o.modDisplayName, action: o.actionLabel })).join("\n")
+                      : t("keys.map.freeTitle", { key: keyLabel })
                 }
               >
                 <span className="kb-tile-key">{keyLabel}</span>
                 <span className="kb-tile-desc">
                   {isF1 ? (
-                    "VIctory Overlay"
+                    t("keys.map.f1Desc")
                   ) : owners.length === 0 ? (
-                    "Available"
+                    t("keys.map.available")
                   ) : owners.length === 1 ? (
                     <>
                       <strong>{owners[0].modDisplayName}</strong>
@@ -641,8 +649,8 @@ export function KeyBindings({
                     </>
                   ) : (
                     <>
-                      <strong>{owners.length} conflicts</strong>
-                      <span>{owners.map((o) => o.modDisplayName).join(", ")}</span>
+                      <strong>{tn("keys.map.conflicts", owners.length)}</strong>
+                      <span>{joinList(owners.map((o) => o.modDisplayName), "unit")}</span>
                     </>
                   )}
                 </span>
@@ -654,13 +662,11 @@ export function KeyBindings({
 
       <section className="kb-section">
         <div className="kb-section-head">
-          <h3>Mod Menu Buttons</h3>
-          <span className="kb-section-hint">
-            Standardized <code>menu</code> action per installed mod
-          </span>
+          <h3>{t("keys.menus.title")}</h3>
+          <span className="kb-section-hint">{tx("keys.menus.hint", { action: <code>menu</code> })}</span>
         </div>
         {menuEntries.length === 0 ? (
-          <div className="kb-empty">No mods installed yet.</div>
+          <div className="kb-empty">{t("keys.menus.empty")}</div>
         ) : (
           <div className="kb-list">{menuEntries.map(renderRow)}</div>
         )}
@@ -669,10 +675,8 @@ export function KeyBindings({
       {(customOtherEntries.length > 0 || unboundTrainerOptional.length > 0) && (
         <section className="kb-section">
           <div className="kb-section-head">
-            <h3>Optional &amp; Custom Action Hotkeys</h3>
-            <span className="kb-section-hint">
-              Simple actions are unbound by default so F5–F12 stay free for mod menus
-            </span>
+            <h3>{t("keys.optional.title")}</h3>
+            <span className="kb-section-hint">{t("keys.optional.hint", { range: "F5–F12" })}</span>
           </div>
           {customOtherEntries.length > 0 && (
             <div className="kb-list">{customOtherEntries.map(renderRow)}</div>
@@ -684,8 +688,9 @@ export function KeyBindings({
                 className="btn-ghost btn-sm kb-optional-toggle"
                 onClick={() => setShowTrainerOptional((v) => !v)}
               >
-                {showTrainerOptional ? "Hide" : "Show"} {unboundTrainerOptional.length} unbound
-                Default Mod quick actions
+                {showTrainerOptional
+                  ? tn("keys.optional.hide", unboundTrainerOptional.length)
+                  : tn("keys.optional.show", unboundTrainerOptional.length)}
               </button>
               {showTrainerOptional && (
                 <div className="kb-list">{unboundTrainerOptional.map(renderRow)}</div>

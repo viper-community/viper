@@ -77,8 +77,17 @@ impl ManagedRuntime {
         self.spec().display_name
     }
 
-    pub const fn short_desc(self) -> &'static str {
-        self.spec().short_desc
+    /// The one-line description shown in the runtime picker, in the launcher's language.
+    pub fn short_desc(self) -> String {
+        match self {
+            ManagedRuntime::Darner => tr!("native.runtime.descDarner"),
+            ManagedRuntime::Larp => tr!("native.runtime.descLarp"),
+            ManagedRuntime::LarpAmd => tr!("native.runtime.descLarpAmd"),
+            ManagedRuntime::VictoryNvidia => tr!("native.runtime.descVictoryNvidia"),
+            ManagedRuntime::ReVictory => tr!("native.runtime.descReVictory"),
+            ManagedRuntime::VictoryXmem => tr!("native.runtime.descVictoryXmem"),
+            ManagedRuntime::FoxHound => tr!("native.runtime.descFoxHound"),
+        }
     }
 
     /// Executable path under `program_dir` for this managed runtime.
@@ -148,7 +157,7 @@ pub struct RuntimeSpec {
     pub id: &'static str,
     pub site_slug: &'static str,
     pub display_name: &'static str,
-    pub short_desc: &'static str,
+    // The one-line description is `ManagedRuntime::short_desc` (translated).
     pub legacy: bool,
     pub experimental: bool,
     pub exe_rel_path: &'static str,
@@ -178,7 +187,6 @@ static SPEC_DARNER: RuntimeSpec = RuntimeSpec {
     id: "darner",
     site_slug: "darner",
     display_name: "Darner",
-    short_desc: "Best for NVIDIA RTX GPUs (supersedes VIctory-NVIDIA)",
     legacy: false,
     experimental: false,
     exe_rel_path: "viper-darner.exe",
@@ -196,7 +204,6 @@ static SPEC_LARP: RuntimeSpec = RuntimeSpec {
     id: "larp",
     site_slug: "larp",
     display_name: "LARP",
-    short_desc: "Community enhanced fork with DLSS, FSR, DualSense & F10 menu",
     legacy: false,
     experimental: false,
     exe_rel_path: "runtimes/larp/Larp/bin/larp.exe",
@@ -216,7 +223,6 @@ static SPEC_LARP_AMD: RuntimeSpec = RuntimeSpec {
     id: "larp-amd",
     site_slug: "larp-amd",
     display_name: "LARP (AMD)",
-    short_desc: "AMD Radeon fork with RX 6000/9000 crash fixes, FSR & XeSS FG",
     legacy: false,
     experimental: false,
     exe_rel_path: "runtimes/larp-amd/bin/larp.exe",
@@ -236,7 +242,6 @@ static SPEC_VICTORY_NVIDIA: RuntimeSpec = RuntimeSpec {
     id: "victory-nvidia",
     site_slug: "victory",
     display_name: "VIctory-NVIDIA (Legacy)",
-    short_desc: "Legacy NVIDIA runtime (superseded by Darner)",
     legacy: true,
     experimental: false,
     exe_rel_path: "viper-victory.exe",
@@ -254,7 +259,6 @@ static SPEC_REVICTORY: RuntimeSpec = RuntimeSpec {
     id: "revictory",
     site_slug: "revictory",
     display_name: "ReVIctory (AMD)",
-    short_desc: "Best for AMD Radeon GPUs (native Wave64 & FSR)",
     legacy: false,
     experimental: false,
     exe_rel_path: "viper-revictory.exe",
@@ -272,7 +276,6 @@ static SPEC_VICTORY_XMEM: RuntimeSpec = RuntimeSpec {
     id: "victory-xmem",
     site_slug: "victory-xmem",
     display_name: "VIctory-xmem",
-    short_desc: "Experimental AMD unified-memory build (best on Linux + RADV)",
     legacy: false,
     experimental: true,
     exe_rel_path: "viper-victory-xmem.exe",
@@ -290,7 +293,6 @@ static SPEC_FOXHOUND: RuntimeSpec = RuntimeSpec {
     id: "foxhound",
     site_slug: "foxhound",
     display_name: "FoxHound",
-    short_desc: "Alternative runtime with automatic profile.toml adaptation",
     legacy: false,
     experimental: false,
     exe_rel_path: "runtimes/foxhound/victory.exe",

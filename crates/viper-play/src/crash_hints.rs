@@ -86,13 +86,7 @@ pub fn runtime_frame_generation_hint(fg: &RuntimeFrameGen) -> String {
         .settings_ini
         .as_deref()
         .unwrap_or(r"%LOCALAPPDATA%\VIper\data\<title id>\settings.ini");
-    format!(
-        "The graphics card failed (\"device removed\") while the runtime's frame generation was on:\n  {}\n\
-         Turn frame generation off and try again: in the runtime's settings file\n  {file}\n\
-         set the frame_generation line to frame_generation = off (or turn it off in the runtime's own \
-         in-game menu). Frame generation on cards or drivers that cannot keep up with it crashes the driver.",
-        fg.line
-    )
+    tr!("native.crashHint.runtimeFrameGeneration", line = fg.line, file = file)
 }
 
 #[cfg(test)]

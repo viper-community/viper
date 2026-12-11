@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { getLanguage, t, tx } from "./i18n";
 
 export interface ChangelogRelease {
   version: string;
@@ -152,6 +153,18 @@ function renderInlineMarkdown(text: string): ReactNode[] {
   return nodes;
 }
 
+/** A `YYYY-MM-DD` release date in the current language (the raw text if it doesn't parse). */
+function formatReleaseDate(date: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+  if (!m) return date;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  try {
+    return new Intl.DateTimeFormat(getLanguage(), { dateStyle: "medium", timeZone: "UTC" }).format(d);
+  } catch {
+    return date;
+  }
+}
+
 const EMBEDDED_FALLBACK: ChangelogRelease[] = parseChangelogMarkdown(
   typeof __EMBEDDED_CHANGELOG_MD__ === "string" ? __EMBEDDED_CHANGELOG_MD__ : "",
 );
@@ -192,7 +205,8 @@ export function Changelog({ currentVersion, focusVersion }: ChangelogProps) {
       }
     } catch (err) {
       if (signal?.aborted) return;
-      const msg = err instanceof Error ? err.message : "Network error";
+      // An empty message shows the translated "network error" text.
+      const msg = err instanceof Error ? err.message : "";
       setFetchError(msg);
     } finally {
       if (!signal?.aborted) {
@@ -239,22 +253,25 @@ export function Changelog({ currentVersion, focusVersion }: ChangelogProps) {
     <div className="view cl-view">
       <div className="view-header">
         <div>
-          <h2>Changelog</h2>
+          <h2>{t("changelog.title")}</h2>
           <p className="view-sub">
-            Release history for VIper Launcher &amp; Runtime
-            {" · "}
-            {source === "live" ? (
-              <span className="cl-sync-live">Live from viper-mods.com</span>
-            ) : (
-              <span className="cl-sync-offline">
-                Offline snapshot{fetchError ? ` (${fetchError})` : ""}
-              </span>
-            )}
+            {tx("changelog.subtitle", {
+              source:
+                source === "live" ? (
+                  <span className="cl-sync-live">{t("changelog.source.live", { site: "viper-mods.com" })}</span>
+                ) : (
+                  <span className="cl-sync-offline">
+                    {fetchError !== null
+                      ? t("changelog.source.offlineError", { error: fetchError || t("changelog.source.networkError") })
+                      : t("changelog.source.offline")}
+                  </span>
+                ),
+            })}
           </p>
         </div>
 
         <div className="cl-header-actions">
-          <div className="cl-filter-group" role="tablist" aria-label="Release channel filter">
+          <div className="cl-filter-group" role="tablist" aria-label={t("changelog.filter.ariaLabel")}>
             {(["all", "stable", "beta"] as const).map((ch) => (
               <button
                 key={ch}
@@ -264,7 +281,7 @@ export function Changelog({ currentVersion, focusVersion }: ChangelogProps) {
                 className={`cl-filter-pill ${filter === ch ? "active" : ""}`}
                 onClick={() => setFilter(ch)}
               >
-                {ch === "all" ? "All" : ch === "stable" ? "Stable" : "Beta"}
+                {ch === "all" ? t("changelog.filter.all") : ch === "stable" ? t("changelog.channel.stable") : t("changelog.channel.beta")}
                 <span className="cl-filter-count">{counts[ch]}</span>
               </button>
             ))}
@@ -276,13 +293,13 @@ export function Changelog({ currentVersion, focusVersion }: ChangelogProps) {
             onClick={() => void loadLive()}
             disabled={loading}
           >
-            {loading ? "Refreshing..." : "Refresh"}
+            {loading ? t("changelog.refreshing") : t("changelog.refresh")}
           </button>
         </div>
       </div>
 
       {visibleReleases.length === 0 ? (
-        <div className="kb-empty">No releases match this filter yet.</div>
+        <div className="kb-empty">{t("changelog.empty")}</div>
       ) : (
         <div className="cl-list">
           {visibleReleases.map((rel) => {
@@ -310,18 +327,22 @@ export function Changelog({ currentVersion, focusVersion }: ChangelogProps) {
                   <div className="cl-card-title-row">
                     <span className="cl-version-tag">v{rel.version}</span>
                     {rel.channel === "beta" ? (
-                      <span className="cl-badge cl-badge-beta">Beta</span>
+                      <span className="cl-badge cl-badge-beta">{t("changelog.channel.beta")}</span>
                     ) : (
-                      <span className="cl-badge cl-badge-stable">Stable</span>
+                      <span className="cl-badge cl-badge-stable">{t("changelog.channel.stable")}</span>
                     )}
                     {isLatestStable && (
-                      <span className="cl-badge cl-badge-latest">Latest</span>
+                      <span className="cl-badge cl-badge-latest">{t("changelog.badge.latest")}</span>
                     )}
                     {isCurrent && (
-                      <span className="cl-badge cl-badge-current">Installed</span>
+                      <span className="cl-badge cl-badge-current">{t("changelog.badge.installed")}</span>
                     )}
                   </div>
-                  {rel.date && <time className="cl-date">{rel.date}</time>}
+                  {rel.date && (
+                    <time className="cl-date" dateTime={rel.date}>
+                      {formatReleaseDate(rel.date)}
+                    </time>
+                  )}
                 </div>
 
                 {rel.summary && (

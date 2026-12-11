@@ -418,7 +418,7 @@ pub fn ensure_version_for(
             let check = matched.and_then(|r| Some((r.size?, r.sha256.clone()?)));
             (Some(tag.to_owned()), spec.asset_download_url(tag, asset), check)
         } else {
-            status(&format!("Checking for {} updates...", spec.display_name));
+            status(&tr!("native.emulator.checkingUpdates", runtime = spec.display_name));
             match fetch_site_latest(runtime) {
                 Some(latest) => {
                     if dest.is_file() && installed_tag.as_deref() == Some(latest.tag.as_str()) {
@@ -440,17 +440,14 @@ pub fn ensure_version_for(
                         );
                         return Ok(dest);
                     }
-                    return Err(format!(
-                        "could not reach viper-mods.com for {}",
-                        spec.display_name
-                    ));
+                    return Err(tr!("native.emulator.unreachable", runtime = spec.display_name));
                 }
             }
         };
 
     match &target_tag {
-        Some(tag) => status(&format!("Downloading {} {tag}...", spec.display_name)),
-        None => status(&format!("Downloading {}...", spec.display_name)),
+        Some(tag) => status(&tr!("native.emulator.downloadingTag", runtime = spec.display_name, tag = tag)),
+        None => status(&tr!("native.emulator.downloading", runtime = spec.display_name)),
     }
     println!("downloading {} from {download_url}", spec.display_name);
     let download_result = match &check {
@@ -467,16 +464,14 @@ pub fn ensure_version_for(
                 );
                 return Ok(dest);
             }
-            return Err(format!("could not download {}: {e}", spec.display_name));
+            return Err(tr!("native.emulator.downloadFailed", runtime = spec.display_name, error = e));
         }
     };
 
     match spec.asset {
         AssetFormat::SingleExe { .. } => {
             if bytes.len() < 4096 || &bytes[..2] != b"MZ" {
-                return Err(format!(
-                    "{download_url}: downloaded file is not a valid Windows executable"
-                ));
+                return Err(tr!("native.emulator.notExecutable", url = download_url));
             }
             if let Err(e) = viper_patch::fetch::write_atomic(&dest, &bytes) {
                 if dest.is_file() {
@@ -505,11 +500,7 @@ pub fn ensure_version_for(
             extract_runtime_zip(&bytes, &dir, preserve_files)?;
             let exe_len = std::fs::metadata(&dest)
                 .map_err(|_| {
-                    format!(
-                        "{} archive did not contain {}",
-                        spec.display_name,
-                        dest.display()
-                    )
+                    tr!("native.emulator.archiveMissingExe", runtime = spec.display_name, path = dest.display())
                 })?
                 .len();
             match &target_tag {
@@ -533,14 +524,14 @@ fn extract_runtime_zip(
 ) -> Result<(), String> {
     let cursor = std::io::Cursor::new(bytes);
     let mut archive = zip::ZipArchive::new(cursor)
-        .map_err(|e| format!("invalid runtime zip archive: {e}"))?;
+        .map_err(|e| tr!("native.emulator.invalidZip", error = e))?;
     std::fs::create_dir_all(dest_dir)
-        .map_err(|e| format!("cannot create {}: {e}", dest_dir.display()))?;
+        .map_err(|e| tr!("native.emulator.cannotCreate", path = dest_dir.display(), error = e))?;
 
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
-            .map_err(|e| format!("cannot read zip entry {i}: {e}"))?;
+            .map_err(|e| tr!("native.emulator.cannotReadZipEntry", index = i, error = e))?;
         let Some(rel) = entry.enclosed_name().map(PathBuf::from) else {
             continue;
         };
@@ -558,12 +549,12 @@ fn extract_runtime_zip(
         }
         if let Some(parent) = out_path.parent() {
             std::fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+                .map_err(|e| tr!("native.emulator.cannotCreate", path = parent.display(), error = e))?;
         }
         let mut data = Vec::with_capacity(entry.size() as usize);
         entry
             .read_to_end(&mut data)
-            .map_err(|e| format!("cannot extract {}: {e}", rel.display()))?;
+            .map_err(|e| tr!("native.emulator.cannotExtract", path = rel.display(), error = e))?;
         viper_patch::fetch::write_atomic(&out_path, &data)?;
     }
     Ok(())

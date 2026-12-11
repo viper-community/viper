@@ -14,6 +14,8 @@ import { DEMO_STATE, type LauncherState, type StoreModItem } from "./App";
 const SITE = (import.meta.env.VITE_VIPER_SITE as string | undefined) || "https://viper-mods.com";
 const TOKEN_KEY = "viper.devToken";
 const INSTALLED_KEY = "viper.previewInstalled";
+const LANGUAGE_KEY = "viper.language";
+const GAME_LANGUAGE_KEY = "viper.gameLanguage";
 
 const store = {
   get(k: string): string | null {
@@ -52,6 +54,9 @@ let state: LauncherState = {
   storeMods: [],
   installedMods: [],
   devSignedIn: Boolean(store.get(TOKEN_KEY)),
+  language: store.get(LANGUAGE_KEY) || "auto",
+  gameLanguage: store.get(GAME_LANGUAGE_KEY) || "off",
+  detectedLanguage: undefined,
   devAccount: null,
   devError: null,
   devLoading: false,
@@ -138,6 +143,14 @@ function pickFile(target: string) {
 
 async function handle(msg: Record<string, any>) {
   switch (msg.type) {
+    case "set_game_language":
+      store.set(GAME_LANGUAGE_KEY, msg.code === "off" ? null : String(msg.code));
+      push({ gameLanguage: String(msg.code || "off") });
+      return;
+    case "set_language":
+      store.set(LANGUAGE_KEY, msg.code === "auto" ? null : String(msg.code));
+      push({ language: String(msg.code || "auto") });
+      return;
     case "ready":
       push({});
       refreshStore();

@@ -189,15 +189,11 @@ pub fn preflight(
     }
     let chosen = if gpu_pref_set { best } else { adapters.first() };
     if let Some(a) = chosen {
-        notes.push(format!("Graphics: {} ({} GB)", a.name, (a.dedicated_mb + 512) / 1024));
+        notes.push(tr!("native.system.graphics", gpu = a.name, gb = (a.dedicated_mb + 512) / 1024));
         if !gpu_pref_set {
             if let Some(b) = best {
                 if b.dedicated_mb > a.dedicated_mb {
-                    notes.push(format!(
-                        "Note: Windows is routing this app to {} instead of {}. \
-                         In Windows Settings -> System -> Display -> Graphics, set viper.exe to High Performance.",
-                        a.name, b.name
-                    ));
+                    notes.push(tr!("native.system.wrongGpu", used = a.name, best = b.name));
                 }
             }
         }
@@ -210,19 +206,13 @@ pub fn preflight(
                 )
             )
         {
-            notes.push(
-                "Tip: AMD GPU detected — try switching Runtime to ReVIctory (AMD), LARP (AMD), or Auto if you hit crashes."
-                    .into(),
-            );
+            notes.push(tr!("native.system.amdTip"));
         }
     }
     if let Some((free, limit)) = commit_gib() {
         println!("memory: {free} GiB of {limit} GiB commit free (the game needs about {NEEDED_COMMIT_GIB})");
         if free < NEEDED_COMMIT_GIB {
-            notes.push(format!(
-                "Low memory: {free} GB free, the game needs about {NEEDED_COMMIT_GIB} GB (RAM plus paging file). \
-                 Close other programs or enlarge the paging file."
-            ));
+            notes.push(tr!("native.system.lowMemory", free = free, needed = NEEDED_COMMIT_GIB));
         }
     }
     notes
@@ -275,11 +265,9 @@ pub fn controls() -> String {
         .count();
     println!("xbox-style controllers connected: {pads}");
     if pads > 0 {
-        "Controller connected.".into()
+        tr!("native.system.controllerConnected")
     } else {
-        "No Xbox controller: keyboard WASD/IJKL sticks, arrows D-pad, Enter = A, Esc = menu \
-         (PlayStation pads need DS4Windows or Steam Input)."
-            .into()
+        tr!("native.system.noController")
     }
 }
 
@@ -347,28 +335,21 @@ pub fn explain_stop(code: i32, since: SystemTime, log: &Path) -> String {
         crate::crash_hints::gpu_fault(&lower) || crate::crash_hints::gpu_fault(&runtime_log.to_ascii_lowercase())
     });
     let mut msg = if frame_generation_crash(&lower, &env) {
-        "The crash happened in frame generation. Turn frame generation off (and remove the MFG Unlocker / \
-         RTXMFG files from the game folder if you added them) and try again."
-            .to_string()
+        tr!("native.system.crashFrameGeneration")
     } else if let Some(fg) = &runtime_fg {
         crate::crash_hints::runtime_frame_generation_hint(fg)
     } else if lower.contains("device removed") || lower.contains("host gpu failure") {
-        "The game stopped: the graphics card refused one of the game's commands (\"device removed\").\n\
-         Make sure your graphics driver is up to date and that VIper is the newest version. If it keeps \
-         happening, the README's Troubleshoot Installation section has more."
-            .to_string()
+        tr!("native.system.crashDeviceRemoved")
     } else if lower.contains("1455") || lower.contains("paging file") {
-        "The game ran out of memory. Close other programs or enlarge the paging file (the game needs \
-         about 33 GB of RAM plus paging file)."
-            .to_string()
+        tr!("native.system.crashOutOfMemory")
     } else {
-        format!("The game stopped unexpectedly (code {:#x}).", code as u32)
+        tr!("native.system.crashUnknown", code = format!("{:#x}", code as u32))
     };
     if let Some((path, tail)) = &crash {
         let last: Vec<&str> = tail.lines().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
-        msg.push_str(&format!("\n\nCrash report ({}):\n{}", path.display(), last.join("\n")));
+        msg = tr!("native.system.withCrashReport", message = msg, path = path.display(), lines = last.join("\n"));
     }
-    msg.push_str(&format!("\n\nDetails: {}", log.display()));
+    msg = tr!("native.system.withDetails", message = msg, log = log.display());
     println!("{msg}");
     msg
 }

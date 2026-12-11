@@ -3,6 +3,7 @@ import viperLogo from "./assets/viper-logo.jpg";
 import { DownloadIcon, MyMods, type DevAccount } from "./MyMods";
 import { KeyBindings, isDefaultTrainer, parseKeysSection } from "./KeyBindings";
 import { Changelog } from "./Changelog";
+import { GAME_LANGUAGES, LANGUAGES, byCode, gameLanguageFor, getLanguage, resolveLanguage, setLanguage, t, tn, tx } from "./i18n";
 
 export type StepState = "todo" | "now" | "waiting" | "done" | "skipped" | "failed";
 export type TabId = "play" | "marketplace" | "installed" | "keybinds" | "changelog" | "mymods" | "create" | "upload";
@@ -189,6 +190,12 @@ export interface LauncherState {
   betaVisible: boolean;
   showConsole?: boolean;
   offlineMode?: boolean;
+  /** UI language picked in the settings: "auto" or a code (`i18n/languages.json`). */
+  language?: string;
+  /** The language Windows reports (resolved to a supported one). */
+  detectedLanguage?: string;
+  /** The game's own language: "off", "auto", "match" or a game code (`[viper] game_language`). */
+  gameLanguage?: string;
   performanceMode?: boolean;
   /** Marketplace favorites saved by the launcher (store mod ids). */
   favoriteMods?: string[];
@@ -779,21 +786,27 @@ const MOD_STATUS_ICON: Record<ModStatusKind, string> = {
  * installed copy's own flag (the marketplace works it out from the catalog version).
  */
 function installedModStatuses(m: InstalledModItem, hasUpdate = m.hasUpdate): ModStatus[] {
-  if (m.native) return [{ kind: "skipped", label: "Skipped", title: "Not a VIper mod: left out of the game" }];
+  if (m.native) return [{ kind: "skipped", label: t("app.status.skipped"), title: t("app.status.skipped.title") }];
   const out: ModStatus[] = [];
   if (m.replacedBy) {
-    out.push({ kind: "replaced", label: "Replaced", title: `Replaced by ${m.replacedBy.name}` });
+    out.push({ kind: "replaced", label: t("app.status.replaced"), title: t("app.status.replaced.title", { mod: m.replacedBy.name }) });
   } else if (hasUpdate) {
-    const v = m.latestVersion ? ` v${m.latestVersion}` : "";
-    out.push({ kind: "update", label: "Update", title: `Update available${v}` });
+    out.push({
+      kind: "update",
+      label: t("app.status.update"),
+      title: m.latestVersion ? t("app.status.update.titleVersion", { version: m.latestVersion }) : t("app.status.update.title"),
+    });
   } else if (m.pinned) {
-    out.push({ kind: "pinned", label: `Pinned v${m.pinned}`, title: "Rolled back: gets no updates until unpinned" });
+    out.push({ kind: "pinned", label: t("app.status.pinned", { version: m.pinned }), title: t("app.status.pinned.title") });
   } else if (m.enabled) {
-    const v = m.storeVersion ? ` v${m.storeVersion}` : "";
-    out.push({ kind: "installed", label: "Installed", title: `Installed and enabled${v}` });
+    out.push({
+      kind: "installed",
+      label: t("app.status.installed"),
+      title: m.storeVersion ? t("app.status.installed.titleVersion", { version: m.storeVersion }) : t("app.status.installed.title"),
+    });
   }
-  if (!m.enabled) out.push({ kind: "disabled", label: "Disabled", title: "Installed but turned off: not loaded into the game" });
-  if (m.betaOptIn) out.push({ kind: "beta", label: "Beta", title: "Gets beta versions of this mod" });
+  if (!m.enabled) out.push({ kind: "disabled", label: t("app.status.disabled"), title: t("app.status.disabled.title") });
+  if (m.betaOptIn) out.push({ kind: "beta", label: t("app.status.beta"), title: t("app.status.beta.title") });
   return out;
 }
 
@@ -813,8 +826,9 @@ export function ModStatusPills({ statuses }: { statuses: ModStatus[] }) {
 }
 
 /** Shown on a DLL in the mods folder that isn't a VIper mod (see viper-patch `native`). */
-const NATIVE_NOTE =
-  "Not a VIper mod: left out of the game. LARP/LARPcity mods go in the LARP mods folder (Larp\\mods).";
+function nativeNote(): string {
+  return t("app.installed.nativeNote", { folder: "Larp\\mods" });
+}
 
 /** The public repo where mods are developed and pull requests go. */
 const GITHUB_REPO_URL = "https://github.com/viper-community/viper";
@@ -856,7 +870,7 @@ function GithubContributeButton({
   modName?: string;
 }) {
   const url = modGithubUrl(source);
-  const label = modName ? `Open the source of ${modName} on GitHub` : "Open the source on GitHub";
+  const label = modName ? t("app.github.openSourceOf", { mod: modName }) : t("app.github.openSource");
   return (
     <button
       type="button"
@@ -870,11 +884,11 @@ function GithubContributeButton({
     >
       <GithubIcon size={variant === "compact" ? 13 : 18} />
       {variant === "compact" ? (
-        <span>Source &amp; PRs</span>
+        <span>{t("app.github.sourceShort")}</span>
       ) : (
         <span className="github-contribute-text">
-          <strong>Source &amp; PRs on GitHub</strong>
-          <small>Read the code, report issues and send pull requests</small>
+          <strong>{t("app.github.sourceTitle")}</strong>
+          <small>{t("app.github.sourceHint")}</small>
         </span>
       )}
       {variant === "full" && <span className="github-contribute-arrow" aria-hidden="true">↗</span>}
@@ -897,7 +911,7 @@ function normalizeAuthor(author: AuthorInfo | string): { name: string; socials: 
   const socials = Object.entries(author.socials ?? {}).filter(
     ([, url]) => typeof url === "string" && url.trim().length > 0
   );
-  return { name: author.name || "Unknown", socials };
+  return { name: author.name || t("app.common.unknown"), socials };
 }
 
 export function isOfficialViperMod(mod: Pick<StoreModItem, "author">): boolean {
@@ -913,7 +927,7 @@ function formatSocialLabel(key: string): string {
     twitter: "X",
     youtube: "YouTube",
     twitch: "Twitch",
-    website: "Website",
+    website: t("app.social.website"),
   };
   return map[key.toLowerCase()] ?? key;
 }
@@ -1140,7 +1154,7 @@ function injectViperModApi(html: string, modName: string): string {
 function StepIcon({ state }: { state: StepState }) {
   if (state === "done") {
     return (
-      <span className="step-icon done" aria-label="Done">
+      <span className="step-icon done" aria-label={t("app.step.done")}>
         <svg viewBox="0 0 16 16" width="12" height="12" fill="none">
           <path d="M3.2 8.4L6.4 11.6L12.8 4.8" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" />
         </svg>
@@ -1149,21 +1163,21 @@ function StepIcon({ state }: { state: StepState }) {
   }
   if (state === "now") {
     return (
-      <span className="step-icon now" aria-label="In progress">
+      <span className="step-icon now" aria-label={t("app.step.now")}>
         <span className="pulse-dot" />
       </span>
     );
   }
   if (state === "waiting") {
     return (
-      <span className="step-icon waiting" aria-label="Action needed">
+      <span className="step-icon waiting" aria-label={t("app.step.waiting")}>
         <span className="waiting-dot" />
       </span>
     );
   }
   if (state === "failed") {
     return (
-      <span className="step-icon failed" aria-label="Failed">
+      <span className="step-icon failed" aria-label={t("app.step.failed")}>
         <svg viewBox="0 0 16 16" width="11" height="11" fill="none">
           <path d="M4 4L12 12M12 4L4 12" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" />
         </svg>
@@ -1172,12 +1186,12 @@ function StepIcon({ state }: { state: StepState }) {
   }
   if (state === "skipped") {
     return (
-      <span className="step-icon skipped" aria-label="Skipped">
+      <span className="step-icon skipped" aria-label={t("app.step.skipped")}>
         <span className="skip-dash" />
       </span>
     );
   }
-  return <span className="step-icon todo" aria-label="Pending" />;
+  return <span className="step-icon todo" aria-label={t("app.step.todo")} />;
 }
 
 function baseFileName(filePath: string): string {
@@ -1206,18 +1220,22 @@ export function normalizeDiscordUsername(raw: string): string {
 /// Why a Discord username is not acceptable, or null when it is. Mirrors the server check.
 export function discordUsernameError(raw: string): string | null {
   const v = normalizeDiscordUsername(raw);
-  if (!v) return "Discord username is required.";
+  if (!v) return t("app.upload.discord.required");
   if (/^(?!.*\.\.)[a-z0-9_.]{2,32}$/.test(v) || /^[^@#:`]{2,32}#\d{4}$/.test(v)) return null;
-  return "Use your Discord username: 2-32 lowercase letters, digits, _ or . (or a legacy name#1234).";
+  return t("app.upload.discord.invalid");
 }
 
-export const GITHUB_SOURCE_HINT = "Public GitHub repo with the mod's source; players use it to send PRs";
+/** The hint under a mod's GitHub source field, in the current language. */
+export function githubSourceHint(): string {
+  return t("app.upload.source.hint");
+}
+
 
 /// Why a mod's GitHub source link is not acceptable, or null when it is. Mirrors the server check:
 /// https only, host exactly github.com, at least an owner and a repo.
 export function githubSourceError(raw: string): string | null {
   const s = raw.trim();
-  if (!s) return "A GitHub source link is required.";
+  if (!s) return t("app.upload.source.required");
   let u: URL | null = null;
   try {
     u = new URL(s);
@@ -1225,11 +1243,11 @@ export function githubSourceError(raw: string): string | null {
     u = null;
   }
   if (!u || s.length > 300 || /\s/.test(s) || !/^https:\/\/github\.com\//i.test(s) || u.host !== "github.com" || u.username || u.password) {
-    return "Use an https://github.com/owner/repo link.";
+    return t("app.upload.source.invalid", { example: "https://github.com/owner/repo" });
   }
   const [owner, repo] = u.pathname.split("/").filter(Boolean);
   if (!owner || !repo || !/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(owner) || !/^[A-Za-z0-9._-]{1,100}$/.test(repo) || repo === "." || repo === "..") {
-    return "Include the owner and the repo: https://github.com/owner/repo.";
+    return t("app.upload.source.needsRepo", { example: "https://github.com/owner/repo" });
   }
   return null;
 }
@@ -1311,17 +1329,17 @@ export function FilePickerField({
           <span className="file-picker-name">
             {value ? baseFileName(value) : emptyLabel}
           </span>
-          <span className="file-picker-sub">{value ? "Click to replace" : hint}</span>
+          <span className="file-picker-sub">{value ? t("app.filePicker.replace") : hint}</span>
         </div>
         <div className="file-picker-actions" onClick={(e) => e.stopPropagation()}>
           <button type="button" className="btn-ghost btn-xs" onClick={triggerPick}>
-            {value ? "Change" : "Browse"}
+            {value ? t("app.filePicker.change") : t("app.filePicker.browse")}
           </button>
           {value && (
             <button
               type="button"
               className="file-picker-clear"
-              aria-label={`Clear ${label}`}
+              aria-label={t("app.filePicker.clear", { field: label })}
               onClick={() => onChange("")}
             >
               ×
@@ -1333,9 +1351,77 @@ export function FilePickerField({
   );
 }
 
+/** The settings' language picker: Auto (the detected language) or one in its own name. */
+function LanguagePicker({ choice, detected, onChange }: { choice: string; detected?: string; onChange: (code: string) => void }) {
+  const auto = byCode(resolveLanguage("auto", detected));
+  const picked = byCode(resolveLanguage(choice, detected));
+  return (
+    <label className="language-picker" title={t("core.language.title")}>
+      <span className="language-picker-label">{t("core.language.label")}</span>
+      <select value={choice === "auto" || !byCode(choice) ? "auto" : byCode(choice)!.code} onChange={(e) => onChange(e.target.value)}>
+        <option value="auto">{t("core.language.auto", { language: auto?.native ?? "English" })}</option>
+        {LANGUAGES.map((l) => (
+          <option key={l.code} value={l.code} lang={l.code} dir={l.rtl ? "rtl" : "ltr"}>
+            {l.native}
+            {l.inGame ? "" : ` (${t("core.language.inGameEnglish")})`}
+          </option>
+        ))}
+      </select>
+      {picked && !picked.inGame && (
+        <span className="language-picker-note">{t("core.language.inGameNote", { language: picked.native })}</span>
+      )}
+    </label>
+  );
+}
+
+/** The game's own language (`[viper] game_language`): Off, Auto, Match VIper language, or one of the game's. */
+function GameLanguagePicker({
+  choice,
+  detected,
+  viperLanguage,
+  onChange,
+}: {
+  choice: string;
+  detected?: string;
+  viperLanguage: string;
+  onChange: (code: string) => void;
+}) {
+  const detectedCode = resolveLanguage("auto", detected);
+  const autoGame = gameLanguageFor(detectedCode);
+  const matchGame = gameLanguageFor(viperLanguage);
+  const known = ["off", "auto", "match", ...GAME_LANGUAGES.map((g) => g.code)];
+  const value = known.includes(choice) ? choice : "off";
+  return (
+    <label className="language-picker" title={t("core.gameLanguage.title")}>
+      <span className="language-picker-label">{t("core.gameLanguage.label")}</span>
+      <select value={value} onChange={(e) => onChange(e.target.value)}>
+        <option value="off">{t("core.gameLanguage.off")}</option>
+        <option value="auto">
+          {autoGame
+            ? t("core.gameLanguage.auto", { language: autoGame.native })
+            : t("core.gameLanguage.autoNone", { language: byCode(detectedCode)?.native ?? detectedCode })}
+        </option>
+        {(matchGame || value === "match") && (
+          <option value="match">
+            {t("core.gameLanguage.match", { language: (matchGame ?? gameLanguageFor("en"))!.native })}
+          </option>
+        )}
+        {GAME_LANGUAGES.map((g) => (
+          <option key={g.code} value={g.code} lang={g.code}>
+            {g.native}
+          </option>
+        ))}
+      </select>
+      {value !== "off" && <span className="language-picker-note">{t("core.gameLanguage.note")}</span>}
+    </label>
+  );
+}
+
 export default function App() {
   const isNative = typeof window !== "undefined" && Boolean(window.ipc);
   const [state, setState] = useState<LauncherState>(() => window.__VIPER_STATE__ ?? DEMO_STATE);
+  // The language for this render (the catalogs are read through `t` below).
+  setLanguage(resolveLanguage(state.language, state.detectedLanguage));
   const [tab, setTab] = useState<TabId>("play");
   const [changelogFocus, setChangelogFocus] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(true);
@@ -1586,7 +1672,7 @@ export default function App() {
         choosing: false,
         waitingForGame: true,
         progress: 20,
-        status: "Game executable not found in this folder. Choose your game .exe file to continue.",
+        status: t("app.demo.status.exeNotFound"),
         steps: s.steps.map((st, i) => ({
           ...st,
           state: i === 0 ? "done" : i === 1 ? "waiting" : "todo",
@@ -1602,8 +1688,8 @@ export default function App() {
       setState((s) => ({
         ...s,
         choosing: false,
-        status: "Quick Play: launching without shader preload...",
-        toast: "Quick Play (skipping shader preload)",
+        status: t("app.demo.status.quickPlay"),
+        toast: t("app.toast.quickPlay"),
       }));
     }
   };
@@ -1614,7 +1700,7 @@ export default function App() {
     } else {
       setState((s) => ({
         ...s,
-        toast: "Shader cache cleared (saves and settings kept).",
+        toast: t("app.toast.shadersCleared"),
       }));
     }
   };
@@ -1625,7 +1711,7 @@ export default function App() {
     } else {
       setState((s) => ({
         ...s,
-        toast: "Shader Baker opened in a console window.",
+        toast: t("app.toast.shaderBakerOpened"),
       }));
     }
   };
@@ -1639,11 +1725,11 @@ export default function App() {
         gameDir: "C:\\Games\\GTA6",
         waitingForGame: false,
         progress: s.waitingForGame ? 100 : s.progress,
-        status: s.waitingForGame ? "Starting the game..." : "Ready: game_scarlett_master.exe",
+        status: s.waitingForGame ? t("app.demo.status.starting") : t("app.demo.status.ready", { exe: "game_scarlett_master.exe" }),
         steps: s.waitingForGame
           ? s.steps.map((st, i) => ({ ...st, state: i < 5 ? "done" : "now" }))
           : s.steps,
-        toast: "Selected game: game_scarlett_master.exe",
+        toast: t("app.toast.gameSelected", { exe: "game_scarlett_master.exe" }),
       }));
     }
   };
@@ -1663,7 +1749,7 @@ export default function App() {
         ...s,
         choosing: false,
         progress: 25,
-        status: `Downloading VIper v${s.updateAvailable?.version ?? ""}...`,
+        status: t("app.demo.status.downloading", { version: s.updateAvailable?.version ?? "" }),
         steps: s.steps.map((st, i) => ({ ...st, state: i === 0 ? "now" : "todo" })),
       }));
     }
@@ -1678,7 +1764,9 @@ export default function App() {
         ...s,
         choosing: false,
         progress: 25,
-        status: `Updating VIper to v${s.updateAvailable?.version ?? "latest"} (without launching game)...`,
+        status: s.updateAvailable?.version
+          ? t("app.demo.status.updatingOnly", { version: s.updateAvailable.version })
+          : t("app.demo.status.updatingOnlyLatest"),
         steps: s.steps.map((st, i) => ({ ...st, state: i === 0 ? "now" : "todo" })),
       }));
     }
@@ -1692,7 +1780,7 @@ export default function App() {
         ...s,
         choosing: false,
         progress: 100,
-        status: "Starting without mods...",
+        status: t("app.demo.status.noMods"),
         steps: s.steps.map((st, i) => ({
           ...st,
           state: i === 2 ? "skipped" : i < 4 ? "done" : "now",
@@ -1717,6 +1805,16 @@ export default function App() {
     }
   };
 
+  const handleSetLanguage = (code: string) => {
+    setState((s) => ({ ...s, language: code }));
+    send({ type: "set_language", code });
+  };
+
+  const handleSetGameLanguage = (code: string) => {
+    setState((s) => ({ ...s, gameLanguage: code }));
+    send({ type: "set_game_language", code });
+  };
+
   const handleToggleOffline = () => {
     const next = !Boolean(state.offlineMode);
     setState((s) => ({ ...s, offlineMode: next }));
@@ -1731,9 +1829,7 @@ export default function App() {
       ...s,
       performanceMode: next,
       hasSettingsBackup: next ? true : s.hasSettingsBackup,
-      toast: next
-        ? "Performance Mode ON (Series S 720p · 30 FPS · lighter preload)"
-        : "Performance Mode OFF",
+      toast: next ? t("app.toast.performanceOn") : t("app.toast.performanceOff"),
     }));
     if (isNative) {
       send({ type: "toggle_performance", enabled: next });
@@ -1744,7 +1840,7 @@ export default function App() {
     setState((s) => ({
       ...s,
       preloadJobs: jobs,
-      toast: jobs === 0 ? "Shader preload workers: Auto" : `Shader preload workers capped to ${jobs}`,
+      toast: jobs === 0 ? t("app.toast.preloadAuto") : tn("app.toast.preloadCapped", jobs),
     }));
     if (isNative) {
       send({ type: "set_preload_jobs", jobs });
@@ -1757,7 +1853,7 @@ export default function App() {
       performanceMode: false,
       preloadJobs: 0,
       hasSettingsBackup: false,
-      toast: "Restored previous VIctory settings & reset Performance Mode.",
+      toast: t("app.toast.settingsRestored"),
     }));
     if (isNative) {
       send({ type: "restore_settings" });
@@ -1778,8 +1874,8 @@ export default function App() {
       customLaunchArgs: customArgsDraft,
       toast:
         !customEnvDraft.trim() && !customArgsDraft.trim()
-          ? "Cleared custom runtime settings."
-          : "Saved custom runtime settings.",
+          ? t("app.toast.customRuntimeCleared")
+          : t("app.toast.customRuntimeSaved"),
     }));
     if (isNative) {
       send({
@@ -1797,7 +1893,7 @@ export default function App() {
       ...s,
       customEnvVars: "",
       customLaunchArgs: "",
-      toast: "Cleared custom runtime settings.",
+      toast: t("app.toast.customRuntimeCleared"),
     }));
     if (isNative) {
       send({ type: "set_custom_runtime", env_vars: "", launch_args: "" });
@@ -1812,9 +1908,7 @@ export default function App() {
     setState((s) => ({
       ...s,
       shareSaves: next,
-      toast: next
-        ? "Shared saves ON — all runtimes use one save folder."
-        : "Shared saves OFF — each runtime uses its own save folder.",
+      toast: next ? t("app.toast.shareSavesOn") : t("app.toast.shareSavesOff"),
     }));
     if (isNative) {
       send({ type: "set_share_saves", enabled: next });
@@ -1827,7 +1921,7 @@ export default function App() {
     } else {
       setState((s) => ({
         ...s,
-        toast: `Active save folder: ${s.activeSavesPath ?? "Unknown"}`,
+        toast: t("app.toast.activeSaveFolder", { path: s.activeSavesPath ?? t("app.common.unknown") }),
       }));
     }
   };
@@ -1836,7 +1930,7 @@ export default function App() {
     if (isNative) {
       send({ type: "scan_saves" });
     }
-    setState((s) => ({ ...s, toast: "Scanned save folders." }));
+    setState((s) => ({ ...s, toast: t("app.toast.savesScanned") }));
   };
 
   const handleImportSaves = (sourcePath: string) => {
@@ -1845,7 +1939,7 @@ export default function App() {
     } else {
       setState((s) => ({
         ...s,
-        toast: `Demo mode: would import saves from ${sourcePath}`,
+        toast: t("app.toast.demoImportSaves", { path: sourcePath }),
       }));
     }
   };
@@ -1856,7 +1950,7 @@ export default function App() {
     } else {
       setState((s) => ({
         ...s,
-        toast: "Demo mode: folder picker is available in the native launcher.",
+        toast: t("app.toast.demoFolderPicker"),
       }));
     }
   };
@@ -1868,7 +1962,7 @@ export default function App() {
   };
 
   const formatSaveTime = (epoch: number) => {
-    if (!epoch) return "No files";
+    if (!epoch) return t("app.saves.noFiles");
     try {
       return new Date(epoch * 1000).toLocaleString();
     } catch {
@@ -1883,7 +1977,7 @@ export default function App() {
           {
             id: "darner",
             name: "Darner",
-            description: "Best for NVIDIA RTX GPUs (supersedes VIctory-NVIDIA)",
+            description: t("app.runtime.desc.darner"),
             legacy: false,
             installedVersion: null,
             releases: [],
@@ -1892,7 +1986,7 @@ export default function App() {
           {
             id: "larp",
             name: "LARP",
-            description: "Community enhanced fork with DLSS, FSR, DualSense & F10 menu",
+            description: t("app.runtime.desc.larp"),
             legacy: false,
             installedVersion: null,
             releases: [],
@@ -1901,7 +1995,7 @@ export default function App() {
           {
             id: "larp-amd",
             name: "LARP (AMD)",
-            description: "AMD Radeon fork with RX 6000/9000 crash fixes, FSR & XeSS FG",
+            description: t("app.runtime.desc.larpAmd"),
             legacy: false,
             installedVersion: null,
             releases: [],
@@ -1910,7 +2004,7 @@ export default function App() {
           {
             id: "revictory",
             name: "ReVIctory (AMD)",
-            description: "Best for AMD Radeon GPUs (native Wave64 & FSR)",
+            description: t("app.runtime.desc.revictory"),
             legacy: false,
             installedVersion: null,
             releases: [],
@@ -1919,7 +2013,7 @@ export default function App() {
           {
             id: "foxhound",
             name: "FoxHound",
-            description: "Alternative runtime with automatic profile.toml adaptation",
+            description: t("app.runtime.desc.foxhound"),
             legacy: false,
             installedVersion: null,
             releases: [],
@@ -1927,8 +2021,8 @@ export default function App() {
           },
           {
             id: "victory-nvidia",
-            name: "VIctory-NVIDIA (Legacy)",
-            description: "Legacy NVIDIA runtime (superseded by Darner)",
+            name: t("app.runtime.victoryNvidiaLegacy", { name: "VIctory-NVIDIA" }),
+            description: t("app.runtime.desc.victoryNvidia"),
             legacy: true,
             installedVersion: state.defaultVictoryVersion ?? null,
             releases: state.victoryReleases ?? [],
@@ -1983,7 +2077,7 @@ export default function App() {
   const activeLatestTag =
     activeRuntimeReleases[0]?.tag ?? activeManagedRuntime?.installedVersion ?? null;
   const activeRuntimeTitle = isAutoRuntime
-    ? `Auto · ${recRuntimeInfo.name}`
+    ? t("app.runtime.autoTitle", { runtime: recRuntimeInfo.name })
     : activeManagedRuntime
       ? activeManagedRuntime.name
       : selectedCustomRuntime
@@ -1993,9 +2087,9 @@ export default function App() {
     ? pinnedRuntimeTag
     : selectedCustomRuntime
       ? selectedCustomRuntime.kind === "victory"
-        ? selectedCustomRuntime.version ?? "custom"
-        : "command"
-      : activeLatestTag ?? "latest";
+        ? selectedCustomRuntime.version ?? t("app.runtime.badge.custom")
+        : t("app.runtime.badge.command")
+      : activeLatestTag ?? t("app.runtime.badge.latest");
   const activeRuntimeTone = isAutoRuntime
     ? "auto"
     : activeManagedId ?? "custom";
@@ -2034,7 +2128,7 @@ export default function App() {
         ...s,
         runtimes: [...s.runtimes, { id, name, kind, value }],
         selectedRuntime: id,
-        toast: `Added ${name}`,
+        toast: t("app.toast.runtimeAdded", { name }),
       }));
     }
     setAddModal(null);
@@ -2048,7 +2142,7 @@ export default function App() {
         ...s,
         runtimes: s.runtimes.filter((r) => r.id !== rt.id),
         selectedRuntime: s.selectedRuntime === rt.id ? null : s.selectedRuntime,
-        toast: `Removed ${rt.name}`,
+        toast: t("app.toast.removed", { name: rt.name }),
       }));
     }
   };
@@ -2064,7 +2158,7 @@ export default function App() {
       setState((s) => ({
         ...s,
         storeMods: s.storeMods.map((m) => (m.id === id ? { ...m, installed: m.version } : m)),
-        toast: `Installed ${id}`,
+        toast: t("app.toast.installed", { name: id }),
       }));
     }
   };
@@ -2080,7 +2174,7 @@ export default function App() {
       setState((s) => ({
         ...s,
         storeMods: s.storeMods.map((m) => (m.id === id ? { ...m, installed: null } : m)),
-        toast: `Removed ${id}`,
+        toast: t("app.toast.removed", { name: id }),
       }));
     }
   };
@@ -2122,7 +2216,7 @@ export default function App() {
           storeMods: s.storeMods.map((m) =>
             m.id === id ? { ...m, installed: null } : m.id === next.id ? { ...m, installed: m.version } : m
           ),
-          toast: `Replaced ${old.displayName} with ${next.name} v${next.version}`,
+          toast: t("app.toast.replaced", { old: old.displayName, mod: next.name, version: next.version }),
         };
       });
     }
@@ -2158,7 +2252,7 @@ export default function App() {
   /** Puts back a kept build of `file` (checked against its SHA-256) and pins it. */
   const handleRollback = (file: string, sha256: string) => {
     if (isNative) send({ type: "mod_rollback", file, sha256 });
-    else setState((s) => ({ ...s, toast: "Rollback works in the launcher (preview: nothing is written)" }));
+    else setState((s) => ({ ...s, toast: t("app.toast.demoRollback") }));
   };
 
   const handleUnpin = (file: string) => {
@@ -2196,7 +2290,7 @@ export default function App() {
           storeMods: s.storeMods.map((sm) =>
             target && sm.file === target.file ? { ...sm, installed: null } : sm
           ),
-          toast: `Uninstalled ${target?.displayName ?? name}`,
+          toast: t("app.toast.uninstalled", { name: target?.displayName ?? name }),
         };
       });
     }
@@ -2208,13 +2302,13 @@ export default function App() {
   const sugDiscordError = discordUsernameError(sugDiscordUser);
   const sugSourceError = githubSourceError(sugSource);
   const sugMissing: string[] = [
-    !sugName.trim() && "mod name",
-    !sugDesc.trim() && "description",
-    !sugAuthor.trim() && "author name",
-    sugDiscordError && "Discord username",
-    sugSourceError && "GitHub source",
-    !sugDll.trim() && "release DLL",
-    sugThumbRequired && !sugThumb.trim() && "thumbnail image",
+    !sugName.trim() && t("app.upload.missing.name"),
+    !sugDesc.trim() && t("app.upload.missing.description"),
+    !sugAuthor.trim() && t("app.upload.missing.author"),
+    sugDiscordError && t("app.upload.missing.discord"),
+    sugSourceError && t("app.upload.missing.source"),
+    !sugDll.trim() && t("app.upload.missing.dll"),
+    sugThumbRequired && !sugThumb.trim() && t("app.upload.missing.thumbnail"),
   ].filter((x): x is string => Boolean(x));
 
   const handleSubmitSuggestion = () => {
@@ -2238,9 +2332,9 @@ export default function App() {
     } else {
       setState((s) => ({
         ...s,
-        suggestionResult: `Submitted "${sugName.trim()}" under Suggestion tag (hidden until approved by moderators).`,
+        suggestionResult: t("app.upload.demoSubmitted", { mod: sugName.trim() }),
         suggestionError: null,
-        toast: `Submitted "${sugName.trim()}" as a Suggestion`,
+        toast: t("app.toast.demoSubmitted", { mod: sugName.trim() }),
       }));
     }
   };
@@ -2254,7 +2348,7 @@ export default function App() {
         installedMods: s.installedMods.map((m) => (m.name === name ? { ...m, configText } : m)),
       }));
     }
-    setSavedNotice("Saved to mods/" + name + ".toml");
+    setSavedNotice(t("app.settings.savedTo", { file: `mods/${name}.toml` }));
     setTimeout(() => setSavedNotice(null), 2500);
   };
 
@@ -2306,7 +2400,10 @@ export default function App() {
         installedMods: s.installedMods.map((m) =>
           m.name === name ? { ...m, configText: updateKeyInToml(m.configText || "", action, binding) } : m
         ),
-        toast: binding === "none" ? `Unbound ${name} (${action})` : `Bound ${name} (${action}) to ${binding}`,
+        toast:
+          binding === "none"
+            ? t("app.toast.keyUnbound", { mod: name, action })
+            : t("app.toast.keyBound", { mod: name, action, key: binding }),
       }));
     }
   };
@@ -2347,7 +2444,7 @@ export default function App() {
           used.add(free.toLowerCase());
           return { ...m, configText: updateKeyInToml(m.configText || "", "menu", free) };
         });
-        return { ...s, installedMods: updated, toast: "Auto-assigned free F5–F12 keys." };
+        return { ...s, installedMods: updated, toast: t("app.toast.autoAssigned", { keys: "F5–F12" }) };
       });
     }
   };
@@ -2527,20 +2624,20 @@ export default function App() {
                   <button
                     type="button"
                     className="version-pill version-pill-btn"
-                    title="View Changelog"
+                    title={t("app.drawer.viewChangelog")}
                     onClick={() => handleOpenTab("changelog")}
                   >
                     v{state.version}
                   </button>
                 </div>
-                <span className="subtitle">Mod Loader</span>
+                <span className="subtitle">{t("app.drawer.subtitle")}</span>
               </div>
             )}
           </div>
           <button
             type="button"
             className="drawer-toggle"
-            title={drawerOpen ? "Collapse drawer" : "Expand drawer"}
+            title={drawerOpen ? t("app.drawer.collapse") : t("app.drawer.expand")}
             onClick={() => setDrawerOpen((o) => !o)}
           >
             <svg viewBox="0 0 16 16" width="15" height="15" fill="none">
@@ -2557,12 +2654,12 @@ export default function App() {
 
         {drawerOpen ? (
           <div className="mods-banner-link">
-            <span className="mods-banner-eyebrow">JOIN COMMUNITY</span>
+            <span className="mods-banner-eyebrow">{t("app.drawer.joinCommunity")}</span>
             <button
               type="button"
               className="mods-banner-row"
               onClick={() => send({ type: "open_url", url: SITE_URL })}
-              title="Open https://viper-mods.com"
+              title={t("app.drawer.openSite", { url: SITE_URL })}
             >
               <span className="mods-banner-url">
                 <span>viper-mods.com</span>
@@ -2602,7 +2699,7 @@ export default function App() {
             type="button"
             className="mods-banner-link compact"
             onClick={() => send({ type: "open_url", url: SITE_URL })}
-            title="Open https://viper-mods.com"
+            title={t("app.drawer.openSite", { url: SITE_URL })}
           >
             <svg viewBox="0 0 16 16" width="18" height="18" fill="none" aria-hidden="true">
               <path
@@ -2624,8 +2721,8 @@ export default function App() {
             onClick={handleUpdateOnly}
             title={
               updating
-                ? "Updating VIper..."
-                : `Update VIper to v${state.updateAvailable?.version ?? ""}`
+                ? t("app.update.updatingViper")
+                : t("app.update.updateViperTo", { version: state.updateAvailable?.version ?? "" })
             }
           >
             {updating ? (
@@ -2644,8 +2741,8 @@ export default function App() {
             {drawerOpen && (
               <span>
                 {updating
-                  ? "Updating..."
-                  : `Update to v${state.updateAvailable?.version ?? ""}`}
+                  ? t("app.update.updating")
+                  : t("app.update.updateTo", { version: state.updateAvailable?.version ?? "" })}
               </span>
             )}
           </button>
@@ -2657,7 +2754,7 @@ export default function App() {
             type="button"
             className={`drawer-gamedir-note ${drawerOpen ? "" : "compact"} ${highlightGameDir ? "highlight" : ""}`}
             onClick={handlePickGameExe}
-            title="Select your game .exe file"
+            title={t("app.gameDir.select")}
           >
             <svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
               <path
@@ -2669,8 +2766,8 @@ export default function App() {
             </svg>
             {drawerOpen && (
               <span className="drawer-gamedir-text">
-                <strong>Select game exe</strong>
-                <span>Pick your game .exe file</span>
+                <strong>{t("app.gameDir.title")}</strong>
+                <span>{t("app.gameDir.hint")}</span>
               </span>
             )}
           </button>
@@ -2685,7 +2782,7 @@ export default function App() {
             <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor">
               <path d="M4.2 2.8L13 8L4.2 13.2V2.8Z" />
             </svg>
-            {drawerOpen && <span>Launcher</span>}
+            {drawerOpen && <span>{t("app.nav.launcher")}</span>}
           </button>
 
           <button
@@ -2704,7 +2801,7 @@ export default function App() {
             </svg>
             {drawerOpen && (
               <>
-                <span className="nav-label">Mod Marketplace</span>
+                <span className="nav-label">{t("app.nav.marketplace")}</span>
                 {visibleStoreMods.length > 0 && (
                   <span className="nav-badge">{visibleStoreMods.length}</span>
                 )}
@@ -2734,7 +2831,7 @@ export default function App() {
             </svg>
             {drawerOpen && (
               <>
-                <span className="nav-label">Mod Settings</span>
+                <span className="nav-label">{t("app.nav.modSettings")}</span>
                 <span className="nav-badge">{state.installedMods.filter((m) => !m.native).length}</span>
               </>
             )}
@@ -2762,7 +2859,7 @@ export default function App() {
                 strokeLinecap="round"
               />
             </svg>
-            {drawerOpen && <span className="nav-label">Key Bindings</span>}
+            {drawerOpen && <span className="nav-label">{t("app.nav.keybinds")}</span>}
           </button>
 
           <button
@@ -2787,10 +2884,10 @@ export default function App() {
                 strokeLinecap="round"
               />
             </svg>
-            {drawerOpen && <span className="nav-label">Changelog</span>}
+            {drawerOpen && <span className="nav-label">{t("app.nav.changelog")}</span>}
           </button>
 
-          {drawerOpen && <div className="nav-section-label">Creators</div>}
+          {drawerOpen && <div className="nav-section-label">{t("app.nav.creators")}</div>}
 
           <button
             type="button"
@@ -2806,7 +2903,7 @@ export default function App() {
               />
               <path d="M8 7V10.5M6.5 9L8 10.5L9.5 9" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
-            {drawerOpen && <span className="nav-label">My Mods</span>}
+            {drawerOpen && <span className="nav-label">{t("app.nav.myMods")}</span>}
           </button>
 
           <button
@@ -2823,7 +2920,7 @@ export default function App() {
                 strokeLinejoin="round"
               />
             </svg>
-            {drawerOpen && <span className="nav-label">Create Mod</span>}
+            {drawerOpen && <span className="nav-label">{t("app.nav.createMod")}</span>}
           </button>
 
           <button
@@ -2840,7 +2937,7 @@ export default function App() {
                 strokeLinejoin="round"
               />
             </svg>
-            {drawerOpen && <span className="nav-label">Upload Mod</span>}
+            {drawerOpen && <span className="nav-label">{t("app.nav.uploadMod")}</span>}
           </button>
         </nav>
 
@@ -2848,22 +2945,24 @@ export default function App() {
           <div className="drawer-footer">
             <div className="victory-selector">
               <div className="victory-header">
-                <span className="victory-label">Runtime</span>
+                <span className="victory-label">{t("app.runtime.label")}</span>
                 <span className="victory-version">{activeRuntimeBadge}</span>
               </div>
               <button
                 type="button"
                 className={`runtime-trigger tone-${activeRuntimeTone}`}
                 onClick={() => setRuntimeModalOpen(true)}
-                title={runtimeRec?.reason ?? "Choose emulator runtime"}
+                title={runtimeRec?.reason ?? t("app.runtime.chooseTitle")}
               >
                 <span className={`runtime-trigger-dot tone-${activeRuntimeTone}`} aria-hidden="true" />
                 <span className="runtime-trigger-body">
                   <span className="runtime-trigger-name">{activeRuntimeTitle}</span>
                   <span className="runtime-trigger-sub">
                     {runtimeRec?.detectedGpu
-                      ? `${runtimeRec.detectedGpu}${runtimeRec.detectedVramGb ? ` · ${runtimeRec.detectedVramGb} GB` : ""}`
-                      : "Click to choose runtime"}
+                      ? runtimeRec.detectedVramGb
+                        ? t("app.runtime.gpuWithVram", { gpu: runtimeRec.detectedGpu, gb: runtimeRec.detectedVramGb })
+                        : runtimeRec.detectedGpu
+                      : t("app.runtime.clickToChoose")}
                   </span>
                 </span>
                 <svg
@@ -2898,13 +2997,13 @@ export default function App() {
                 <span className="toggle-track">
                   <span className="toggle-thumb" />
                 </span>
-                <span className="toggle-text" title="Receive pre-release builds and automatically share anonymized session/crash logs (24h retention, 256 KB max) to help fix bugs faster">Become Beta Tester</span>
+                <span className="toggle-text" title={t("app.drawer.beta.title")}>{t("app.drawer.beta")}</span>
               </label>
             )}
 
             <label
               className="beta-toggle"
-              title="Open a console window when launching VIctory and pause on exit or crash"
+              title={t("app.drawer.console.title")}
             >
               <input
                 type="checkbox"
@@ -2914,12 +3013,12 @@ export default function App() {
               <span className="toggle-track">
                 <span className="toggle-thumb" />
               </span>
-              <span className="toggle-text">Show Console</span>
+              <span className="toggle-text">{t("app.drawer.console")}</span>
             </label>
 
             <label
               className="beta-toggle"
-              title="Skip automatic VIper update checks on startup so you can launch immediately offline or while testing new mod DLLs"
+              title={t("app.drawer.offline.title")}
             >
               <input
                 type="checkbox"
@@ -2929,8 +3028,21 @@ export default function App() {
               <span className="toggle-track">
                 <span className="toggle-thumb" />
               </span>
-              <span className="toggle-text">Offline Mode</span>
+              <span className="toggle-text">{t("app.drawer.offline")}</span>
             </label>
+
+            <LanguagePicker
+              choice={state.language ?? "auto"}
+              detected={state.detectedLanguage}
+              onChange={handleSetLanguage}
+            />
+
+            <GameLanguagePicker
+              choice={state.gameLanguage ?? "off"}
+              detected={state.detectedLanguage}
+              viperLanguage={resolveLanguage(state.language, state.detectedLanguage)}
+              onChange={handleSetGameLanguage}
+            />
 
             {state.switchOffer && (state.choosing || state.failed) && (
               <button
@@ -2943,8 +3055,8 @@ export default function App() {
               </button>
             )}
 
-            <div className="drawer-credits" title="The runtime Play starts">
-              Runtime: <span className="credit-runtime">{activeRuntimeTitle}</span>
+            <div className="drawer-credits" title={t("app.drawer.credits.title")}>
+              {tx("app.drawer.credits", { runtime: <span className="credit-runtime">{activeRuntimeTitle}</span> })}
             </div>
           </div>
         )}
@@ -2957,24 +3069,22 @@ export default function App() {
             <div className="runtime-modal" onClick={(e) => e.stopPropagation()}>
               <div className="runtime-modal-head">
                 <div>
-                  <h3>Choose Runtime</h3>
-                  <p className="runtime-modal-sub">
-                    Select how VIper launches GTA VI, or let Auto match your GPU.
-                  </p>
+                  <h3>{t("app.runtime.modal.title")}</h3>
+                  <p className="runtime-modal-sub">{t("app.runtime.modal.sub")}</p>
                 </div>
                 <div className="runtime-modal-head-right">
                   {runtimeRec?.detectedGpu && (
                     <span className="runtime-gpu-pill" title={runtimeRec.reason}>
                       <span className="runtime-gpu-dot" />
                       {runtimeRec.detectedGpu}
-                      {runtimeRec.detectedVramGb ? ` · ${runtimeRec.detectedVramGb} GB` : ""}
+                      {runtimeRec.detectedVramGb ? ` · ${t("app.runtime.vram", { gb: runtimeRec.detectedVramGb })}` : ""}
                       {runtimeRec.isWineOrProton ? " · Proton" : ""}
                     </span>
                   )}
                   <button
                     type="button"
                     className="runtime-modal-close"
-                    aria-label="Close runtime picker"
+                    aria-label={t("app.runtime.modal.close")}
                     onClick={() => setRuntimeModalOpen(false)}
                   >
                     ×
@@ -3000,12 +3110,12 @@ export default function App() {
                 </div>
                 <div className="runtime-auto-copy">
                   <div className="runtime-card-title-row">
-                    <span className="runtime-card-title">Auto-Detect</span>
-                    <span className="runtime-pill pill-auto">Recommended</span>
-                    <span className="runtime-pill pill-muted">→ {recRuntimeInfo.name}</span>
+                    <span className="runtime-card-title">{t("app.runtime.auto")}</span>
+                    <span className="runtime-pill pill-auto">{t("app.runtime.recommended")}</span>
+                    <span className="runtime-pill pill-muted"><span className="dir-arrow">→</span> {recRuntimeInfo.name}</span>
                   </div>
                   <div className="runtime-card-desc">
-                    {runtimeRec?.reason ?? "Automatically chooses the best runtime for your graphics card."}
+                    {runtimeRec?.reason ?? t("app.runtime.auto.desc")}
                   </div>
                 </div>
                 <span className="runtime-check" aria-hidden="true">
@@ -3014,7 +3124,7 @@ export default function App() {
               </button>
 
               {/* Managed Runtimes Grid */}
-              <div className="runtime-section-label">Managed Runtimes</div>
+              <div className="runtime-section-label">{t("app.runtime.managed")}</div>
               <div className="runtime-grid">
                 {managedList.map((rt) => {
                   const selected = !isAutoRuntime && activeManagedId === rt.id;
@@ -3095,11 +3205,11 @@ export default function App() {
                               rt.id === "foxhound") && (
                               <span className="runtime-pill pill-amd">AMD</span>
                             )}
-                            {isRec && <span className="runtime-pill pill-rec">Best for GPU</span>}
+                            {isRec && <span className="runtime-pill pill-rec">{t("app.runtime.bestForGpu")}</span>}
                             {rt.experimental && (
-                              <span className="runtime-pill pill-exp">Experimental</span>
+                              <span className="runtime-pill pill-exp">{t("app.runtime.experimental")}</span>
                             )}
-                            {rt.legacy && <span className="runtime-pill pill-legacy">Legacy</span>}
+                            {rt.legacy && <span className="runtime-pill pill-legacy">{t("app.runtime.legacy")}</span>}
                             {rt.installedVersion ? (
                               <span className="runtime-pill pill-installed">
                                 {rt.installedVersion}
@@ -3123,7 +3233,7 @@ export default function App() {
               {activeManagedRuntime && activeRuntimeReleases.length > 0 && (
                 <div className="runtime-versions-block">
                   <div className="runtime-section-label">
-                    {activeManagedRuntime.name} Version
+                    {t("app.runtime.versionOf", { runtime: activeManagedRuntime.name })}
                   </div>
                   <div className="runtime-version-pills">
                     <button
@@ -3137,7 +3247,7 @@ export default function App() {
                         )
                       }
                     >
-                      Latest{activeLatestTag ? ` (${activeLatestTag})` : ""}
+                      {activeLatestTag ? t("app.runtime.latestTag", { tag: activeLatestTag }) : t("app.runtime.latest")}
                     </button>
                     {activeRuntimeReleases.slice(0, 12).map((rel) => {
                       const isPinned = pinnedRuntimeTag === rel.tag;
@@ -3147,7 +3257,7 @@ export default function App() {
                           key={rel.tag}
                           type="button"
                           className={`runtime-ver-pill ${isPinned ? "active" : ""}`}
-                          title={rel.publishedAt ? `Released ${rel.publishedAt}` : rel.tag}
+                          title={rel.publishedAt ? t("app.runtime.released", { date: rel.publishedAt }) : rel.tag}
                           onClick={() =>
                             handleRuntimeChange(
                               `${MANAGED_RUNTIME_PREFIX}${activeManagedRuntime.id}:${rel.tag}`,
@@ -3155,7 +3265,7 @@ export default function App() {
                           }
                         >
                           <span>{rel.tag}</span>
-                          {isInstalled && <span className="runtime-ver-dot" title="Installed" />}
+                          {isInstalled && <span className="runtime-ver-dot" title={t("app.status.installed")} />}
                         </button>
                       );
                     })}
@@ -3171,7 +3281,7 @@ export default function App() {
               {/* Custom Runtimes */}
               <div className="runtime-custom-section">
                 <div className="runtime-section-head">
-                  <span className="runtime-section-label">Custom &amp; Local Runtimes</span>
+                  <span className="runtime-section-label">{t("app.runtime.custom")}</span>
                   <div className="runtime-custom-actions">
                     <button
                       type="button"
@@ -3181,7 +3291,7 @@ export default function App() {
                         handleRuntimeChange("__add_victory__");
                       }}
                     >
-                      + Add VIctory exe
+                      {t("app.runtime.addVictory")}
                     </button>
                     <button
                       type="button"
@@ -3191,7 +3301,7 @@ export default function App() {
                         handleRuntimeChange("__add_custom__");
                       }}
                     >
-                      + Add command
+                      {t("app.runtime.addCommand")}
                     </button>
                   </div>
                 </div>
@@ -3221,8 +3331,8 @@ export default function App() {
                           <button
                             type="button"
                             className="runtime-custom-delete"
-                            title={`Remove ${rt.name}`}
-                            aria-label={`Remove ${rt.name}`}
+                            title={t("app.common.removeName", { name: rt.name })}
+                            aria-label={t("app.common.removeName", { name: rt.name })}
                             onClick={() => handleRemoveRuntime(rt)}
                           >
                             ×
@@ -3240,14 +3350,18 @@ export default function App() {
         {addModal && (
           <div className="modal-backdrop" onClick={() => setAddModal(null)}>
             <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-              <h3>{addModal === "victory" ? "Add New VIctory" : "Add New Custom Command"}</h3>
+              <h3>{addModal === "victory" ? t("app.runtime.add.victoryTitle") : t("app.runtime.add.commandTitle")}</h3>
               <div className="modal-field">
-                <label htmlFor="rt-name">Name</label>
+                <label htmlFor="rt-name">{t("app.runtime.add.name")}</label>
                 <input
                   id="rt-name"
                   className="modal-input"
                   type="text"
-                  placeholder={addModal === "victory" ? "e.g. VIctory Nightly" : "e.g. Custom Launcher"}
+                  placeholder={
+                    addModal === "victory"
+                      ? t("app.common.example", { example: "VIctory Nightly" })
+                      : t("app.runtime.add.commandNamePlaceholder")
+                  }
                   value={rtName}
                   onChange={(e) => setRtName(e.target.value)}
                   autoFocus
@@ -3255,7 +3369,7 @@ export default function App() {
               </div>
               <div className="modal-field">
                 <label htmlFor="rt-val">
-                  {addModal === "victory" ? "VIctory Executable Path" : "Command to Run"}
+                  {addModal === "victory" ? t("app.runtime.add.victoryPath") : t("app.runtime.add.command")}
                 </label>
                 <div className="modal-input-row">
                   <input
@@ -3276,19 +3390,19 @@ export default function App() {
                       className="btn-ghost"
                       onClick={() => send({ type: "browse_victory" })}
                     >
-                      Browse
+                      {t("app.filePicker.browse")}
                     </button>
                   )}
                 </div>
                 <span className="modal-hint">
                   {addModal === "victory"
-                    ? "Invoked as: <path> run <patched.exe> --execute"
-                    : "Use {exe} where the patched game executable path should go (or it will be appended)."}
+                    ? t("app.runtime.add.victoryHint", { command: "<path> run <patched.exe> --execute" })
+                    : t("app.runtime.add.commandHint", { token: "{exe}" })}
                 </span>
               </div>
               <div className="modal-actions">
                 <button type="button" className="btn-ghost" onClick={() => setAddModal(null)}>
-                  Cancel
+                  {t("app.common.cancel")}
                 </button>
                 <button
                   type="button"
@@ -3296,7 +3410,7 @@ export default function App() {
                   disabled={!rtName.trim() || !rtValue.trim()}
                   onClick={handleSubmitRuntime}
                 >
-                  Save &amp; Select
+                  {t("app.runtime.add.save")}
                 </button>
               </div>
             </div>
@@ -3309,24 +3423,24 @@ export default function App() {
           <div className="view play-view">
             <section className="hero-banner">
               <div className="hero-left">
-                <img className="hero-logo" src={viperLogo} alt="VIper logo" />
+                <img className="hero-logo" src={viperLogo} alt={t("app.hero.logoAlt")} />
                 <div className="hero-copy">
                   <div className="hero-eyebrow">
-                    <span>GTA VI MOD LOADER</span>
+                    <span>{t("app.hero.eyebrow")}</span>
                     {state.updateAvailable && (
-                      <span className="update-pill">UPDATE v{state.updateAvailable.version}</span>
+                      <span className="update-pill">{t("app.hero.updatePill", { version: state.updateAvailable.version })}</span>
                     )}
-                    {state.betaEnabled && <span className="beta-pill">BETA CHANNEL</span>}
+                    {state.betaEnabled && <span className="beta-pill">{t("app.hero.betaPill")}</span>}
                   </div>
                   <h2>
                     {state.updateAvailable
-                      ? `VIper v${state.updateAvailable.version} is ready`
-                      : "Ready to play with VIper"}
+                      ? t("app.hero.updateReady", { version: state.updateAvailable.version })
+                      : t("app.hero.ready")}
                   </h2>
                   <p className={state.updateAvailable?.notes ? "hero-notes" : undefined}>
                     {state.updateAvailable?.notes
                       ? state.updateAvailable.notes
-                      : `${state.installedMods.filter((m) => m.enabled && !m.native).length} active mod(s) linked cleanly into a separate copy — your original game files stay untouched. Press F4 or M in-game for the VIper Trainer.`}
+                      : tn("app.hero.activeMods", state.installedMods.filter((m) => m.enabled && !m.native).length, { keys: "F4", altKey: "M" })}
                   </p>
                   {state.updateAvailable && (
                     <button
@@ -3334,7 +3448,7 @@ export default function App() {
                       className="hero-changelog-link"
                       onClick={() => handleOpenTab("changelog", state.updateAvailable?.version ?? null)}
                     >
-                      Full changelog &raquo;
+                      {t("app.hero.fullChangelog")}
                     </button>
                   )}
                 </div>
@@ -3347,14 +3461,14 @@ export default function App() {
                       className="btn-secondary"
                       onClick={() => send({ type: "open_log" })}
                     >
-                      Open Log
+                      {t("app.play.openLog")}
                     </button>
                     <button
                       type="button"
                       className="btn-play"
                       onClick={() => send({ type: "close" })}
                     >
-                      Close
+                      {t("app.common.close")}
                     </button>
                   </div>
                 ) : updating ? (
@@ -3365,7 +3479,7 @@ export default function App() {
                       disabled
                     >
                       <span className="btn-spinner btn-spinner-light" aria-hidden="true" />
-                      <span>Updating...</span>
+                      <span>{t("app.update.updating")}</span>
                     </button>
                   </div>
                 ) : state.waitingForGame ? (
@@ -3384,7 +3498,7 @@ export default function App() {
                           strokeLinejoin="round"
                         />
                       </svg>
-                      <span>Choose game exe file</span>
+                      <span>{t("app.play.chooseExe")}</span>
                     </button>
                   </div>
                 ) : state.choosing && state.updateAvailable ? (
@@ -3403,7 +3517,7 @@ export default function App() {
                           strokeLinejoin="round"
                         />
                       </svg>
-                      <span>Update &amp; Play</span>
+                      <span>{t("app.play.updateAndPlay")}</span>
                     </button>
                     <div className="cta-sub-row">
                       <button
@@ -3414,38 +3528,38 @@ export default function App() {
                         <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor">
                           <path d="M4 2.5L13.5 8L4 13.5V2.5Z" />
                         </svg>
-                        <span>Play</span>
+                        <span>{t("app.play.button")}</span>
                       </button>
                       <button
                         type="button"
                         className="btn-secondary"
-                        title="Launch immediately without preloading shaders"
+                        title={t("app.play.quickPlay.title")}
                         onClick={handleQuickPlay}
                       >
-                        Quick Play
+                        {t("app.play.quickPlay")}
                       </button>
                       <button
                         type="button"
                         className="btn-ghost"
                         onClick={handleNoMods}
                       >
-                        Without Mods
+                        {t("app.play.withoutMods")}
                       </button>
                       <button
                         type="button"
                         className="btn-ghost"
-                        title="Pre-compile VIctory shaders in a console window before launching"
+                        title={t("app.play.bakeShaders.title")}
                         onClick={handleBakeShaders}
                       >
-                        Bake Shaders
+                        {t("app.play.bakeShaders")}
                       </button>
                       <button
                         type="button"
                         className="btn-ghost"
-                        title="Clear VIctory's compiled shader cache (keeps saves and settings)"
+                        title={t("app.play.clearShaders.title")}
                         onClick={handleClearShaders}
                       >
-                        Clear Shaders
+                        {t("app.play.clearShaders")}
                       </button>
                     </div>
                   </div>
@@ -3460,40 +3574,40 @@ export default function App() {
                       <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor">
                         <path d="M4 2.5L13.5 8L4 13.5V2.5Z" />
                       </svg>
-                      <span>{state.choosing ? "Play" : "Launching..."}</span>
+                      <span>{state.choosing ? t("app.play.button") : t("app.play.launching")}</span>
                     </button>
                     {state.choosing && (
                       <>
                         <button
                           type="button"
                           className="btn-secondary"
-                          title="Launch immediately without preloading shaders"
+                          title={t("app.play.quickPlay.title")}
                           onClick={handleQuickPlay}
                         >
-                          Quick Play
+                          {t("app.play.quickPlay")}
                         </button>
                         <button
                           type="button"
                           className="btn-secondary"
                           onClick={handleNoMods}
                         >
-                          Without Mods
+                          {t("app.play.withoutMods")}
                         </button>
                         <button
                           type="button"
                           className="btn-ghost"
-                          title="Pre-compile VIctory shaders in a console window before launching"
+                          title={t("app.play.bakeShaders.title")}
                           onClick={handleBakeShaders}
                         >
-                          Bake Shaders
+                          {t("app.play.bakeShaders")}
                         </button>
                         <button
                           type="button"
                           className="btn-ghost"
-                          title="Clear VIctory's compiled shader cache (keeps saves and settings)"
+                          title={t("app.play.clearShaders.title")}
                           onClick={handleClearShaders}
                         >
-                          Clear Shaders
+                          {t("app.play.clearShaders")}
                         </button>
                       </>
                     )}
@@ -3506,7 +3620,7 @@ export default function App() {
               {state.steps.length > 0 && (
                 <section className="card steps-card">
                   <div className="card-head">
-                    <h3>Launch Pipeline</h3>
+                    <h3>{t("app.play.pipeline")}</h3>
                     <span className="progress-pct">{state.progress}%</span>
                   </div>
                   <div className="steps-list">
@@ -3514,7 +3628,7 @@ export default function App() {
                       <div key={idx} className={`step-row ${step.state}`}>
                         <StepIcon state={step.state} />
                         <span className="step-name">{step.name}</span>
-                        {step.state === "now" && <span className="step-tag">Running</span>}
+                        {step.state === "now" && <span className="step-tag">{t("app.play.stepRunning")}</span>}
                         {step.state === "waiting" && (
                           <button
                             type="button"
@@ -3530,10 +3644,10 @@ export default function App() {
                                 strokeLinejoin="round"
                               />
                             </svg>
-                            <span>Choose game exe file</span>
+                            <span>{t("app.play.chooseExe")}</span>
                           </button>
                         )}
-                        {step.state === "skipped" && <span className="step-tag muted">Skipped</span>}
+                        {step.state === "skipped" && <span className="step-tag muted">{t("app.step.skipped")}</span>}
                       </div>
                     ))}
                   </div>
@@ -3548,15 +3662,15 @@ export default function App() {
 
               <section className={`card status-card ${state.failed ? "error" : ""}`}>
                 <div className="card-head">
-                  <h3>{state.failed ? "Launch Failed" : state.choosing ? "Ready" : "Status"}</h3>
+                  <h3>{state.failed ? t("app.play.launchFailed") : state.choosing ? t("app.play.ready") : t("app.play.status")}</h3>
                   <button
                     type="button"
                     className={`btn-ghost ${!state.gameDir ? "btn-needs-game" : ""}`}
                     aria-disabled={!state.gameDir}
-                    title={!state.gameDir ? "You need to select game exe first" : undefined}
+                    title={!state.gameDir ? t("app.gameDir.needed") : undefined}
                     onClick={handleOpenModsFolder}
                   >
-                    Mods Folder
+                    {t("app.play.modsFolder")}
                   </button>
                 </div>
                 <div className="status-body">
@@ -3567,7 +3681,7 @@ export default function App() {
                       </p>
                     ))
                   ) : (
-                    <p className="status-secondary">Preparing VIper...</p>
+                    <p className="status-secondary">{t("app.play.preparing")}</p>
                   )}
                 </div>
                 <div className="quick-links">
@@ -3576,16 +3690,16 @@ export default function App() {
                     className="quick-card"
                     onClick={() => handleOpenTab("marketplace")}
                   >
-                    <strong>Browse Mod Marketplace</strong>
-                    <span>Install signed mods with one click</span>
+                    <strong>{t("app.play.quick.marketplace")}</strong>
+                    <span>{t("app.play.quick.marketplace.sub")}</span>
                   </button>
                   <button
                     type="button"
                     className="quick-card"
                     onClick={() => handleOpenTab("installed")}
                   >
-                    <strong>Mod Settings</strong>
-                    <span>Toggle mods &amp; open per-mod settings UI</span>
+                    <strong>{t("app.nav.modSettings")}</strong>
+                    <span>{t("app.play.quick.settings.sub")}</span>
                   </button>
                 </div>
               </section>
@@ -3594,16 +3708,16 @@ export default function App() {
             <section className="card" style={{ marginTop: 14 }}>
               <div className="card-head" style={{ flexWrap: "wrap", gap: 8 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-                  <h3>Performance Mode</h3>
+                  <h3>{t("app.perf.title")}</h3>
                   {(state.ramGb != null || state.vramGb != null) && (
                     <span className="step-tag muted">
                       {[
-                        state.ramGb != null ? `${state.ramGb} GB RAM` : null,
-                        state.vramGb != null ? `${state.vramGb} GB VRAM` : null,
+                        state.ramGb != null ? t("app.perf.ram", { gb: state.ramGb }) : null,
+                        state.vramGb != null ? t("app.perf.vram", { gb: state.vramGb }) : null,
                       ]
                         .filter(Boolean)
                         .join(" · ")}
-                      {state.perfRecommended ? " · Recommended" : ""}
+                      {state.perfRecommended ? ` · ${t("app.runtime.recommended")}` : ""}
                     </span>
                   )}
                 </div>
@@ -3611,7 +3725,7 @@ export default function App() {
                   <label
                     className="beta-toggle"
                     style={{ margin: 0, padding: "4px 10px" }}
-                    title="Enable Series S (720p) + 30 FPS cap + lighter shader preload workers"
+                    title={t("app.perf.toggle.title")}
                   >
                     <input
                       type="checkbox"
@@ -3622,17 +3736,17 @@ export default function App() {
                       <span className="toggle-thumb" />
                     </span>
                     <span className="toggle-text">
-                      {state.performanceMode ? "Enabled (720p · 30 FPS)" : "Enable Preset"}
+                      {state.performanceMode ? t("app.perf.enabled") : t("app.perf.enable")}
                     </span>
                   </label>
                   {(state.performanceMode || (state.preloadJobs ?? 0) > 0 || state.hasSettingsBackup) && (
                     <button
                       type="button"
                       className="btn-ghost"
-                      title="Disable Performance Mode, reset preload workers, and restore backed-up victory-settings.txt"
+                      title={t("app.perf.restore.title", { file: "victory-settings.txt" })}
                       onClick={handleRestoreSettings}
                     >
-                      Restore Previous Settings
+                      {t("app.perf.restore")}
                     </button>
                   )}
                 </div>
@@ -3649,16 +3763,16 @@ export default function App() {
               >
                 <div style={{ fontSize: 12, opacity: 0.82, lineHeight: 1.5, maxWidth: 520 }}>
                   <div>
-                    <strong>Series S (720p):</strong> cuts VRAM &amp; GPU load significantly.{" "}
-                    <strong>30 FPS cap:</strong> stabilizes frame pacing &amp; lowers CPU/GPU heat.
+                    {tx("app.perf.help.seriesS", { label: <strong>{t("app.perf.help.seriesS.label")}</strong> })}{" "}
+                    {tx("app.perf.help.fpsCap", { label: <strong>{t("app.perf.help.fpsCap.label")}</strong> })}
                   </div>
                   <div>
-                    <strong>Preload Workers:</strong> caps parallel shader compilation to avoid RAM spikes.{" "}
-                    Tip: toggle <strong>Show Console</strong> in the sidebar to watch live preload progress.
+                    {tx("app.perf.help.workers", { label: <strong>{t("app.perf.help.workers.label")}</strong> })}{" "}
+                    {tx("app.perf.help.tip", { console: <strong>{t("app.drawer.console")}</strong> })}
                   </div>
                 </div>
                 <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
-                  <span style={{ opacity: 0.85 }}>Preload Workers:</span>
+                  <span style={{ opacity: 0.85 }}>{t("app.perf.help.workers.label")}</span>
                   <select
                     className="runtime-select"
                     style={{ width: "auto", minWidth: 112 }}
@@ -3666,10 +3780,12 @@ export default function App() {
                     onChange={(e) => handlePreloadJobsChange(Number(e.target.value))}
                   >
                     <option value={0}>
-                      Auto{state.performanceMode ? ` (${state.perfRecommendedJobs ?? 2})` : ""}
+                      {state.performanceMode
+                        ? t("app.perf.workers.autoCount", { count: state.perfRecommendedJobs ?? 2 })
+                        : t("app.perf.workers.auto")}
                     </option>
-                    <option value={2}>2 (Lowest RAM)</option>
-                    <option value={4}>4 (Balanced)</option>
+                    <option value={2}>{t("app.perf.workers.lowest", { count: 2 })}</option>
+                    <option value={4}>{t("app.perf.workers.balanced", { count: 4 })}</option>
                     <option value={6}>6</option>
                     <option value={8}>8</option>
                   </select>
@@ -3680,15 +3796,15 @@ export default function App() {
             <section className="card" style={{ marginTop: 14 }}>
               <div className="card-head" style={{ flexWrap: "wrap", gap: 8 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-                  <h3>Saves</h3>
+                  <h3>{t("app.saves.title")}</h3>
                   <span className={`step-tag ${shareSavesEnabled ? "done" : "muted"}`}>
-                    {shareSavesEnabled ? "Unified" : "Per-Runtime"}
+                    {shareSavesEnabled ? t("app.saves.unified") : t("app.saves.perRuntime")}
                   </span>
                 </div>
                 <label
                   className="beta-toggle"
                   style={{ margin: 0, padding: "4px 10px" }}
-                  title="Use one shared save folder across Darner, LARP, VIctory, ReVIctory, and FoxHound"
+                  title={t("app.saves.share.title", { runtimes: "Darner, LARP, VIctory, ReVIctory, FoxHound" })}
                 >
                   <input
                     type="checkbox"
@@ -3698,12 +3814,11 @@ export default function App() {
                   <span className="toggle-track">
                     <span className="toggle-thumb" />
                   </span>
-                  <span className="toggle-text">Share Saves Across Runtimes</span>
+                  <span className="toggle-text">{t("app.saves.share")}</span>
                 </label>
               </div>
               <div style={{ fontSize: 12, opacity: 0.78, lineHeight: 1.5, marginTop: 6 }}>
-                Uses one shared save folder across Darner, LARP, VIctory, ReVIctory, and FoxHound so
-                switching runtimes never hides your saves.
+                {t("app.saves.share.desc", { runtimes: "Darner, LARP, VIctory, ReVIctory, FoxHound" })}
               </div>
               <div
                 style={{
@@ -3721,7 +3836,7 @@ export default function App() {
               >
                 <div style={{ minWidth: 0, flex: "1 1 260px" }}>
                   <div style={{ fontSize: 11, opacity: 0.65, marginBottom: 2 }}>
-                    Active Save Folder
+                    {t("app.saves.activeFolder")}
                   </div>
                   <div
                     style={{
@@ -3730,7 +3845,7 @@ export default function App() {
                       wordBreak: "break-all",
                     }}
                   >
-                    {state.activeSavesPath ?? "Not available"}
+                    {state.activeSavesPath ?? t("app.saves.notAvailable")}
                   </div>
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
@@ -3739,28 +3854,28 @@ export default function App() {
                     className="btn-secondary"
                     onClick={handleOpenSavesFolder}
                   >
-                    Open Folder
+                    {t("app.saves.openFolder")}
                   </button>
                   <button
                     type="button"
                     className="btn-ghost"
                     onClick={handleScanSaves}
                   >
-                    Scan / Refresh
+                    {t("app.saves.scan")}
                   </button>
                   <button
                     type="button"
                     className="btn-ghost"
                     onClick={handleBrowseImportSaves}
                   >
-                    Import from Folder…
+                    {t("app.saves.importFromFolder")}
                   </button>
                 </div>
               </div>
               {detectedSaves.length > 0 && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 10 }}>
                   <div style={{ fontSize: 11.5, opacity: 0.7 }}>
-                    Detected Save Folders ({detectedSaves.length})
+                    {tn("app.saves.detected", detectedSaves.length)}
                   </div>
                   {detectedSaves.map((src) => (
                     <div
@@ -3784,9 +3899,9 @@ export default function App() {
                       <div style={{ minWidth: 0, flex: "1 1 260px" }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                           <strong style={{ fontSize: 12.5 }}>{src.label}</strong>
-                          {src.isActive && <span className="step-tag done">Active</span>}
+                          {src.isActive && <span className="step-tag done">{t("app.common.active")}</span>}
                           <span style={{ fontSize: 11.5, opacity: 0.7 }}>
-                            {src.fileCount} {src.fileCount === 1 ? "file" : "files"}
+                            {tn("app.saves.fileCount", src.fileCount)}
                             {src.fileCount > 0 ? ` · ${formatSaveSize(src.totalBytes)}` : ""}
                             {src.modifiedEpoch > 0 ? ` · ${formatSaveTime(src.modifiedEpoch)}` : ""}
                           </span>
@@ -3807,10 +3922,10 @@ export default function App() {
                         <button
                           type="button"
                           className="btn-secondary"
-                          title="Back up current active saves (if any) and copy saves from this folder"
+                          title={t("app.saves.import.title")}
                           onClick={() => handleImportSaves(src.path)}
                         >
-                          Import
+                          {t("app.saves.import")}
                         </button>
                       )}
                     </div>
@@ -3822,9 +3937,9 @@ export default function App() {
             <section className="card" style={{ marginTop: 14 }}>
               <div className="card-head" style={{ flexWrap: "wrap", gap: 8 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-                  <h3>Custom Runtime Settings</h3>
+                  <h3>{t("app.customRuntime.title")}</h3>
                   <span className={`step-tag ${hasCustomRuntimeSettings ? "done" : "muted"}`}>
-                    {hasCustomRuntimeSettings ? "Active" : "Optional"}
+                    {hasCustomRuntimeSettings ? t("app.common.active") : t("app.common.optional")}
                   </span>
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -3843,28 +3958,29 @@ export default function App() {
                     disabled={!customRuntimeDirty}
                     onClick={handleSaveCustomRuntime}
                   >
-                    Save
+                    {t("app.common.save")}
                   </button>
                 </div>
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 10 }}>
                 <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
                   <span style={{ opacity: 0.85 }}>
-                    Extra CLI Flags <span style={{ opacity: 0.6 }}>(appended to runtime command, quotes supported)</span>
+                    {t("app.customRuntime.flags")}{" "}
+                    <span style={{ opacity: 0.6 }}>{t("app.customRuntime.flags.hint")}</span>
                   </span>
                   <input
                     type="text"
                     className="modal-input"
                     style={{ fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace", fontSize: 12 }}
-                    placeholder="e.g. --fps 60 --console series-s"
+                    placeholder={t("app.common.example", { example: "--fps 60 --console series-s" })}
                     value={customArgsDraft}
                     onChange={(e) => setCustomArgsDraft(e.target.value)}
                   />
                 </label>
                 <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
                   <span style={{ opacity: 0.85 }}>
-                    Environment Variables{" "}
-                    <span style={{ opacity: 0.6 }}>(one KEY=VALUE per line, # comments ignored)</span>
+                    {t("app.customRuntime.env")}{" "}
+                    <span style={{ opacity: 0.6 }}>{t("app.customRuntime.env.hint", { format: "KEY=VALUE", comment: "#" })}</span>
                   </span>
                   <textarea
                     className="modal-input"
@@ -3875,14 +3991,19 @@ export default function App() {
                       resize: "vertical",
                       lineHeight: 1.45,
                     }}
-                    placeholder={"# Examples (override launcher defaults):\nVICTORY_LOG=info\nDARNER_ALLOW_MODDED=1\nLARP_FRAME_RATE=60"}
+                    placeholder={`# ${t("app.customRuntime.env.placeholder")}\nVICTORY_LOG=info\nDARNER_ALLOW_MODDED=1\nLARP_FRAME_RATE=60`}
                     value={customEnvDraft}
                     onChange={(e) => setCustomEnvDraft(e.target.value)}
                   />
                 </label>
                 <div style={{ fontSize: 11.5, opacity: 0.72 }}>
-                  Applied after launcher defaults so your custom flags and <code>VICTORY_*</code> /{" "}
-                  <code>DARNER_*</code> / <code>LARP_*</code> variables always win.
+                  {tx("app.customRuntime.note", {
+                    vars: (
+                      <>
+                        <code>VICTORY_*</code> / <code>DARNER_*</code> / <code>LARP_*</code>
+                      </>
+                    ),
+                  })}
                 </div>
               </div>
             </section>
@@ -3894,8 +4015,8 @@ export default function App() {
           <div className="view marketplace-view">
             <div className="view-header">
               <div>
-                <h2>Mod Marketplace</h2>
-                <p className="view-sub">Browse and install VIper mods directly into your mods folder.</p>
+                <h2>{t("app.nav.marketplace")}</h2>
+                <p className="view-sub">{t("app.marketplace.sub")}</p>
               </div>
               <div className="view-actions">
                 {hasUpgrades && (
@@ -3903,10 +4024,10 @@ export default function App() {
                     type="button"
                     className={`btn-secondary ${!state.gameDir ? "btn-needs-game" : ""}`}
                     aria-disabled={!state.gameDir}
-                    title={!state.gameDir ? "You need to select game exe first" : undefined}
+                    title={!state.gameDir ? t("app.gameDir.needed") : undefined}
                     onClick={handleUpgradeAll}
                   >
-                    Update All
+                    {t("app.marketplace.updateAll")}
                   </button>
                 )}
                 <button
@@ -3914,7 +4035,7 @@ export default function App() {
                   className="btn-ghost"
                   onClick={() => send({ type: "store_refresh" })}
                 >
-                  {state.storeLoading ? "Refreshing..." : "Refresh"}
+                  {state.storeLoading ? t("app.common.refreshing") : t("app.common.refresh")}
                 </button>
               </div>
             </div>
@@ -3930,7 +4051,7 @@ export default function App() {
                   <input
                     type="text"
                     className="marketplace-search-input"
-                    placeholder="Search mods by name, author, tag, or description..."
+                    placeholder={t("app.marketplace.search.placeholder")}
                     value={search}
                     onChange={(e) => setSearch(e.target.value)}
                     onKeyDown={(e) => {
@@ -3945,19 +4066,19 @@ export default function App() {
                     <button
                       type="button"
                       className="search-clear"
-                      aria-label="Clear search"
+                      aria-label={t("app.common.clearSearch")}
                       onClick={() => setSearch("")}
                     >
                       ×
                     </button>
                   )}
                 </div>
-                <div className="cl-filter-group marketplace-creator-filter" role="tablist" aria-label="Creator filter">
+                <div className="cl-filter-group marketplace-creator-filter" role="tablist" aria-label={t("app.marketplace.creatorFilter")}>
                   {(
                     [
-                      { id: "all", label: "All Creators" },
-                      { id: "official", label: "Official VIper" },
-                      { id: "community", label: "Community" },
+                      { id: "all", label: t("app.marketplace.creator.all") },
+                      { id: "official", label: t("app.marketplace.creator.official") },
+                      { id: "community", label: t("app.marketplace.creator.community") },
                     ] as const
                   ).map((opt) => (
                     <button
@@ -3975,37 +4096,37 @@ export default function App() {
                 </div>
                 <div className="marketplace-sort-wrap">
                   <label className="sr-only" htmlFor="marketplace-sort-select">
-                    Sort mods
+                    {t("app.marketplace.sort.label")}
                   </label>
                   <select
                     id="marketplace-sort-select"
                     className="marketplace-sort-select"
-                    aria-label="Sort mods"
+                    aria-label={t("app.marketplace.sort.label")}
                     value={sortBy}
                     onChange={(e) => setSortBy(e.target.value as MarketplaceSort)}
                   >
-                    <option value="default">Sort: Featured</option>
-                    <option value="favorites">Sort: Favorites First</option>
-                    <option value="name">Sort: Name (A–Z)</option>
-                    <option value="installed">Sort: Installed First</option>
+                    <option value="default">{t("app.marketplace.sort.featured")}</option>
+                    <option value="favorites">{t("app.marketplace.sort.favorites")}</option>
+                    <option value="name">{t("app.marketplace.sort.name")}</option>
+                    <option value="installed">{t("app.marketplace.sort.installed")}</option>
                   </select>
                 </div>
               </div>
 
               <div className="marketplace-filter-row">
-                <div className="cl-filter-group marketplace-status-filter" role="tablist" aria-label="Status filter">
+                <div className="cl-filter-group marketplace-status-filter" role="tablist" aria-label={t("app.marketplace.statusFilter")}>
                   {(
                     [
-                      { id: "all", label: "All", count: statusCounts.all, showCount: true },
-                      { id: "favorites", label: "★ Favorites", count: statusCounts.favorites, showCount: true },
-                      { id: "installed", label: "Installed", count: statusCounts.installed, showCount: true },
+                      { id: "all", label: t("app.marketplace.status.all"), count: statusCounts.all, showCount: true },
+                      { id: "favorites", label: `★ ${t("app.marketplace.status.favorites")}`, count: statusCounts.favorites, showCount: true },
+                      { id: "installed", label: t("app.status.installed"), count: statusCounts.installed, showCount: true },
                       {
                         id: "updates",
-                        label: "Updates Available",
+                        label: t("app.marketplace.status.updates"),
                         count: statusCounts.updates,
                         showCount: statusCounts.updates > 0,
                       },
-                      { id: "not_installed", label: "Not Installed", count: statusCounts.not_installed, showCount: true },
+                      { id: "not_installed", label: t("app.marketplace.status.notInstalled"), count: statusCounts.not_installed, showCount: true },
                     ] as const
                   ).map((opt) => (
                     <button
@@ -4027,8 +4148,7 @@ export default function App() {
                 {visibleStoreMods.length > 0 && (
                   <div className="marketplace-results-meta">
                     <span className="marketplace-results-count">
-                      Showing {filteredStore.length} of {visibleStoreMods.length}{" "}
-                      {visibleStoreMods.length === 1 ? "mod" : "mods"}
+                      {tn("app.marketplace.showing", visibleStoreMods.length, { shown: filteredStore.length })}
                     </span>
                     {hasActiveMarketplaceFilters && (
                       <button
@@ -4036,7 +4156,7 @@ export default function App() {
                         className="marketplace-clear-btn"
                         onClick={clearMarketplaceFilters}
                       >
-                        Clear filters
+                        {t("app.marketplace.clearFilters")}
                       </button>
                     )}
                   </div>
@@ -4044,7 +4164,7 @@ export default function App() {
               </div>
 
               {availableTags.length > 0 && (
-                <div className="marketplace-tags-row" role="tablist" aria-label="Category and tag filter">
+                <div className="marketplace-tags-row" role="tablist" aria-label={t("app.marketplace.tagFilter")}>
                   <button
                     type="button"
                     role="tab"
@@ -4052,21 +4172,21 @@ export default function App() {
                     className={`marketplace-tag-pill ${selectedTag === null ? "active" : ""}`}
                     onClick={() => setSelectedTag(null)}
                   >
-                    All Tags
+                    {t("app.marketplace.allTags")}
                   </button>
-                  {availableTags.map((t) => (
+                  {availableTags.map((tg) => (
                     <button
-                      key={t.tag}
+                      key={tg.tag}
                       type="button"
                       role="tab"
-                      aria-selected={selectedTag === t.tag}
-                      className={`marketplace-tag-pill ${selectedTag === t.tag ? "active" : ""} ${
-                        t.count === 0 && selectedTag !== t.tag ? "dimmed" : ""
+                      aria-selected={selectedTag === tg.tag}
+                      className={`marketplace-tag-pill ${selectedTag === tg.tag ? "active" : ""} ${
+                        tg.count === 0 && selectedTag !== tg.tag ? "dimmed" : ""
                       }`}
-                      onClick={() => setSelectedTag(selectedTag === t.tag ? null : t.tag)}
+                      onClick={() => setSelectedTag(selectedTag === tg.tag ? null : tg.tag)}
                     >
-                      {t.label}
-                      <span className="marketplace-tag-count">{t.count}</span>
+                      {tg.label}
+                      <span className="marketplace-tag-count">{tg.count}</span>
                     </button>
                   ))}
                 </div>
@@ -4075,23 +4195,23 @@ export default function App() {
 
             {state.storeError && (
               <div className="card status-card error">
-                <p className="status-primary">Could not load Mod Marketplace</p>
+                <p className="status-primary">{t("app.marketplace.loadError")}</p>
                 <p className="status-secondary">{state.storeError}</p>
               </div>
             )}
 
             {state.storeLoading && state.storeMods.length === 0 ? (
-              <div className="empty-state">Loading Mod Marketplace...</div>
+              <div className="empty-state">{t("app.marketplace.loading")}</div>
             ) : filteredStore.length === 0 ? (
               <div className="empty-state marketplace-empty-state">
                 <p>
                   {statusFilter === "favorites" && favoriteMods.size === 0
-                    ? "No favorite mods yet. Click the ☆ star on any mod card to save it here."
+                    ? t("app.marketplace.empty.favorites", { star: "☆" })
                     : statusFilter === "updates" && statusCounts.updates === 0 && !search.trim() && !selectedTag
-                      ? "All installed mods are up to date."
+                      ? t("app.marketplace.empty.upToDate")
                       : hasActiveMarketplaceFilters
-                        ? "No mods match your current filters."
-                        : "No mods listed in the marketplace yet."}
+                        ? t("app.marketplace.empty.filtered")
+                        : t("app.marketplace.empty.none")}
                 </p>
                 {hasActiveMarketplaceFilters && (
                   <button
@@ -4099,7 +4219,7 @@ export default function App() {
                     className="btn-secondary btn-sm"
                     onClick={clearMarketplaceFilters}
                   >
-                    Clear filters
+                    {t("app.marketplace.clearFilters")}
                   </button>
                 )}
               </div>
@@ -4115,15 +4235,15 @@ export default function App() {
                     : undefined;
                   const statuses: ModStatus[] = [];
                   if (isMaintenanceRequired(m)) {
-                    statuses.push({ kind: "maintenance", label: "Maintenance", title: "Needs maintenance: may not work right now" });
+                    statuses.push({ kind: "maintenance", label: t("app.status.maintenance"), title: t("app.status.maintenance.title") });
                   }
                   if (local) {
                     statuses.push(...installedModStatuses(local, needsUpdate && !local.pinned));
                   } else if (m.installed) {
                     statuses.push(
                       needsUpdate
-                        ? { kind: "update", label: "Update", title: `Update available v${m.version}` }
-                        : { kind: "installed", label: "Installed", title: `Installed v${m.installed}` }
+                        ? { kind: "update", label: t("app.status.update"), title: t("app.status.update.titleVersion", { version: m.version }) }
+                        : { kind: "installed", label: t("app.status.installed"), title: t("app.status.installedVersion", { version: m.installed }) }
                     );
                   }
                   return (
@@ -4136,7 +4256,7 @@ export default function App() {
                         {m.thumbnailUrl ? (
                           <img
                             src={m.thumbnailUrl}
-                            alt={`${m.name} thumbnail`}
+                            alt={t("app.marketplace.thumbnailAlt", { mod: m.name })}
                             loading="lazy"
                             onError={(e) => {
                               e.currentTarget.style.display = "none";
@@ -4156,8 +4276,8 @@ export default function App() {
                           type="button"
                           className={`mod-fav-btn ${isFav ? "active" : ""}`}
                           aria-pressed={isFav}
-                          aria-label={isFav ? `Remove ${m.name} from favorites` : `Add ${m.name} to favorites`}
-                          title={isFav ? "Remove from favorites" : "Add to favorites"}
+                          aria-label={isFav ? t("app.marketplace.fav.removeMod", { mod: m.name }) : t("app.marketplace.fav.addMod", { mod: m.name })}
+                          title={isFav ? t("app.marketplace.fav.remove") : t("app.marketplace.fav.add")}
                           onClick={(e) => {
                             e.stopPropagation();
                             toggleFavoriteMod(m.id);
@@ -4170,7 +4290,7 @@ export default function App() {
                         </div>
                         <span
                           className="dl-badge"
-                          title={`${(m.downloads || 0).toLocaleString("en-US")} downloads`}
+                          title={tn("app.marketplace.downloads", m.downloads || 0)}
                         >
                           <DownloadIcon />
                           {formatCount(m.downloads)}
@@ -4181,10 +4301,10 @@ export default function App() {
                         <div className="mod-poster-title-wrap">
                           <h3>{m.name}</h3>
                           <div className="mod-poster-author-row">
-                            <span className="mod-poster-author">by {author.name}</span>
+                            <span className="mod-poster-author">{t("app.marketplace.byAuthor", { author: author.name })}</span>
                             {isOfficialViperMod(m) && (
-                              <span className="official-badge" title="Official VIper Team mod">
-                                Official
+                              <span className="official-badge" title={t("app.marketplace.official.title")}>
+                                {t("app.marketplace.official")}
                               </span>
                             )}
                           </div>
@@ -4229,16 +4349,16 @@ export default function App() {
                       <div>
                         <h3>{m.name}</h3>
                         <div className="mod-meta">
-                          <span>by {author.name}</span>
+                          <span>{t("app.marketplace.byAuthor", { author: author.name })}</span>
                           {isOfficialViperMod(m) && (
-                            <span className="official-badge" title="Official VIper Team mod">
-                              Official
+                            <span className="official-badge" title={t("app.marketplace.official.title")}>
+                              {t("app.marketplace.official")}
                             </span>
                           )}
                           <span>·</span>
                           <span>v{m.version}</span>
                           <span>·</span>
-                          <span>{(m.downloads || 0).toLocaleString("en-US")} downloads</span>
+                          <span>{tn("app.marketplace.downloads", m.downloads || 0)}</span>
                           <span>·</span>
                           <span>{formatSize(m.size)}</span>
                           {m.license && (
@@ -4253,11 +4373,11 @@ export default function App() {
                         type="button"
                         className={`mod-inspect-fav-btn ${isFav ? "active" : ""}`}
                         aria-pressed={isFav}
-                        title={isFav ? "Remove from favorites" : "Add to favorites"}
+                        title={isFav ? t("app.marketplace.fav.remove") : t("app.marketplace.fav.add")}
                         onClick={() => toggleFavoriteMod(m.id)}
                       >
                         <span>{isFav ? "★" : "☆"}</span>
-                        <span>{isFav ? "Favorited" : "Favorite"}</span>
+                        <span>{isFav ? t("app.marketplace.fav.favorited") : t("app.marketplace.fav.favorite")}</span>
                       </button>
                     </div>
                     {modTags.length > 0 && (
@@ -4267,7 +4387,7 @@ export default function App() {
                             key={tag}
                             type="button"
                             className="marketplace-tag-pill"
-                            title={`Filter marketplace by ${formatTagLabel(tag)}`}
+                            title={t("app.marketplace.filterByTag", { tag: formatTagLabel(tag) })}
                             onClick={() => {
                               setSelectedTag(tag);
                               setInspectStoreId(null);
@@ -4289,8 +4409,10 @@ export default function App() {
                           color: "#fbbf24",
                         }}
                       >
-                        <strong>Maintenance Required:</strong>{" "}
-                        {m.maintenanceNotes || "This mod currently requires an update from its author before it can be installed."}
+                        {tx("app.marketplace.maintenance.notice", {
+                          label: <strong>{t("app.marketplace.maintenance.label")}</strong>,
+                          notes: m.maintenanceNotes || t("app.marketplace.maintenance.default"),
+                        })}
                       </div>
                     )}
                     {m.warning && m.warning.trim() && (
@@ -4302,7 +4424,10 @@ export default function App() {
                           color: "#fcd34d",
                         }}
                       >
-                        <strong>Security Notice:</strong> {m.warning}
+                        {tx("app.marketplace.securityNotice", {
+                          label: <strong>{t("app.marketplace.securityNotice.label")}</strong>,
+                          warning: m.warning,
+                        })}
                       </div>
                     )}
                     {author.socials.length > 0 && (
@@ -4322,7 +4447,7 @@ export default function App() {
                     )}
                     {!comingSoon && !maintenance && !state.gameDir && (
                       <div className="needs-game-notice">
-                        You need to select game exe first
+                        {t("app.gameDir.needed")}
                       </div>
                     )}
                     </div>
@@ -4332,7 +4457,7 @@ export default function App() {
                         className="btn-ghost"
                         onClick={() => setInspectStoreId(null)}
                       >
-                        Close
+                        {t("app.common.close")}
                       </button>
                       {comingSoon ? (
                         <button
@@ -4340,7 +4465,7 @@ export default function App() {
                           className="btn-ghost"
                           disabled
                         >
-                          Coming Soon
+                          {t("app.marketplace.comingSoon")}
                         </button>
                       ) : maintenance && !m.installed ? (
                         <button
@@ -4348,7 +4473,7 @@ export default function App() {
                           className="btn-ghost"
                           disabled
                         >
-                          Maintenance Required
+                          {t("app.marketplace.maintenanceRequired")}
                         </button>
                       ) : !m.compatible ? (
                         <button
@@ -4360,14 +4485,14 @@ export default function App() {
                             setState((s) => ({
                               ...s,
                               toast: m.minViperVersion
-                                ? `Please update VIper to v${m.minViperVersion}+ before installing ${m.name}.`
-                                : `Please update VIper before installing ${m.name}.`,
+                                ? t("app.toast.updateViperFirstVersion", { version: m.minViperVersion, mod: m.name })
+                                : t("app.toast.updateViperFirst", { mod: m.name }),
                             }));
                           }}
                         >
                           {m.minViperVersion
-                            ? `Update VIper to v${m.minViperVersion}+`
-                            : "Update VIper First"}
+                            ? t("app.marketplace.updateViperVersion", { version: m.minViperVersion })
+                            : t("app.marketplace.updateViperFirst")}
                         </button>
                       ) : m.installed ? (
                         <>
@@ -4379,7 +4504,7 @@ export default function App() {
                               aria-disabled={!state.gameDir}
                               onClick={() => handleStoreInstall(m.id)}
                             >
-                              {busy ? "Updating..." : `Update to v${m.version}`}
+                              {busy ? t("app.update.updating") : t("app.update.updateTo", { version: m.version })}
                             </button>
                           )}
                           <button
@@ -4389,7 +4514,7 @@ export default function App() {
                             aria-disabled={!state.gameDir}
                             onClick={() => handleStoreRemove(m.id)}
                           >
-                            {busy ? "..." : "Remove"}
+                            {busy ? "..." : t("app.common.remove")}
                           </button>
                         </>
                       ) : (
@@ -4400,7 +4525,7 @@ export default function App() {
                           aria-disabled={!state.gameDir}
                           onClick={() => handleStoreInstall(m.id)}
                         >
-                          {busy ? "Installing..." : "Install Mod"}
+                          {busy ? t("app.marketplace.installing") : t("app.marketplace.install")}
                         </button>
                       )}
                     </div>
@@ -4438,18 +4563,22 @@ export default function App() {
                       className="btn-ghost"
                       onClick={() => setSelectedMod(null)}
                     >
-                      ← Back
+                      {t("app.common.back")}
                     </button>
                     <div>
                       <h2>{activeMod.displayName || activeMod.name}</h2>
                       <p className="view-sub">
                         {activeMod.file} ·{" "}
-                        {activeMod.native ? "Skipped: not a VIper mod" : activeMod.enabled ? "Enabled" : "Disabled"}
+                        {activeMod.native
+                          ? t("app.installed.skippedNative")
+                          : activeMod.enabled
+                            ? t("app.installed.enabled")
+                            : t("app.status.disabled")}
                         {activeMod.storeVersion ? ` · v${activeMod.storeVersion}` : ""}
                         {activeMod.replacedBy
-                          ? ` · Replaced by ${activeMod.replacedBy.name}`
+                          ? ` · ${t("app.status.replaced.title", { mod: activeMod.replacedBy.name })}`
                           : activeMod.hasUpdate && activeMod.latestVersion
-                            ? ` (v${activeMod.latestVersion} available)`
+                            ? ` ${t("app.installed.versionAvailable", { version: activeMod.latestVersion })}`
                             : ""}
                       </p>
                     </div>
@@ -4458,7 +4587,7 @@ export default function App() {
                     {!activeMod.native && (
                     <label
                       className="mini-toggle"
-                      title={activeMod.enabled ? "Disable mod" : "Enable mod"}
+                      title={activeMod.enabled ? t("app.installed.disableMod") : t("app.installed.enableMod")}
                     >
                       <input
                         type="checkbox"
@@ -4475,12 +4604,15 @@ export default function App() {
                         type="button"
                         className="btn-play btn-sm"
                         disabled={state.storeBusyId === activeMod.storeId}
-                        title={`Installs ${activeMod.replacedBy.name}, keeps your settings and removes ${activeMod.displayName || activeMod.name}`}
+                        title={t("app.installed.migrate.title", {
+                          mod: activeMod.replacedBy.name,
+                          old: activeMod.displayName || activeMod.name,
+                        })}
                         onClick={() => handleStoreMigrate(activeMod.storeId!)}
                       >
                         {state.storeBusyId === activeMod.storeId
-                          ? "Migrating..."
-                          : `Migrate to ${activeMod.replacedBy.name}`}
+                          ? t("app.installed.migrating")
+                          : t("app.installed.migrate", { mod: activeMod.replacedBy.name })}
                       </button>
                     ) : (activeMod.hasUpdate ||
                         (activeMod.pinned &&
@@ -4490,13 +4622,13 @@ export default function App() {
                       <button
                         type="button"
                         className={activeMod.pinned ? "btn-ghost btn-sm" : "btn-play btn-sm"}
-                        title={activeMod.pinned ? "Unpins the mod and installs the store version" : undefined}
+                        title={activeMod.pinned ? t("app.installed.unpinUpdate.title") : undefined}
                         disabled={state.storeBusyId === activeMod.storeId}
                         onClick={() => handleStoreInstall(activeMod.storeId!)}
                       >
                         {state.storeBusyId === activeMod.storeId
-                          ? "Updating..."
-                          : `Update to v${activeMod.latestVersion}`}
+                          ? t("app.update.updating")
+                          : t("app.update.updateTo", { version: activeMod.latestVersion ?? "" })}
                       </button>
                     )}
                     {!activeMod.customUiHtml && (
@@ -4505,7 +4637,7 @@ export default function App() {
                         className="btn-ghost"
                         onClick={() => setRawMode((r) => !r)}
                       >
-                        {rawMode ? "Form View" : "Raw TOML"}
+                        {rawMode ? t("app.installed.formView") : t("app.installed.rawToml")}
                       </button>
                     )}
                     <button
@@ -4516,7 +4648,7 @@ export default function App() {
                         setSelectedMod(null);
                       }}
                     >
-                      Uninstall
+                      {t("app.installed.uninstall")}
                     </button>
                   </div>
                 </div>
@@ -4526,10 +4658,12 @@ export default function App() {
                 {activeMod.replacedBy && (
                   <div className="mod-replaced-notice">
                     <div>
-                      <strong>Replaced by {activeMod.replacedBy.name}</strong>
+                      <strong>{t("app.status.replaced.title", { mod: activeMod.replacedBy.name })}</strong>
                       <span>
-                        This mod is no longer maintained. Migrating installs {activeMod.replacedBy.name} v
-                        {activeMod.replacedBy.version} with your current settings and removes this one.
+                        {t("app.installed.replaced.desc", {
+                          mod: activeMod.replacedBy.name,
+                          version: activeMod.replacedBy.version,
+                        })}
                       </span>
                     </div>
                   </div>
@@ -4544,55 +4678,57 @@ export default function App() {
                       {activeMod.pinned && (
                         <div className="mod-versions-row mod-versions-pinned">
                           <span>
-                            <strong>Pinned to v{activeMod.pinned}</strong> · you rolled back, so this mod gets no
-                            updates until you unpin it or pick Update.
+                            {tx("app.installed.pinned.desc", {
+                              pinned: <strong>{t("app.installed.pinnedTo", { version: activeMod.pinned })}</strong>,
+                            })}
                           </span>
                           <button type="button" className="btn-ghost btn-sm" onClick={() => handleUnpin(activeMod.file)}>
-                            Unpin
+                            {t("app.installed.unpin")}
                           </button>
                         </div>
                       )}
                       {(activeMod.rollback ?? []).map((b) => (
                         <div className="mod-versions-row" key={b.sha256}>
                           <span>
-                            Previous build v{b.version}
-                            {b.saved ? ` · kept ${new Date(b.saved).toLocaleDateString()}` : ""}
+                            {t("app.installed.previousBuild", { version: b.version })}
+                            {b.saved ? ` · ${t("app.installed.kept", { date: new Date(b.saved).toLocaleDateString() })}` : ""}
                           </span>
                           <button
                             type="button"
                             className="btn-ghost btn-sm"
                             disabled={state.storeBusyId === activeMod.file}
-                            title="Puts this build back (checked against its recorded SHA-256). Your settings stay as they are."
+                            title={t("app.installed.rollback.title")}
                             onClick={() => handleRollback(activeMod.file, b.sha256)}
                           >
-                            Roll back to v{b.version}
+                            {t("app.installed.rollback", { version: b.version })}
                           </button>
                         </div>
                       ))}
                       {(activeMod.retired ?? []).map((b) => (
                         <div className="mod-versions-row" key={b.sha256}>
                           <span>
-                            {b.name} v{b.version} is now part of this mod.
+                            {t("app.installed.retired", { mod: b.name, version: b.version })}
                           </span>
                           <button
                             type="button"
                             className="btn-ghost btn-sm"
                             disabled={state.storeBusyId === b.file}
-                            title={`Puts ${b.name} back and turns ${activeMod.displayName || activeMod.name} off`}
+                            title={t("app.installed.putBack.title", { mod: b.name, current: activeMod.displayName || activeMod.name })}
                             onClick={() => handleRollback(b.file, b.sha256)}
                           >
-                            Put back {b.name} v{b.version}
+                            {t("app.installed.putBack", { mod: b.name, version: b.version })}
                           </button>
                         </div>
                       ))}
                       {activeMod.storeId && (
                         <label className="mod-versions-row mod-versions-beta">
                           <span>
-                            Get beta versions
+                            {t("app.installed.beta")}
                             <small>
+                              {" · "}
                               {activeMod.betaVersion
-                                ? ` · beta v${activeMod.betaVersion} available`
-                                : " · no beta right now"}
+                                ? t("app.installed.beta.available", { version: activeMod.betaVersion })
+                                : t("app.installed.beta.none")}
                             </small>
                           </span>
                           <input
@@ -4621,7 +4757,7 @@ export default function App() {
                         key={activeMod.name}
                         ref={iframeRef}
                         className="mod-iframe"
-                        title={`${activeMod.name} interface`}
+                        title={t("app.installed.iframeTitle", { mod: activeMod.name })}
                         sandbox="allow-scripts"
                         srcDoc={injectViperModApi(activeMod.customUiHtml, activeMod.name)}
                         onLoad={() => {
@@ -4635,19 +4771,19 @@ export default function App() {
                       <div className="raw-editor">
                         <textarea
                           value={draftConfig}
-                          placeholder="# Mod settings (mods/<name>.toml)"
+                          placeholder={`# ${t("app.installed.rawPlaceholder", { file: "mods/<name>.toml" })}`}
                           onChange={(e) => setDraftConfig(e.target.value)}
                         />
                         <div className="editor-foot">
                           <span className="hint-text">
-                            Tip: a mod can also drop <code>mods/{activeMod.name}.ui.html</code> to provide its own custom interface here.
+                            {tx("app.installed.uiTip", { file: <code>mods/{activeMod.name}.ui.html</code> })}
                           </span>
                           <button
                             type="button"
                             className="btn-play btn-sm"
                             onClick={() => handleSaveModConfig(activeMod.name, draftConfig)}
                           >
-                            Save Settings
+                            {t("app.installed.saveSettings")}
                           </button>
                         </div>
                       </div>
@@ -4696,14 +4832,14 @@ export default function App() {
                         </div>
                         <div className="editor-foot">
                           <span className="hint-text">
-                            Saved to <code>mods/{activeMod.name}.toml</code> (applied next launch).
+                            {tx("app.installed.savedHint", { file: <code>mods/{activeMod.name}.toml</code> })}
                           </span>
                           <button
                             type="button"
                             className="btn-play btn-sm"
                             onClick={() => handleSaveModConfig(activeMod.name, serializeSimpleToml(draftEntries))}
                           >
-                            Save Settings
+                            {t("app.installed.saveSettings")}
                           </button>
                         </div>
                       </div>
@@ -4715,23 +4851,21 @@ export default function App() {
               <>
                 <div className="view-header">
                   <div>
-                    <h2>Mod Settings</h2>
-                    <p className="view-sub">
-                      Click any installed mod to configure its settings, or toggle mods on and off.
-                    </p>
+                    <h2>{t("app.nav.modSettings")}</h2>
+                    <p className="view-sub">{t("app.installed.sub")}</p>
                   </div>
                   <div className="view-actions">
                     {state.gameDir && (
                       <label
                         className="mod-beta-default"
-                        title="Mods you haven't chosen for get their beta versions too. Turning it off never downgrades a mod."
+                        title={t("app.installed.betaDefault.title")}
                       >
                         <input
                           type="checkbox"
                           checked={Boolean(state.betaModsDefault)}
                           onChange={(e) => handleSetBetaDefault(e.target.checked)}
                         />
-                        Beta versions for all mods
+                        {t("app.installed.betaDefault")}
                       </label>
                     )}
                     {state.installedMods.some((m) => m.hasUpdate) && (
@@ -4741,31 +4875,31 @@ export default function App() {
                         aria-disabled={!state.gameDir}
                         onClick={handleUpgradeAll}
                       >
-                        Update All
+                        {t("app.marketplace.updateAll")}
                       </button>
                     )}
                     <button
                       type="button"
                       className={`btn-ghost ${!state.gameDir ? "btn-needs-game" : ""}`}
                       aria-disabled={!state.gameDir}
-                      title={!state.gameDir ? "You need to select game exe first" : undefined}
+                      title={!state.gameDir ? t("app.gameDir.needed") : undefined}
                       onClick={handleOpenModsFolder}
                     >
-                      Open Mods Folder
+                      {t("app.installed.openModsFolder")}
                     </button>
                     <button
                       type="button"
                       className="btn-ghost"
                       onClick={() => send({ type: "mods_refresh" })}
                     >
-                      Refresh
+                      {t("app.common.refresh")}
                     </button>
                   </div>
                 </div>
 
                 {state.installedMods.length === 0 ? (
                   <div className="empty-state">
-                    No mods found in your mods folder yet. Visit the Mod Marketplace or drop a <code>.dll</code> into <code>mods/</code>.
+                    {tx("app.installed.empty", { dll: <code>.dll</code>, folder: <code>mods/</code> })}
                   </div>
                 ) : (
                   <>
@@ -4778,8 +4912,8 @@ export default function App() {
                       <input
                         type="text"
                         className="marketplace-search-input"
-                        placeholder="Search installed mods by name, author, tag, or description..."
-                        aria-label="Search installed mods"
+                        placeholder={t("app.installed.search.placeholder")}
+                        aria-label={t("app.installed.search.label")}
                         value={installedSearch}
                         onChange={(e) => setInstalledSearch(e.target.value)}
                         onKeyDown={(e) => {
@@ -4794,7 +4928,7 @@ export default function App() {
                         <button
                           type="button"
                           className="search-clear"
-                          aria-label="Clear search"
+                          aria-label={t("app.common.clearSearch")}
                           onClick={() => setInstalledSearch("")}
                         >
                           ×
@@ -4803,15 +4937,15 @@ export default function App() {
                     </div>
                     {installedSearch.trim() && (
                       <span className="installed-search-count" aria-live="polite">
-                        {filteredInstalled.length} of {installedRows.length}
+                        {t("app.installed.search.count", { shown: filteredInstalled.length, count: installedRows.length })}
                       </span>
                     )}
                   </div>
                   {filteredInstalled.length === 0 ? (
                     <div className="empty-state">
-                      No installed mod matches “{installedSearch.trim()}”.{" "}
+                      {t("app.installed.search.none", { query: installedSearch.trim() })}{" "}
                       <button type="button" className="btn-ghost btn-sm" onClick={() => setInstalledSearch("")}>
-                        Clear search
+                        {t("app.common.clearSearch")}
                       </button>
                     </div>
                   ) : (
@@ -4831,7 +4965,7 @@ export default function App() {
                             {thumbUrl ? (
                               <img
                                 src={thumbUrl}
-                                alt={`${title} thumbnail`}
+                                alt={t("app.marketplace.thumbnailAlt", { mod: title })}
                                 loading="lazy"
                                 onError={(e) => {
                                   e.currentTarget.style.display = "none";
@@ -4852,8 +4986,8 @@ export default function App() {
                                 type="button"
                                 className={`mod-fav-btn ${isFav ? "active" : ""}`}
                                 aria-pressed={isFav}
-                                aria-label={isFav ? `Remove ${title} from favorites` : `Add ${title} to favorites`}
-                                title={isFav ? "Remove from favorites" : "Add to favorites"}
+                                aria-label={isFav ? t("app.marketplace.fav.removeMod", { mod: title }) : t("app.marketplace.fav.addMod", { mod: title })}
+                                title={isFav ? t("app.marketplace.fav.remove") : t("app.marketplace.fav.add")}
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   toggleFavoriteMod(favId);
@@ -4874,7 +5008,7 @@ export default function App() {
                                 {m.file} · {formatSize(m.size)}
                               </span>
                               {m.native && (
-                                <span className="mod-native-note">{NATIVE_NOTE}</span>
+                                <span className="mod-native-note">{nativeNote()}</span>
                               )}
                             </div>
                             {!m.native && (
@@ -4910,10 +5044,8 @@ export default function App() {
           <div className="view guide-view">
             <div className="view-header">
               <div>
-                <h2>Create a Mod</h2>
-                <p className="view-sub">
-                  Copy this prompt into Claude Code, Cursor, Codex, or any coding agent and finish it with your idea.
-                </p>
+                <h2>{t("app.create.title")}</h2>
+                <p className="view-sub">{t("app.create.sub", { agents: "Claude Code, Cursor, Codex" })}</p>
               </div>
             </div>
 
@@ -4926,14 +5058,14 @@ export default function App() {
                     className="btn-play btn-sm"
                     onClick={() => copyText("prompt", CREATE_MOD_PROMPT)}
                   >
-                    {copiedKey === "prompt" ? "Copied!" : "Copy Prompt"}
+                    {copiedKey === "prompt" ? t("app.common.copied") : t("app.create.copyPrompt")}
                   </button>
                   <button
                     type="button"
                     className="btn-ghost"
                     onClick={() => send({ type: "open_url", url: REPO_URL })}
                   >
-                    Open Repo
+                    {t("app.create.openRepo")}
                   </button>
                 </div>
               </div>
@@ -4987,9 +5119,9 @@ export default function App() {
           <div className="view guide-view">
             <div className="view-header">
               <div>
-                <h2>Upload a Mod</h2>
+                <h2>{t("app.upload.title")}</h2>
                 <p className="view-sub">
-                  Submit your mod directly from the launcher. Uploads are tagged <strong>Suggestion</strong> (hidden from players until moderators review and approve them).
+                  {tx("app.upload.sub", { tag: <strong>Suggestion</strong> })}
                 </p>
               </div>
             </div>
@@ -4998,11 +5130,12 @@ export default function App() {
               {sugUpdatesId && (
                 <div className="saved-banner dev-update-banner">
                   <span>
-                    New version of <strong>{state.devAccount?.mods.find((m) => m.id === sugUpdatesId)?.name || sugUpdatesId}</strong>:
-                    it replaces the live mod once a moderator approves it.
+                    {tx("app.upload.newVersionOf", {
+                      mod: <strong>{state.devAccount?.mods.find((m) => m.id === sugUpdatesId)?.name || sugUpdatesId}</strong>,
+                    })}
                   </span>
                   <button type="button" className="btn-ghost btn-sm" onClick={() => setSugUpdatesId(null)}>
-                    Upload as a new mod instead
+                    {t("app.upload.asNewMod")}
                   </button>
                 </div>
               )}
@@ -5017,18 +5150,18 @@ export default function App() {
 
               <div className="upload-grid">
                 <div className="modal-field">
-                  <label htmlFor="sug-name">Mod Name *</label>
+                  <label htmlFor="sug-name">{t("app.upload.field.name")}</label>
                   <input
                     id="sug-name"
                     className="modal-input"
                     type="text"
-                    placeholder="e.g. Spotify FM"
+                    placeholder={t("app.common.example", { example: "Spotify FM" })}
                     value={sugName}
                     onChange={(e) => setSugName(e.target.value)}
                   />
                 </div>
                 <div className="modal-field">
-                  <label htmlFor="sug-ver">Version *</label>
+                  <label htmlFor="sug-ver">{t("app.upload.field.version")}</label>
                   <input
                     id="sug-ver"
                     className="modal-input mono"
@@ -5039,34 +5172,34 @@ export default function App() {
                   />
                 </div>
                 <div className="modal-field full">
-                  <label htmlFor="sug-desc">Description *</label>
+                  <label htmlFor="sug-desc">{t("app.upload.field.description")}</label>
                   <input
                     id="sug-desc"
                     className="modal-input"
                     type="text"
-                    placeholder="What does your mod do?"
+                    placeholder={t("app.upload.field.description.placeholder")}
                     value={sugDesc}
                     onChange={(e) => setSugDesc(e.target.value)}
                   />
                 </div>
                 <div className="modal-field">
-                  <label htmlFor="sug-author">Author Name *</label>
+                  <label htmlFor="sug-author">{t("app.upload.field.author")}</label>
                   <input
                     id="sug-author"
                     className="modal-input"
                     type="text"
-                    placeholder="Your handle or name"
+                    placeholder={t("app.upload.field.author.placeholder")}
                     value={sugAuthor}
                     onChange={(e) => setSugAuthor(e.target.value)}
                   />
                 </div>
                 <div className="modal-field">
-                  <label htmlFor="sug-discord-user">Discord Username *</label>
+                  <label htmlFor="sug-discord-user">{t("app.upload.field.discord")}</label>
                   <input
                     id="sug-discord-user"
                     className="modal-input"
                     type="text"
-                    placeholder="e.g. your_name"
+                    placeholder={t("app.common.example", { example: "your_name" })}
                     autoComplete="off"
                     spellCheck={false}
                     aria-invalid={Boolean(sugDiscordUser.trim() && sugDiscordError)}
@@ -5078,43 +5211,43 @@ export default function App() {
                   ) : (
                     <span className="field-hint">
                       {sugUpdatesId && !sugUpdatesMod?.discordUsername
-                        ? "Required to upload a new version: this mod has no Discord username on file yet."
-                        : "Only moderators see it, to reach you about your mod."}
+                        ? t("app.upload.field.discord.requiredUpdate")
+                        : t("app.upload.field.discord.hint")}
                     </span>
                   )}
                 </div>
                 <FilePickerField
-                  label="Release DLL *"
+                  label={t("app.upload.field.dll")}
                   target="suggestion_dll"
                   accept=".dll"
-                  emptyLabel="Choose mod .dll file"
-                  hint="Compiled Windows DLL"
+                  emptyLabel={t("app.upload.field.dll.empty")}
+                  hint={t("app.upload.field.dll.hint")}
                   value={sugDll}
                   isNative={isNative}
                   onChange={setSugDll}
                 />
                 <FilePickerField
-                  label="Config UI HTML (optional)"
+                  label={t("app.upload.field.ui")}
                   target="suggestion_ui"
                   accept=".html,.htm"
-                  emptyLabel="Choose .ui.html file"
-                  hint="Optional custom settings UI"
+                  emptyLabel={t("app.upload.field.ui.empty")}
+                  hint={t("app.upload.field.ui.hint")}
                   value={sugUi}
                   isNative={isNative}
                   onChange={setSugUi}
                 />
                 <FilePickerField
-                  label={sugThumbRequired ? "Thumbnail Image *" : "New Thumbnail Image (optional)"}
+                  label={sugThumbRequired ? t("app.upload.field.thumb") : t("app.upload.field.thumb.optional")}
                   target="suggestion_thumb"
                   accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
-                  emptyLabel={sugThumbRequired ? "Choose thumbnail image" : "Keep the current thumbnail"}
-                  hint="PNG, JPG, or WebP"
+                  emptyLabel={sugThumbRequired ? t("app.upload.field.thumb.empty") : t("app.upload.field.thumb.keep")}
+                  hint={t("app.upload.field.thumb.hint")}
                   value={sugThumb}
                   isNative={isNative}
                   onChange={setSugThumb}
                 />
                 <div className="modal-field">
-                  <label htmlFor="sug-source">GitHub Source Repo *</label>
+                  <label htmlFor="sug-source">{t("app.upload.field.source")}</label>
                   <input
                     id="sug-source"
                     className="modal-input"
@@ -5135,33 +5268,33 @@ export default function App() {
                   {sugSource.trim() && sugSourceError ? (
                     <span className="field-error">{sugSourceError}</span>
                   ) : (
-                    <span className="field-hint">{GITHUB_SOURCE_HINT}</span>
+                    <span className="field-hint">{githubSourceHint()}</span>
                   )}
                 </div>
                 <div className="modal-field">
-                  <label htmlFor="sug-gh">Author GitHub</label>
+                  <label htmlFor="sug-gh">{t("app.upload.field.github")}</label>
                   <input
                     id="sug-gh"
                     className="modal-input"
                     type="text"
-                    placeholder="Filled from the source repo"
+                    placeholder={t("app.upload.field.github.placeholder")}
                     value={sugGithub}
                     onChange={(e) => setSugGithub(e.target.value)}
                   />
-                  <span className="field-hint">Filled in from the GitHub source repo's owner.</span>
+                  <span className="field-hint">{t("app.upload.field.github.hint")}</span>
                 </div>
               </div>
 
               <details className="upload-optional">
-                <summary>Optional</summary>
+                <summary>{t("app.common.optional")}</summary>
                 <div className="upload-grid">
                   <div className="modal-field full">
-                    <label htmlFor="sug-video">Demo Video URL</label>
+                    <label htmlFor="sug-video">{t("app.upload.field.video")}</label>
                     <input
                       id="sug-video"
                       className="modal-input"
                       type="text"
-                      placeholder="https://youtube.com/... or streamable link"
+                      placeholder={t("app.upload.field.video.placeholder", { example: "https://youtube.com/..." })}
                       value={sugVideo}
                       onChange={(e) => setSugVideo(e.target.value)}
                     />
@@ -5172,8 +5305,8 @@ export default function App() {
               <div className="editor-foot">
                 <span className="hint-text">
                   {sugMissing.length
-                    ? `Still needed: ${sugMissing.join(", ")}.`
-                    : <>Uploaded directly to the VIper Mod Library under the <code>Suggestion</code> tag for moderator review.</>}
+                    ? t("app.upload.stillNeeded", { fields: new (Intl as any).ListFormat(getLanguage(), { type: "conjunction" }).format(sugMissing) })
+                    : tx("app.upload.footer", { tag: <code>Suggestion</code> })}
                 </span>
                 <button
                   type="button"
@@ -5181,7 +5314,7 @@ export default function App() {
                   disabled={Boolean(state.suggestionSubmitting) || sugMissing.length > 0}
                   onClick={handleSubmitSuggestion}
                 >
-                  {state.suggestionSubmitting ? "Uploading..." : "Submit Mod Suggestion"}
+                  {state.suggestionSubmitting ? t("app.upload.uploading") : t("app.upload.submit")}
                 </button>
               </div>
             </section>

@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { FilePickerField, formatCount, GITHUB_SOURCE_HINT, githubSourceError, modMonogram, send, type StoreModItem } from "./App";
+import { FilePickerField, formatCount, githubSourceError, githubSourceHint, modMonogram, send, type StoreModItem } from "./App";
+import { getLanguage, t, tn, tx } from "./i18n";
 
 export interface DevPendingUpload {
   id: string;
@@ -55,16 +56,18 @@ function authorName(a: StoreModItem["author"]): string {
   return typeof a === "string" ? a : a?.name || "";
 }
 
-export const GITHUB_SOURCE_REQUIRED_NOTICE =
-  "Add a GitHub source link: it's required for your next update. Players use it to read the code and send pull requests.";
+export function githubSourceRequiredNotice(): string {
+  return t("mymods.source.requiredNotice");
+}
 
 function timeAgo(iso: string): string {
-  const t = Date.parse(iso);
-  if (!t) return "";
-  const s = Math.max(0, (Date.now() - t) / 1000);
-  if (s < 3600) return `${Math.max(1, Math.round(s / 60))} min ago`;
-  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
-  return `${Math.round(s / 86400)} d ago`;
+  const when = Date.parse(iso);
+  if (!when) return "";
+  const s = Math.max(0, (Date.now() - when) / 1000);
+  const rtf = new Intl.RelativeTimeFormat(getLanguage(), { numeric: "always", style: "short" });
+  if (s < 3600) return rtf.format(-Math.max(1, Math.round(s / 60)), "minute");
+  if (s < 86400) return rtf.format(-Math.round(s / 3600), "hour");
+  return rtf.format(-Math.round(s / 86400), "day");
 }
 
 export function MyMods(p: Props) {
@@ -110,26 +113,20 @@ export function MyMods(p: Props) {
       <div className="view guide-view">
         <div className="view-header">
           <div>
-            <h2>My Mods</h2>
-            <p className="view-sub">Manage the mods you publish on the VIper Marketplace: edit listings, swap thumbnails, ship new versions and watch downloads.</p>
+            <h2>{t("mymods.title")}</h2>
+            <p className="view-sub">{t("mymods.signIn.subtitle")}</p>
           </div>
         </div>
         <section className="card dev-signin-card">
-          <h3>New here?</h3>
-          <p className="guide-text">
-            Upload your first mod. This launcher remembers you as its developer, so the mod and its downloads show
-            up here.
-          </p>
+          <h3>{t("mymods.signIn.newHeading")}</h3>
+          <p className="guide-text">{t("mymods.signIn.newText")}</p>
           <button type="button" className="btn-play btn-sm" onClick={p.onUploadNew}>
-            Upload a Mod
+            {t("mymods.signIn.uploadFirst")}
           </button>
         </section>
         <section className="card dev-signin-card">
-          <h3>Already a developer?</h3>
-          <p className="guide-text">
-            Paste your developer token: it starts with <code>vpr_</code>. Find it in My Mods on your other PC
-            (Show token), or ask a moderator for one for a mod you already published.
-          </p>
+          <h3>{t("mymods.signIn.existingHeading")}</h3>
+          <p className="guide-text">{tx("mymods.signIn.existingText", { prefix: <code>vpr_</code> })}</p>
           {p.error && <div className="card status-card error"><p className="status-primary">{p.error}</p></div>}
           <div className="dev-token-row">
             <input
@@ -148,7 +145,7 @@ export function MyMods(p: Props) {
               disabled={!tokenInput.trim()}
               onClick={() => send({ type: "dev_sign_in", token: tokenInput.trim() })}
             >
-              Sign In
+              {t("mymods.signIn.button")}
             </button>
           </div>
         </section>
@@ -162,56 +159,61 @@ export function MyMods(p: Props) {
     <div className="view marketplace-view">
       <div className="view-header">
         <div>
-          <h2>My Mods</h2>
+          <h2>{t("mymods.title")}</h2>
           <p className="view-sub">
             {a ? (
               <>
-                Signed in as <strong>{a.name}</strong> · {a.mods.length} live · {a.pending.length} in review
-                {rejected.length > 0 ? ` · ${rejected.length} rejected` : ""} ·{" "}
-                <strong>{a.totalDownloads.toLocaleString("en-US")}</strong> total downloads
+                {tx("mymods.summary.signedInAs", { name: <strong>{a.name}</strong> })} · {tn("mymods.summary.live", a.mods.length)} ·{" "}
+                {tn("mymods.summary.inReview", a.pending.length)}
+                {rejected.length > 0 ? ` · ${tn("mymods.summary.rejected", rejected.length)}` : ""} ·{" "}
+                {tx(
+                  "mymods.summary.totalDownloads",
+                  { count: <strong>{a.totalDownloads.toLocaleString(getLanguage())}</strong> },
+                  a.totalDownloads,
+                )}
               </>
             ) : p.loading ? (
-              "Loading your mods..."
+              t("mymods.summary.loading")
             ) : (
-              "Your developer account"
+              t("mymods.summary.account")
             )}
           </p>
         </div>
         <div className="view-actions">
           <button type="button" className="btn-secondary" onClick={p.onUploadNew}>
-            Upload New Mod
+            {t("mymods.action.uploadNew")}
           </button>
           <button type="button" className="btn-ghost" disabled={p.loading} onClick={() => send({ type: "dev_refresh" })}>
-            {p.loading ? "Refreshing..." : "Refresh"}
+            {p.loading ? t("mymods.action.refreshing") : t("mymods.action.refresh")}
           </button>
         </div>
       </div>
 
       {p.error && (
         <div className="card status-card error">
-          <p className="status-primary">{unauthorized ? "This developer token is no longer valid" : "Could not load My Mods"}</p>
+          <p className="status-primary">{unauthorized ? t("mymods.error.tokenInvalid") : t("mymods.error.loadFailed")}</p>
           <p className="status-secondary">{p.error}</p>
           {unauthorized && (
             <button type="button" className="btn-ghost btn-sm" onClick={() => send({ type: "dev_sign_out" })}>
-              Sign out
+              {t("mymods.action.signOut")}
             </button>
           )}
         </div>
       )}
 
       {a && a.mods.length === 0 && a.pending.length === 0 && rejected.length === 0 && (
-        <div className="empty-state">No mods yet. Upload one and it shows here while it is reviewed.</div>
+        <div className="empty-state">{t("mymods.empty")}</div>
       )}
 
       {a && a.mods.length > 0 && (
         <>
-          <div className="nav-section-label dev-section-label">Live on the Marketplace</div>
+          <div className="nav-section-label dev-section-label">{t("mymods.section.live")}</div>
           <div className="mod-grid">
             {a.mods.map((m) => (
               <article key={m.id} className="mod-poster-card" onClick={() => openEdit(m)}>
                 <div className="mod-poster-media">
                   {m.thumbnailUrl ? (
-                    <img src={m.thumbnailUrl} alt={`${m.name} thumbnail`} loading="lazy" />
+                    <img src={m.thumbnailUrl} alt={t("mymods.card.thumbnailAlt", { name: m.name })} loading="lazy" />
                   ) : (
                     <div className="mod-thumb-fallback">
                       <span className="mod-thumb-monogram">{modMonogram(m.name)}</span>
@@ -220,7 +222,7 @@ export function MyMods(p: Props) {
                   <div className="mod-poster-top">
                     <span className="installed-pill">v{m.version}</span>
                   </div>
-                  <span className="dl-badge" title={`${m.downloads.toLocaleString("en-US")} downloads`}>
+                  <span className="dl-badge" title={tn("mymods.card.downloads", m.downloads)}>
                     <DownloadIcon />
                     {formatCount(m.downloads)}
                   </span>
@@ -229,14 +231,14 @@ export function MyMods(p: Props) {
                 <div className="mod-poster-footer">
                   <div className="mod-poster-title-wrap">
                     <h3>{m.name}</h3>
-                    <span className="mod-poster-author">Click to edit</span>
+                    <span className="mod-poster-author">{t("mymods.card.clickToEdit")}</span>
                   </div>
                 </div>
                 {m.needsGithubSource && (
                   <div className="dev-source-banner" role="alert" onClick={(e) => e.stopPropagation()}>
-                    <span>{GITHUB_SOURCE_REQUIRED_NOTICE}</span>
+                    <span>{githubSourceRequiredNotice()}</span>
                     <button type="button" className="btn-play btn-sm" onClick={() => openEdit(m, true)}>
-                      Add GitHub link
+                      {t("mymods.source.addLink")}
                     </button>
                   </div>
                 )}
@@ -248,7 +250,7 @@ export function MyMods(p: Props) {
 
       {a && a.pending.length > 0 && (
         <>
-          <div className="nav-section-label dev-section-label">In review</div>
+          <div className="nav-section-label dev-section-label">{t("mymods.section.inReview")}</div>
           <div className="dev-pending-list">
             {a.pending.map((s) => {
               const target = s.updatesModId ? a.mods.find((m) => m.id === s.updatesModId) : null;
@@ -260,11 +262,11 @@ export function MyMods(p: Props) {
                   <div className="dev-pending-main">
                     <strong>{s.name}</strong> <span className="mono">v{s.version}</span>
                     <div className="mod-meta">
-                      <span>{target ? `New version of ${target.name}` : "New mod"}</span>
+                      <span>{target ? t("mymods.pending.newVersionOf", { name: target.name }) : t("mymods.pending.newMod")}</span>
                       <span>·</span>
-                      <span>uploaded {timeAgo(s.submittedAt)}</span>
+                      <span>{t("mymods.pending.uploaded", { timeAgo: timeAgo(s.submittedAt) })}</span>
                       <span>·</span>
-                      <span>waiting for a moderator</span>
+                      <span>{t("mymods.pending.waiting")}</span>
                     </div>
                   </div>
                   <button
@@ -272,12 +274,12 @@ export function MyMods(p: Props) {
                     className="btn-ghost btn-danger btn-sm"
                     disabled={p.busy}
                     onClick={() => {
-                      if (window.confirm(`Withdraw ${s.name} v${s.version}? Its upload is deleted.`)) {
+                      if (window.confirm(t("mymods.pending.withdrawConfirm", { name: s.name, version: s.version }))) {
                         send({ type: "dev_withdraw", id: s.id });
                       }
                     }}
                   >
-                    Withdraw
+                    {t("mymods.pending.withdraw")}
                   </button>
                 </div>
               );
@@ -288,7 +290,7 @@ export function MyMods(p: Props) {
 
       {a && rejected.length > 0 && (
         <>
-          <div className="nav-section-label dev-section-label">Rejected</div>
+          <div className="nav-section-label dev-section-label">{t("mymods.section.rejected")}</div>
           <div className="dev-pending-list">
             {rejected.map((r) => {
               const target = r.updatesModId ? a.mods.find((m) => m.id === r.updatesModId) : null;
@@ -301,19 +303,19 @@ export function MyMods(p: Props) {
                     <div className="dev-rejected-head">
                       <strong>{r.name}</strong>
                       {r.version && <span className="mono">v{r.version}</span>}
-                      <span className="dev-rejected-badge">Rejected</span>
+                      <span className="dev-rejected-badge">{t("mymods.rejected.badge")}</span>
                     </div>
                     <div className="mod-meta">
-                      <span>{target ? `Update for ${target.name}` : "New mod"}</span>
+                      <span>{target ? t("mymods.rejected.updateFor", { name: target.name }) : t("mymods.pending.newMod")}</span>
                       {r.rejectedAt && (
                         <>
                           <span>·</span>
-                          <span>rejected {timeAgo(r.rejectedAt)}</span>
+                          <span>{t("mymods.rejected.when", { timeAgo: timeAgo(r.rejectedAt) })}</span>
                         </>
                       )}
                     </div>
                     <p className="dev-rejected-note">
-                      {r.reason?.trim() ? r.reason : "Rejected by a moderator (no note provided)."}
+                      {r.reason?.trim() ? r.reason : t("mymods.rejected.noNote")}
                     </p>
                   </div>
                   <button
@@ -322,7 +324,7 @@ export function MyMods(p: Props) {
                     disabled={p.busy}
                     onClick={() => send({ type: "dev_dismiss_rejected", id: r.id })}
                   >
-                    Dismiss
+                    {t("mymods.rejected.dismiss")}
                   </button>
                 </div>
               );
@@ -333,38 +335,35 @@ export function MyMods(p: Props) {
 
       <section className="card dev-token-card">
         <div>
-          <strong>Developer token</strong>
-          <p className="guide-text">
-            Kept for this user on this PC (in Windows Credential Manager, on Windows). Paste it into My Mods on
-            another PC to manage your mods there. Anyone with it can edit your listings: keep it private.
-          </p>
+          <strong>{t("mymods.token.heading")}</strong>
+          <p className="guide-text">{t("mymods.token.text")}</p>
           {p.tokenShown && <code className="dev-token-value">{p.tokenShown}</code>}
         </div>
         <div className="view-actions">
           {p.tokenShown ? (
             <>
               <button type="button" className="btn-secondary btn-sm" onClick={() => p.copyText("dev-token", p.tokenShown || "")}>
-                {p.copiedKey === "dev-token" ? "Copied" : "Copy"}
+                {p.copiedKey === "dev-token" ? t("mymods.token.copied") : t("mymods.token.copy")}
               </button>
               <button type="button" className="btn-ghost btn-sm" onClick={() => send({ type: "dev_show_token", show: false })}>
-                Hide
+                {t("mymods.token.hide")}
               </button>
             </>
           ) : (
             <button type="button" className="btn-ghost btn-sm" onClick={() => send({ type: "dev_show_token", show: true })}>
-              Show token
+              {t("mymods.token.show")}
             </button>
           )}
           <button
             type="button"
             className="btn-ghost btn-danger btn-sm"
             onClick={() => {
-              if (window.confirm("Sign out of My Mods on this PC? Copy your token first if you have no other copy.")) {
+              if (window.confirm(t("mymods.token.signOutConfirm"))) {
                 send({ type: "dev_sign_out" });
               }
             }}
           >
-            Sign out
+            {t("mymods.action.signOut")}
           </button>
         </div>
       </section>
@@ -375,32 +374,32 @@ export function MyMods(p: Props) {
             <div className="mod-inspect-body">
             <div className="mod-inspect-head">
               <div>
-                <h3>Edit {editing.name}</h3>
+                <h3>{t("mymods.edit.title", { name: editing.name })}</h3>
                 <div className="mod-meta">
                   <span>v{editing.version}</span>
                   <span>·</span>
-                  <span>{editing.downloads.toLocaleString("en-US")} downloads</span>
+                  <span>{tn("mymods.card.downloads", editing.downloads)}</span>
                   <span>·</span>
-                  <span>text and thumbnail go live at once</span>
+                  <span>{t("mymods.edit.liveAtOnce")}</span>
                 </div>
               </div>
             </div>
             {editing.needsGithubSource && (
               <div className="dev-source-banner in-modal" role="alert">
-                <span>{GITHUB_SOURCE_REQUIRED_NOTICE} Paste your public repo link below and save.</span>
+                <span>{t("mymods.source.requiredNoticeInModal")}</span>
               </div>
             )}
             <div className="upload-grid">
               <div className="modal-field">
-                <label htmlFor="dev-name">Name *</label>
+                <label htmlFor="dev-name">{t("mymods.edit.nameLabel")}</label>
                 <input id="dev-name" className="modal-input" value={fName} onChange={(e) => setFName(e.target.value)} />
               </div>
               <div className="modal-field">
-                <label htmlFor="dev-author">Author name</label>
+                <label htmlFor="dev-author">{t("mymods.edit.authorLabel")}</label>
                 <input id="dev-author" className="modal-input" value={fAuthor} onChange={(e) => setFAuthor(e.target.value)} />
               </div>
               <div className="modal-field full">
-                <label htmlFor="dev-desc">Description *</label>
+                <label htmlFor="dev-desc">{t("mymods.edit.descriptionLabel")}</label>
                 <textarea
                   id="dev-desc"
                   className="modal-input"
@@ -411,7 +410,7 @@ export function MyMods(p: Props) {
                 />
               </div>
               <div className="modal-field">
-                <label htmlFor="dev-source">GitHub Source Repo *</label>
+                <label htmlFor="dev-source">{t("mymods.edit.sourceLabel")}</label>
                 <input
                   id="dev-source"
                   className="modal-input"
@@ -427,20 +426,20 @@ export function MyMods(p: Props) {
                 {fSourceError ? (
                   <span className="field-error">{fSourceError}</span>
                 ) : (
-                  <span className="field-hint">{GITHUB_SOURCE_HINT}</span>
+                  <span className="field-hint">{githubSourceHint()}</span>
                 )}
               </div>
               <div className="modal-field">
-                <label htmlFor="dev-license">License</label>
+                <label htmlFor="dev-license">{t("mymods.edit.licenseLabel")}</label>
                 <input id="dev-license" className="modal-input" value={fLicense} onChange={(e) => setFLicense(e.target.value)} />
               </div>
               <div className="modal-field full">
                 <FilePickerField
-                  label="New thumbnail (optional)"
+                  label={t("mymods.edit.thumbLabel")}
                   target="dev_thumb"
                   accept=".png,.jpg,.jpeg,.webp"
-                  emptyLabel="Keep the current thumbnail"
-                  hint="PNG, JPG or WebP, 4:3 looks best, up to 4 MB."
+                  emptyLabel={t("mymods.edit.thumbKeep")}
+                  hint={t("mymods.edit.thumbHint")}
                   value={p.thumbPath}
                   isNative={p.isNative}
                   onChange={p.setThumbPath}
@@ -457,11 +456,11 @@ export function MyMods(p: Props) {
                   p.onUploadVersion(editing);
                 }}
               >
-                Upload New Version...
+                {t("mymods.edit.uploadVersion")}
               </button>
               <span style={{ flex: 1 }} />
               <button type="button" className="btn-ghost" onClick={() => setEditId(null)}>
-                Cancel
+                {t("mymods.edit.cancel")}
               </button>
               <button
                 type="button"
@@ -469,7 +468,7 @@ export function MyMods(p: Props) {
                 disabled={p.busy || !fName.trim() || !fDesc.trim() || Boolean(fSourceError)}
                 onClick={saveEdit}
               >
-                {p.busy ? "Saving..." : "Save"}
+                {p.busy ? t("mymods.edit.saving") : t("mymods.edit.save")}
               </button>
             </div>
           </div>

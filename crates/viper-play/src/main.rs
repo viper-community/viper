@@ -36,6 +36,10 @@ pub static NvOptimusEnablement: u32 = 1;
 #[no_mangle]
 pub static AmdPowerXpressRequestHighPerformance: i32 = 1;
 
+// First, so `tr!`/`trn!` are in scope in every module below.
+#[macro_use]
+#[allow(dead_code)]
+mod i18n;
 mod beta_logs;
 #[cfg(windows)]
 mod d3d12;
@@ -232,7 +236,8 @@ fn patch_only(game: Option<PathBuf>) -> i32 {
     }
 }
 
-/// What the launcher does, step by step, as the window (or the console) shows it.
+/// What the launcher does, step by step, as the console log shows it (English; the window shows
+/// [`STEP_KEYS`] in the player's language).
 const STEPS: [&str; 6] = [
     "Checking for updates",
     "Finding your game",
@@ -240,6 +245,16 @@ const STEPS: [&str; 6] = [
     "Downloading default emulator",
     "Patching VIctory to allow modded game exe",
     "Starting the game",
+];
+/// The window's step names, as `native.*` keys, in [`STEPS`]' order.
+#[cfg_attr(not(windows), allow(dead_code))]
+const STEP_KEYS: [&str; 6] = [
+    "native.step.checkUpdates",
+    "native.step.findGame",
+    "native.step.addMods",
+    "native.step.downloadEmulator",
+    "native.step.patchVictory",
+    "native.step.startGame",
 ];
 const STEP_UPDATE: usize = 0;
 const STEP_FIND: usize = 1;
@@ -344,7 +359,7 @@ impl Report for ui::Progress {
     fn wait_for_game(&self, step: usize, status: &str) -> Result<PathBuf, String> {
         println!("waiting for game exe: {status}");
         ui::Progress::wait_for_game(self, step, status)
-            .ok_or_else(|| "no game executable chosen".to_string())
+            .ok_or_else(|| tr!("native.launch.noGameChosen"))
     }
     fn picked_game_exe(&self) -> Option<PathBuf> {
         ui::Progress::picked_game_exe(self)
@@ -428,12 +443,14 @@ impl Report for Lines {
 fn launcher(args: &[OsString]) -> i32 {
     let log = ui::log_to_file();
     let since = std::time::SystemTime::now();
-    let window = ui::Progress::open("VIper", &STEPS, &log);
+    let step_names: Vec<String> = STEP_KEYS.iter().map(|k| tr!(k)).collect();
+    let step_names: Vec<&str> = step_names.iter().map(String::as_str).collect();
+    let window = ui::Progress::open("VIper", &step_names, &log);
     let (code, text) = match run(args, &window) {
         // The window closed itself when the game's window came up; the game has ended now.
         Ok(0) => return 0,
         Ok(code) => (code, system::explain_stop(code, since, &log)),
-        Err(e) => (1, format!("{e}\n\nDetails: {}", log.display())),
+        Err(e) => (1, tr!("native.launch.errorDetails", error = e, log = log.display())),
     };
     if !window.fail(text) {
         return code;
@@ -442,7 +459,7 @@ fn launcher(args: &[OsString]) -> i32 {
     match switch_version(args) {
         Ok(code) => code,
         Err(e) => {
-            ui::Progress::open("VIper", &[], &log).fail(format!("Could not switch versions: {e}"));
+            ui::Progress::open("VIper", &[], &log).fail(tr!("native.launch.switchFailed", error = e));
             1
         }
     }
@@ -472,10 +489,10 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
             Some("--no-mods") => no_mods = true,
             Some("--offline") => cli_offline = true,
             Some("--runtime") => {
-                runtime = Some(it.next().ok_or("--runtime needs the path of a victory.exe")?.into());
+                runtime = Some(it.next().ok_or_else(|| tr!("native.launch.runtimeNeedsPath"))?.into());
             }
-            Some(s) if s.starts_with('-') => return Err(format!("Unknown option {s}. Run \"viper --help\" for the options.")),
-            _ if game.is_some() => return Err("More than one game file was given.".into()),
+            Some(s) if s.starts_with('-') => return Err(tr!("native.launch.unknownOption", option = s)),
+            _ if game.is_some() => return Err(tr!("native.launch.moreThanOneGame")),
             _ => game = Some(PathBuf::from(a)),
         }
     }
@@ -484,6 +501,7 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
     let was_beta = viper_patch::update::is_beta_tester(&program_dir);
     let offline_mode = viper_patch::update::offline_mode(&program_dir) || cli_offline;
     r.set_beta(was_beta, &program_dir);
+    i18n::init(&program_dir);
     r.set_show_console(viper_patch::update::show_console(&program_dir));
     r.set_offline_mode(offline_mode);
     r.set_custom_runtime(
@@ -546,16 +564,18 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
             let local = std::path::absolute(&local).unwrap_or(local);
             let dir = local.parent().map(PathBuf::from).unwrap_or_default();
             r.set_game_dir(&dir);
+            i18n::set_game_dir(&dir);
             r.step(STEP_FIND);
-            r.status(&format!("Found {}", local.display()));
+            r.status(&tr!("native.launch.found", path = local.display()));
             game = Some(local);
         }
     } else if let Some(ref g) = game {
         let abs = std::path::absolute(g).unwrap_or_else(|_| g.clone());
         let dir = abs.parent().map(PathBuf::from).unwrap_or_default();
         r.set_game_dir(&dir);
+            i18n::set_game_dir(&dir);
         r.step(STEP_FIND);
-        r.status(&format!("Found {}", abs.display()));
+        r.status(&tr!("native.launch.found", path = abs.display()));
         game = Some(abs);
     }
 
@@ -567,7 +587,7 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
             r.check_update_async(&program_dir);
         } else if !auto_play {
             r.step(STEP_UPDATE);
-            r.status("Looking for a newer VIper...");
+            r.status(&tr!("native.launch.lookingForUpdate"));
             if let Some(code) = update(args, true, false, false)? {
                 return Ok(code);
             }
@@ -585,8 +605,8 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
     if interactive {
         #[cfg_attr(not(windows), allow(unused_mut))]
         let mut text = vec![match &game {
-            Some(g) => format!("Ready: {}", g.file_name().unwrap_or_default().to_string_lossy()),
-            None => "Press Play when ready — you'll be asked to choose your game .exe.".to_string(),
+            Some(g) => tr!("native.launch.ready", file = g.file_name().unwrap_or_default().to_string_lossy()),
+            None => tr!("native.launch.pressPlayChooseExe"),
         }];
         #[cfg(windows)]
         text.push(system::controls());
@@ -598,14 +618,14 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
         match r.choose(&text.join("\n"), &mods_dir_hint) {
             Choice::UpdateAndPlay => {
                 r.step(STEP_UPDATE);
-                r.status("Downloading and installing VIper update...");
+                r.status(&tr!("native.update.installing"));
                 if let Some(code) = update(args, false, true, false)? {
                     return Ok(code);
                 }
             }
             Choice::UpdateOnly => {
                 r.step(STEP_UPDATE);
-                r.status("Downloading and installing VIper update...");
+                r.status(&tr!("native.update.installing"));
                 if let Some(code) = update(args, false, false, true)? {
                     return Ok(code);
                 }
@@ -618,7 +638,7 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
         }
         if !was_beta && viper_patch::update::is_beta_tester(&program_dir) {
             r.step(STEP_UPDATE);
-            r.status("Checking for beta updates...");
+            r.status(&tr!("native.launch.checkingBetaUpdates"));
             if let Some(code) = update(args, true, false, false)? {
                 return Ok(code);
             }
@@ -629,7 +649,7 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
         Some(p) => p,
         None => {
             r.step(STEP_FIND);
-            let mut prompt = "Game executable not found in this folder. Choose your game .exe file to continue.".to_string();
+            let mut prompt = tr!("native.launch.gameExeNotFound");
             loop {
                 let picked = r.wait_for_game(STEP_FIND, &prompt)?;
                 match find::validate_game(&picked) {
@@ -638,11 +658,12 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
                         let dir = abs.parent().map(PathBuf::from).unwrap_or_default();
                         let _ = viper_patch::update::set_saved_game_exe(&program_dir, &abs);
                         r.set_game_dir(&dir);
-                        r.status(&format!("Found {}", abs.display()));
+            i18n::set_game_dir(&dir);
+                        r.status(&tr!("native.launch.found", path = abs.display()));
                         break abs;
                     }
                     Err(e) => {
-                        prompt = format!("{e}\nChoose the supported game .exe file to continue.");
+                        prompt = tr!("native.launch.chooseSupportedExe", error = e);
                     }
                 }
             }
@@ -661,9 +682,9 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
         let assigned = keybinds::ensure_auto_assigned_menu_keys(&viper_patch::mods::dir(&game_dir));
         if !assigned.is_empty() {
             let summary: Vec<String> = assigned.iter().map(|(stem, k)| format!("{stem} -> {k}")).collect();
-            r.status(&format!("Assigned menu keys: {}", summary.join(", ")));
+            r.status(&tr!("native.launch.assignedMenuKeys", keys = summary.join(", ")));
         }
-        r.status("Linking the mods in your mods folder into a copy of the game...\nYour original file is not changed.");
+        r.status(&tr!("native.launch.linkingMods"));
         let patched = easy::ensure_patched(&game)?;
         std::path::absolute(&patched).unwrap_or(patched)
     };
@@ -809,10 +830,9 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
             let install = leila::this_install_dir();
             let engine = install.as_deref().and_then(|i| leila::engine_for(rt, i));
             Some(engine.ok_or_else(|| {
-                format!(
-                    "Leila's engine is not unpacked yet ({}): open Leila's launcher once, press Play, \
-                     then start the game from VIper again.",
-                    install
+                tr!(
+                    "native.launch.leilaEngineMissing",
+                    path = install
                         .map(|i| i.join("engine").join("leila.exe").display().to_string())
                         .unwrap_or_else(|| "no %LOCALAPPDATA%".into())
                 )
@@ -823,7 +843,7 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
     let launch_victory = match victory_source {
         Some(rt) => {
             r.step(STEP_PATCH_VICTORY);
-            r.status("Patching runtime to allow modded game exe...");
+            r.status(&tr!("native.launch.patchingRuntime"));
             let resolved = victory_patch::resolve_runtime_exe(leila_engine.as_deref().unwrap_or(rt));
             if resolved != rt {
                 println!(
@@ -891,21 +911,21 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
     notes.extend(system::preflight(active_managed, gpu_pref_set));
     notes.push(match &chosen_runtime {
         ChosenRuntime::Victory(rt) if vodka_rt => {
-            format!("Starting the game with VODKA ({})...", rt.display())
+            tr!("native.launch.startingWithVodka", path = rt.display())
         }
         ChosenRuntime::Victory(rt) if leila_rt => {
-            format!("Starting the game with Leila ({})...", rt.display())
+            tr!("native.launch.startingWithLeila", path = rt.display())
         }
-        ChosenRuntime::Victory(rt) => format!("Starting the game with {}...", rt.display()),
-        ChosenRuntime::Custom { name, .. } => format!("Starting the game with {name}..."),
+        ChosenRuntime::Victory(rt) => tr!("native.launch.startingWith", runtime = rt.display()),
+        ChosenRuntime::Custom { name, .. } => tr!("native.launch.startingWith", runtime = name),
         ChosenRuntime::Managed {
             runtime: rt,
             pinned_tag: Some(tag),
-        } => format!("Starting the game with {} {tag}...", rt.display_name()),
+        } => tr!("native.launch.startingWithVersion", runtime = rt.display_name(), version = tag),
         ChosenRuntime::Managed {
             runtime: rt,
             pinned_tag: None,
-        } => format!("Starting the game with {}...", rt.display_name()),
+        } => tr!("native.launch.startingWith", runtime = rt.display_name()),
     });
     r.status(&notes.join("\n"));
     println!("running {}", exe.display());
@@ -1385,14 +1405,14 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
         cmd.env(k, v);
     }
     let mut child = cmd.spawn().map_err(|e| match &chosen_runtime {
-        ChosenRuntime::Victory(rt) => format!("Cannot start the runtime {}: {e}", rt.display()),
-        ChosenRuntime::Custom { name, .. } => format!("Cannot start custom runtime {name}: {e}"),
+        ChosenRuntime::Victory(rt) => tr!("native.launch.cannotStartRuntime", path = rt.display(), error = e),
+        ChosenRuntime::Custom { name, .. } => tr!("native.launch.cannotStartCustomRuntime", name = name, error = e),
         ChosenRuntime::Managed { runtime, .. } => {
-            format!("Cannot start {}: {e}", runtime.display_name())
+            tr!("native.launch.cannotStartManaged", runtime = runtime.display_name(), error = e)
         }
     })?;
     r.started(child.id());
-    let status = child.wait().map_err(|e| format!("lost the game's process: {e}"))?;
+    let status = child.wait().map_err(|e| tr!("native.launch.lostGameProcess", error = e))?;
     // All 32 bits of the Windows process status.
     let exit_code = status.code().unwrap_or(1);
     if !offline_mode && viper_patch::update::is_beta_tester(&program_dir) {
@@ -1535,6 +1555,25 @@ fn runtime_setting(game_dir: &std::path::Path) -> Option<PathBuf> {
     })
 }
 
+/// The update prompt ("Update VIper" / "Skip" / "Don't ask me again"), in the player's language.
+fn ask_update(o: &viper_patch::update::Offer) -> viper_patch::update::Decision {
+    let days = viper_patch::update::SNOOZE_DAYS;
+    let body = if o.notes.is_empty() {
+        tr!("native.update.promptBody", current = o.current, version = o.version)
+    } else {
+        tr!("native.update.promptBodyNotes", current = o.current, version = o.version, notes = o.notes)
+    };
+    viper_patch::prompt::ask_with(&viper_patch::prompt::Texts {
+        title: tr!("native.update.promptTitle"),
+        body,
+        update: tr!("native.update.promptUpdate"),
+        skip: tr!("native.update.promptSkip"),
+        snooze: trn!("native.update.promptSnooze", days),
+        update_now: tr!("native.update.promptUpdateNow"),
+        snooze_question: trn!("native.update.promptSnoozeQuestion", days),
+    })
+}
+
 /// Installs a newer signed release (and store mod updates) into the folder of this program.
 /// When this program itself was replaced, runs the new one with the same arguments and returns
 /// its exit code. A failed check is reported and the installed version runs, unless `must` (the
@@ -1543,10 +1582,10 @@ fn runtime_setting(game_dir: &std::path::Path) -> Option<PathBuf> {
 fn update(args: &[OsString], ask: bool, auto_play: bool, must: bool) -> Result<Option<i32>, String> {
     use viper_patch::update::{check_and_apply, check_and_apply_forced, Decision, Options, Outcome};
     // Capture the original exe path BEFORE `check_and_apply` renames it to `viper.previous.exe`.
-    let exe = std::env::current_exe().map_err(|e| format!("cannot find this program: {e}"))?;
+    let exe = std::env::current_exe().map_err(|e| tr!("native.launch.cannotFindProgram", error = e))?;
     let dir = viper_patch::cli::program_dir();
     let opts = Options {
-        ask: if ask { viper_patch::prompt::ask } else { |_| Decision::Update },
+        ask: if ask { ask_update } else { |_| Decision::Update },
         ..Options::default()
     };
     let result = if ask {
@@ -1567,7 +1606,7 @@ fn update(args: &[OsString], ask: bool, auto_play: bool, must: bool) -> Result<O
                 cmd.env(AUTO_PLAY_ENV, "1");
             }
             cmd.spawn()
-                .map_err(|e| format!("cannot start the updated VIper: {e}"))?;
+                .map_err(|e| tr!("native.update.cannotStartUpdated", error = e))?;
             Ok(Some(0))
         }
         Ok(Outcome::Updated { version, restart: false }) => {
@@ -1575,7 +1614,7 @@ fn update(args: &[OsString], ask: bool, auto_play: bool, must: bool) -> Result<O
             Ok(None)
         }
         Ok(Outcome::UpToDate | Outcome::Disabled | Outcome::Skipped) => Ok(None),
-        Err(e) if must => Err(format!("VIper could not be updated: {e}")),
+        Err(e) if must => Err(tr!("native.update.failed", error = e)),
         Err(e) => {
             eprintln!("VIper: no update installed: {e}");
             Ok(None)
@@ -1594,16 +1633,13 @@ fn switch_offer() -> Option<(String, String)> {
     }
     Some(if viper_patch::signed::is_newer(this, &other) {
         (
-            format!("Trouble with VIper {this}? <a>Go back to VIper {other}</a>"),
-            format!(
-                "Go back to VIper {other}?\n\nVIper {this} is kept, so you can switch to it again from this \
-                 window. It won't be offered as an update again; newer versions will be."
-            ),
+            tr!("native.switch.goBackLink", this = this, other = other),
+            tr!("native.switch.goBackConfirm", this = this, other = other),
         )
     } else {
         (
-            format!("VIper {other} is installed too. <a>Switch to VIper {other}</a>"),
-            format!("Switch to VIper {other}?\n\nVIper {this} is kept, so you can switch back from this window."),
+            tr!("native.switch.otherLink", other = other),
+            tr!("native.switch.otherConfirm", this = this, other = other),
         )
     })
 }
@@ -1611,7 +1647,7 @@ fn switch_offer() -> Option<(String, String)> {
 /// Switches to the other installed version (see `viper_patch::update::roll_back`) and runs it with
 /// the same arguments, returning its exit code.
 fn switch_version(args: &[OsString]) -> Result<i32, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("cannot find this program: {e}"))?;
+    let exe = std::env::current_exe().map_err(|e| tr!("native.launch.cannotFindProgram", error = e))?;
     let dir = viper_patch::cli::program_dir();
     let now = viper_patch::update::roll_back(&dir, &exe, env!("CARGO_PKG_VERSION"))?;
     println!("switched to VIper {now}; starting it");
@@ -1621,7 +1657,7 @@ fn switch_version(args: &[OsString]) -> Result<i32, String> {
         // Just chosen: no update check on the way in.
         .env(viper_patch::update::NO_UPDATE_ENV, "1")
         .spawn()
-        .map_err(|e| format!("cannot start VIper {now}: {e}"))?;
+        .map_err(|e| tr!("native.switch.cannotStart", version = now, error = e))?;
     Ok(0)
 }
 

@@ -207,6 +207,16 @@ struct UpdateState {
     /// Skip automatic VIper update checks on startup/launch (for offline play or rapid mod testing).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     offline_mode: bool,
+    /// The UI language the player picked: a language code, or empty for "Auto" (Windows' display
+    /// language). The launcher writes the resolved code to `[viper] language` in the game's
+    /// viper.toml for the in-game menus.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    language: String,
+    /// The game's own language picked in the launcher: empty for Off (the game's choice),
+    /// `"auto"` (Windows' language, when the game has it), `"match"` (VIper's UI language, when
+    /// the game has it), or a game language code. Written as `[viper] game_language`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    game_language: String,
     /// One-click Performance Mode for lower-spec PCs (Series S 720p / 30 FPS + lighter preload).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     performance_mode: bool,
@@ -284,6 +294,32 @@ pub fn offline_mode(dir: &Path) -> bool {
 pub fn set_offline_mode(dir: &Path, enabled: bool) -> Result<(), String> {
     let mut state = UpdateState::load(dir);
     state.offline_mode = enabled;
+    state.save(dir)
+}
+
+/// The UI language picked in `dir` (a code), or `""` for Auto.
+pub fn language(dir: &Path) -> String {
+    UpdateState::load(dir).language
+}
+
+/// Saves the UI language (`""` or `"auto"` for Auto).
+pub fn set_language(dir: &Path, code: &str) -> Result<(), String> {
+    let mut state = UpdateState::load(dir);
+    let code = code.trim();
+    state.language = if code.eq_ignore_ascii_case("auto") { String::new() } else { code.chars().take(16).collect() };
+    state.save(dir)
+}
+
+/// The game language picked in `dir` (`""` = Off, `"auto"`, `"match"` or a game language code).
+pub fn game_language(dir: &Path) -> String {
+    UpdateState::load(dir).game_language
+}
+
+/// Saves the game language choice (`""` or `"off"` for Off).
+pub fn set_game_language(dir: &Path, choice: &str) -> Result<(), String> {
+    let mut state = UpdateState::load(dir);
+    let c = choice.trim();
+    state.game_language = if c.eq_ignore_ascii_case("off") { String::new() } else { c.chars().take(16).collect() };
     state.save(dir)
 }
 

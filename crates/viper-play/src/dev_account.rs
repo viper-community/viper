@@ -46,7 +46,7 @@ pub fn load_token() -> Option<String> {
 pub fn save_token(token: &str) -> Result<(), String> {
     use windows_sys::Win32::Security::Credentials::{CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC};
     if !is_token(token) {
-        return Err("That is not a VIper developer token (it starts with vpr_).".into());
+        return Err(tr!("native.devAccount.notToken"));
     }
     let mut target = wide(TARGET);
     let mut user = wide("developer");
@@ -63,7 +63,7 @@ pub fn save_token(token: &str) -> Result<(), String> {
         CredWriteW(&cred, 0)
     };
     if ok == 0 {
-        return Err(format!("could not save the developer token: {}", std::io::Error::last_os_error()));
+        return Err(tr!("native.devAccount.saveFailed", error = std::io::Error::last_os_error()));
     }
     Ok(())
 }
@@ -111,7 +111,7 @@ pub fn call(method: &str, url: &str, token: &str, form: &[Field]) -> Result<Valu
             Field::Text(k, v) => cmd.args(["--form-string", &format!("{k}={v}")]),
             Field::File(k, p) => {
                 if !p.is_file() {
-                    return Err(format!("File not found: {}", p.display()));
+                    return Err(tr!("native.devAccount.fileNotFound", path = p.display()));
                 }
                 cmd.args(["-F", &format!("{k}=@{}", p.display())])
             }
@@ -123,7 +123,7 @@ pub fn call(method: &str, url: &str, token: &str, form: &[Field]) -> Result<Valu
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("cannot run curl: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| tr!("native.devAccount.curlFailed", error = e))?;
     if let Some(mut stdin) = child.stdin.take() {
         if !token.is_empty() {
             let _ = writeln!(stdin, "Authorization: Bearer {token}");
@@ -131,17 +131,18 @@ pub fn call(method: &str, url: &str, token: &str, form: &[Field]) -> Result<Valu
     }
     let out = child.wait_with_output().map_err(|e| format!("curl: {e}"))?;
     if !out.status.success() {
-        return Err(format!("Could not reach viper-mods.com: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(tr!("native.devAccount.unreachable", error = String::from_utf8_lossy(&out.stderr).trim()));
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let (body, code) = text.rsplit_once('\n').unwrap_or((&text, "0"));
     let status: u16 = code.trim().parse().unwrap_or(0);
-    let v: Value = serde_json::from_str(body).map_err(|_| format!("Unexpected reply from viper-mods.com (HTTP {status})"))?;
+    let v: Value = serde_json::from_str(body).map_err(|_| tr!("native.devAccount.unexpectedReply", status = status))?;
     if (200..300).contains(&status) {
         return Ok(v);
     }
-    let msg = v.get("message").or_else(|| v.get("error")).and_then(Value::as_str).unwrap_or("request failed");
-    Err(if status == 401 { format!("unauthorized: {msg}") } else { msg.to_string() })
+    let msg = v.get("message").or_else(|| v.get("error")).and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| tr!("native.devAccount.requestFailed"));
+    // "unauthorized: " stays English: the UI matches on it.
+    Err(if status == 401 { format!("unauthorized: {msg}") } else { msg })
 }
 
 #[cfg(test)]

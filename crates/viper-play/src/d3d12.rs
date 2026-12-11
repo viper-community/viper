@@ -149,36 +149,34 @@ pub fn ensure_agility_sdk(program_dir: &Path, status: &dyn Fn(&str)) -> Result<(
     let dir = program_dir.join("D3D12");
     let target = dir.join("D3D12Core.dll");
 
-    status("Downloading DirectX 12 Agility SDK (needed on Windows 10)...");
+    status(&tr!("native.d3d12.downloading"));
     println!("downloading Microsoft.Direct3D.D3D12 {NUGET_VERSION} from {NUGET_URL}");
     let pkg = viper_patch::fetch::get(NUGET_URL, MAX_NUPKG_BYTES)
-        .map_err(|e| format!("could not download DirectX 12 Agility SDK: {e}"))?;
+        .map_err(|e| tr!("native.d3d12.downloadFailed", error = e))?;
     let pkg_hash = viper_patch::signed::sha256_hex(&pkg);
     if pkg_hash != NUGET_SHA256 {
-        return Err(format!(
-            "DirectX 12 Agility SDK package SHA-256 mismatch (got {pkg_hash})"
-        ));
+        return Err(tr!("native.d3d12.packageHashMismatch", hash = pkg_hash));
     }
 
     let mut archive = zip::ZipArchive::new(Cursor::new(pkg))
-        .map_err(|e| format!("invalid DirectX 12 Agility SDK package: {e}"))?;
+        .map_err(|e| tr!("native.d3d12.invalidPackage", error = e))?;
 
     let mut dll_bytes = Vec::new();
     {
         let mut entry = archive
             .by_name("build/native/bin/x64/D3D12Core.dll")
-            .map_err(|e| format!("DirectX 12 Agility SDK package missing D3D12Core.dll: {e}"))?;
+            .map_err(|e| tr!("native.d3d12.packageMissingDll", error = e))?;
         entry
             .read_to_end(&mut dll_bytes)
-            .map_err(|e| format!("reading D3D12Core.dll from package: {e}"))?;
+            .map_err(|e| tr!("native.d3d12.readDllFailed", error = e))?;
     }
     let dll_hash = viper_patch::signed::sha256_hex(&dll_bytes);
     if dll_hash != CORE_DLL_SHA256 {
-        return Err(format!("D3D12Core.dll SHA-256 mismatch (got {dll_hash})"));
+        return Err(tr!("native.d3d12.dllHashMismatch", hash = dll_hash));
     }
 
     std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        .map_err(|e| tr!("native.d3d12.cannotCreate", path = dir.display(), error = e))?;
     viper_patch::fetch::write_atomic(&target, &dll_bytes)?;
     if let Ok(mut lic) = archive.by_name("LICENSE.txt") {
         let mut lic_bytes = Vec::new();

@@ -84,22 +84,14 @@ pub fn recommend_runtime(profile: &SystemProfile) -> RuntimeRecommendation {
 
     match gpu {
         Some(g) if g.vendor_id == VENDOR_AMD => {
-            let suffix = if profile.is_wine_or_proton {
-                " (Wine/Proton)"
-            } else {
-                ""
-            };
-            let hint = profile.is_wine_or_proton.then(|| {
-                "Linux + AMD detected: if you built lobomfz/VIctory-xmem locally, you can also \
-                 select its victory.exe via \"+ Add custom VIctory exe\"."
-                    .to_string()
-            });
+            let hint = profile.is_wine_or_proton.then(|| tr!("native.runtimeDetect.hintLinuxAmd"));
             RuntimeRecommendation {
                 runtime: ManagedRuntime::ReVictory,
-                reason: format!(
-                    "AMD {}{suffix} detected — ReVIctory is built for AMD GPUs",
-                    g.name
-                ),
+                reason: if profile.is_wine_or_proton {
+                    tr!("native.runtimeDetect.reasonAmdWine", gpu = g.name)
+                } else {
+                    tr!("native.runtimeDetect.reasonAmd", gpu = g.name)
+                },
                 hint,
                 confidence: Confidence::High,
                 detected_gpu,
@@ -110,10 +102,7 @@ pub fn recommend_runtime(profile: &SystemProfile) -> RuntimeRecommendation {
         }
         Some(g) if g.vendor_id == VENDOR_NVIDIA => RuntimeRecommendation {
             runtime: ManagedRuntime::Darner,
-            reason: format!(
-                "NVIDIA {} detected — Darner supersedes VIctory-NVIDIA with RTX & DLSS tuning",
-                g.name
-            ),
+            reason: tr!("native.runtimeDetect.reasonNvidia", gpu = g.name),
             hint: None,
             confidence: Confidence::High,
             detected_gpu,
@@ -123,10 +112,7 @@ pub fn recommend_runtime(profile: &SystemProfile) -> RuntimeRecommendation {
         },
         Some(g) if g.vendor_id == VENDOR_INTEL => RuntimeRecommendation {
             runtime: ManagedRuntime::Darner,
-            reason: format!(
-                "Intel {} detected — defaulting to Darner (try ReVIctory or FoxHound if needed)",
-                g.name
-            ),
+            reason: tr!("native.runtimeDetect.reasonIntel", gpu = g.name),
             hint: None,
             confidence: Confidence::Fallback,
             detected_gpu,
@@ -136,10 +122,7 @@ pub fn recommend_runtime(profile: &SystemProfile) -> RuntimeRecommendation {
         },
         Some(g) => RuntimeRecommendation {
             runtime: ManagedRuntime::Darner,
-            reason: format!(
-                "{} detected — defaulting to Darner",
-                g.name
-            ),
+            reason: tr!("native.runtimeDetect.reasonOther", gpu = g.name),
             hint: None,
             confidence: Confidence::Fallback,
             detected_gpu,
@@ -149,7 +132,7 @@ pub fn recommend_runtime(profile: &SystemProfile) -> RuntimeRecommendation {
         },
         None => RuntimeRecommendation {
             runtime: ManagedRuntime::Darner,
-            reason: "No dedicated GPU detected — defaulting to Darner".to_string(),
+            reason: tr!("native.runtimeDetect.reasonNoGpu"),
             hint: None,
             confidence: Confidence::Fallback,
             detected_gpu: None,

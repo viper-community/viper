@@ -297,7 +297,7 @@ fn scan_save_sources_in(
 
     let active_key = active.map(canonical_key);
     if let Some(act) = active {
-        candidates.push(("Active Save Folder".into(), act.to_path_buf()));
+        candidates.push((tr!("native.saves.activeFolderLabel"), act.to_path_buf()));
     }
 
     let mut seen: HashSet<PathBuf> = HashSet::new();
@@ -339,7 +339,7 @@ fn scan_save_sources_in(
 /// (in a backup or an import) still shows when it was really saved.
 fn copy_file_keep_mtime(src: &Path, dst: &Path) -> Result<(), String> {
     std::fs::copy(src, dst)
-        .map_err(|e| format!("cannot copy {} -> {}: {e}", src.display(), dst.display()))?;
+        .map_err(|e| tr!("native.saves.cannotCopy", from = src.display(), to = dst.display(), error = e))?;
     if let Ok(modified) = std::fs::metadata(src).and_then(|m| m.modified()) {
         let _ = std::fs::OpenOptions::new()
             .write(true)
@@ -359,16 +359,16 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<usize, String> {
 /// [`copy_dir_recursive`], recording every destination file written in `copied`.
 fn copy_dir_logged(src: &Path, dst: &Path, copied: &mut Vec<PathBuf>) -> Result<(), String> {
     std::fs::create_dir_all(dst)
-        .map_err(|e| format!("cannot create {}: {e}", dst.display()))?;
+        .map_err(|e| tr!("native.saves.cannotCreate", path = dst.display(), error = e))?;
     let entries = std::fs::read_dir(src)
-        .map_err(|e| format!("cannot read {}: {e}", src.display()))?;
+        .map_err(|e| tr!("native.saves.cannotRead", path = src.display(), error = e))?;
     for entry in entries {
-        let entry = entry.map_err(|e| format!("cannot read entry in {}: {e}", src.display()))?;
+        let entry = entry.map_err(|e| tr!("native.saves.cannotReadEntry", path = src.display(), error = e))?;
         let src_path = entry.path();
         let dst_path = dst.join(entry.file_name());
         let meta = entry
             .metadata()
-            .map_err(|e| format!("cannot stat {}: {e}", src_path.display()))?;
+            .map_err(|e| tr!("native.saves.cannotStat", path = src_path.display(), error = e))?;
         if meta.is_dir() {
             copy_dir_logged(&src_path, &dst_path, copied)?;
         } else if meta.is_file() {
@@ -668,7 +668,7 @@ impl Backup {
             n += 1;
         }
         std::fs::create_dir_all(&candidate)
-            .map_err(|e| format!("cannot create backup {}: {e}", candidate.display()))?;
+            .map_err(|e| tr!("native.saves.cannotCreateBackup", path = candidate.display(), error = e))?;
         self.dir = Some(candidate.clone());
         Ok(candidate)
     }
@@ -769,7 +769,7 @@ fn sync_slots(
                 bdir.display()
             ));
             std::fs::remove_dir_all(&dst.dir)
-                .map_err(|e| format!("cannot replace {}: {e}", dst.dir.display()))?;
+                .map_err(|e| tr!("native.saves.cannotReplace", path = dst.dir.display(), error = e))?;
         }
         let mut written = Vec::new();
         copy_dir_logged(&src.dir, &target, &mut written)?;
@@ -817,20 +817,20 @@ fn import_saves_from_with_backups(
     backups_root: &Path,
 ) -> Result<ImportSummary, String> {
     if !src_dir.is_dir() {
-        return Err(format!("Source folder does not exist: {}", src_dir.display()));
+        return Err(tr!("native.saves.sourceMissing", path = src_dir.display()));
     }
     let src_key = canonical_key(src_dir);
     let dst_key = canonical_key(dst_dir);
     if src_key == dst_key {
-        return Err("Source and destination save folders are the same.".into());
+        return Err(tr!("native.saves.sameFolder"));
     }
     if dst_key.starts_with(&src_key) || src_key.starts_with(&dst_key) {
-        return Err("Source and destination save folders cannot be nested inside each other.".into());
+        return Err(tr!("native.saves.nestedFolders"));
     }
 
     let (src_files, _, _) = dir_stats(src_dir);
     if src_files == 0 {
-        return Err(format!("Source folder contains no save files: {}", src_dir.display()));
+        return Err(tr!("native.saves.sourceEmpty", path = src_dir.display()));
     }
     let src_name = src_dir
         .file_name()
@@ -997,27 +997,27 @@ fn maybe_auto_seed_shared_saves_in(
 /// Opens a directory in the OS file manager (creating it first if missing).
 pub fn open_folder(dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dir)
-        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        .map_err(|e| tr!("native.saves.cannotCreate", path = dir.display(), error = e))?;
     #[cfg(windows)]
     {
         std::process::Command::new("explorer.exe")
             .arg(dir)
             .spawn()
-            .map_err(|e| format!("cannot open Explorer: {e}"))?;
+            .map_err(|e| tr!("native.saves.cannotOpenExplorer", error = e))?;
     }
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
             .arg(dir)
             .spawn()
-            .map_err(|e| format!("cannot open Finder: {e}"))?;
+            .map_err(|e| tr!("native.saves.cannotOpenFinder", error = e))?;
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         std::process::Command::new("xdg-open")
             .arg(dir)
             .spawn()
-            .map_err(|e| format!("cannot open file manager: {e}"))?;
+            .map_err(|e| tr!("native.saves.cannotOpenFileManager", error = e))?;
     }
     Ok(())
 }

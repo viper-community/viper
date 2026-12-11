@@ -196,6 +196,16 @@ pub fn ensure_auto_assigned_menu_keys(mods_dir: &Path) -> Vec<(String, String)> 
     assigned
 }
 
+/// `message` (already in the launcher's language), with the "run as administrator" hint when
+/// Windows refused the write.
+fn with_write_hint(message: String, err: &std::io::Error) -> String {
+    if viper_patch::fetch::is_permission_denied(err) {
+        tr!("native.keybinds.writeBlocked", message = message)
+    } else {
+        message
+    }
+}
+
 /// Validates and saves `keys.<action> = "<binding>"` into `mods/<stem>.toml`.
 ///
 /// Rejects `F1` (reserved by VIctory's in-game overlay) and malformed chord strings.
@@ -203,11 +213,11 @@ pub fn ensure_auto_assigned_menu_keys(mods_dir: &Path) -> Vec<(String, String)> 
 pub fn set_mod_key_binding(mods_dir: &Path, stem: &str, action: &str, binding: &str) -> Result<String, String> {
     let action = action.trim().to_ascii_lowercase();
     if action.is_empty() || !action.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
-        return Err(format!("invalid action name `{action}`"));
+        return Err(tr!("native.keybinds.invalidAction", action = action));
     }
-    let chords = parse_bindings(binding).map_err(|e| format!("invalid key binding `{binding}`: {e}"))?;
+    let chords = parse_bindings(binding).map_err(|e| tr!("native.keybinds.invalidBinding", binding = binding, error = e))?;
     if chords.iter().any(|c| c.key == Key::F1 && !c.ctrl && !c.shift && !c.alt) {
-        return Err("F1 is reserved by VIctory's in-game settings overlay; choose another key".to_string());
+        return Err(tr!("native.keybinds.f1Reserved"));
     }
     let normalized = format_bindings(&chords);
     let _ = std::fs::create_dir_all(mods_dir);
@@ -215,7 +225,7 @@ pub fn set_mod_key_binding(mods_dir: &Path, stem: &str, action: &str, binding: &
     let mut cfg = read_config(&toml_path);
     cfg.set(&format!("keys.{action}"), &normalized);
     std::fs::write(&toml_path, cfg.to_toml().as_bytes())
-        .map_err(|e| viper_patch::fetch::format_io_error("Could not save key binding", &toml_path, &e))?;
+        .map_err(|e| with_write_hint(tr!("native.keybinds.saveFailed", path = toml_path.display(), error = e), &e))?;
     Ok(normalized)
 }
 
@@ -234,7 +244,7 @@ pub fn reset_mod_key_binding(mods_dir: &Path, stem: &str, action: &str) -> Resul
         cfg.remove("keys.menu");
         let _ = std::fs::create_dir_all(mods_dir);
         std::fs::write(&toml_path, cfg.to_toml().as_bytes())
-            .map_err(|e| viper_patch::fetch::format_io_error("Could not reset key binding", &toml_path, &e))?;
+            .map_err(|e| with_write_hint(tr!("native.keybinds.resetFailed", path = toml_path.display(), error = e), &e))?;
         let assigned = ensure_auto_assigned_menu_keys(mods_dir);
         if let Some((_, key)) = assigned.into_iter().find(|(s, _)| s.eq_ignore_ascii_case(stem)) {
             return Ok(key);

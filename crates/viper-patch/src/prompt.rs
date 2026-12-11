@@ -8,20 +8,51 @@
 
 use crate::update::{Decision, Offer, SNOOZE_DAYS};
 
-fn texts(o: &Offer) -> (String, String) {
-    let mut body = format!("VIper {} is installed. Version {} is available.", o.current, o.version);
-    if !o.notes.is_empty() {
-        body.push_str("\n\n");
-        body.push_str(&o.notes);
-    }
-    body.push_str("\n\nUpdates are signed by the VIper release key and checked before anything is replaced. Your settings are kept.");
-    ("A VIper update is available".into(), body)
+/// The words of the prompt, so a launcher can show them in the player's language.
+#[derive(Clone, Debug)]
+pub struct Texts {
+    /// The main line ("A VIper update is available").
+    pub title: String,
+    /// The explanation under it (versions, release notes, signing).
+    pub body: String,
+    /// The two buttons and the checkbox.
+    pub update: String,
+    pub skip: String,
+    pub snooze: String,
+    /// Without a task dialog: the Yes/No questions of the two message boxes.
+    pub update_now: String,
+    pub snooze_question: String,
 }
 
-/// Asks the player whether to install `o`.
+impl Texts {
+    /// The English prompt for `o`.
+    pub fn english(o: &Offer) -> Texts {
+        let mut body = format!("VIper {} is installed. Version {} is available.", o.current, o.version);
+        if !o.notes.is_empty() {
+            body.push_str("\n\n");
+            body.push_str(&o.notes);
+        }
+        body.push_str("\n\nUpdates are signed by the VIper release key and checked before anything is replaced. Your settings are kept.");
+        Texts {
+            title: "A VIper update is available".into(),
+            body,
+            update: "Update VIper".into(),
+            skip: "Skip".into(),
+            snooze: format!("Don't ask me again for {SNOOZE_DAYS} days"),
+            update_now: "Update VIper now?".into(),
+            snooze_question: format!("Don't ask me again for {SNOOZE_DAYS} days?"),
+        }
+    }
+}
+
+/// Asks the player whether to install `o`, in English.
 pub fn ask(o: &Offer) -> Decision {
-    let (title, body) = texts(o);
-    imp::ask(&title, &body)
+    ask_with(&Texts::english(o))
+}
+
+/// Asks the player with the prompt's words `t`.
+pub fn ask_with(t: &Texts) -> Decision {
+    imp::ask(t)
 }
 
 #[cfg(windows)]
@@ -29,7 +60,7 @@ mod imp {
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
 
-    use super::{Decision, SNOOZE_DAYS};
+    use super::{Decision, Texts, SNOOZE_DAYS};
 
     const ID_UPDATE: i32 = 100;
     const ID_SKIP: i32 = 101;
@@ -110,13 +141,14 @@ mod imp {
         }
     }
 
-    pub fn ask(title: &str, body: &str) -> Decision {
+    pub fn ask(t: &Texts) -> Decision {
         let caption = wide("VIper");
+        let (title, body) = (&t.title, &t.body);
         let (title_w, body_w) = (wide(title), wide(body));
         let parent = crate::owner::hwnd();
         if let Some(td) = task_dialog() {
-            let (update, skip) = (wide("Update VIper"), wide("Skip"));
-            let check = wide(&format!("Don't ask me again for {SNOOZE_DAYS} days"));
+            let (update, skip) = (wide(&t.update), wide(&t.skip));
+            let check = wide(&t.snooze);
             let buttons = [
                 Button {
                     id: ID_UPDATE,
@@ -165,11 +197,11 @@ mod imp {
             }
         }
         // No task dialog: two message boxes.
-        let text = wide(&format!("{title}\n\n{body}\n\nUpdate VIper now?"));
+        let text = wide(&format!("{title}\n\n{body}\n\n{}", t.update_now));
         if unsafe { MessageBoxW(parent, text.as_ptr(), caption.as_ptr(), MB_YESNO | MB_ICONQUESTION) } == IDYES {
             return Decision::Update;
         }
-        let again = wide(&format!("Don't ask me again for {SNOOZE_DAYS} days?"));
+        let again = wide(&t.snooze_question);
         if unsafe { MessageBoxW(parent, again.as_ptr(), caption.as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) } == IDYES {
             Decision::SkipForDays(SNOOZE_DAYS)
         } else {
@@ -182,9 +214,10 @@ mod imp {
 mod imp {
     use std::io::{BufRead, Write};
 
-    use super::{Decision, SNOOZE_DAYS};
+    use super::{Decision, Texts, SNOOZE_DAYS};
 
-    pub fn ask(title: &str, body: &str) -> Decision {
+    pub fn ask(t: &Texts) -> Decision {
+        let (title, body) = (&t.title, &t.body);
         print!("{title}\n{body}\n\n[U]pdate VIper, [S]kip, or skip and don't ask for {SNOOZE_DAYS} [d]ays? ");
         let _ = std::io::stdout().flush();
         let mut line = String::new();
@@ -203,11 +236,12 @@ mod tests {
 
     #[test]
     fn the_prompt_says_what_and_why() {
-        let (t, b) = texts(&Offer {
+        let x = Texts::english(&Offer {
             current: "0.1.0".into(),
             version: "0.2.0".into(),
             notes: "Faster patching.".into(),
         });
+        let (t, b) = (x.title, x.body);
         assert_eq!(t, "A VIper update is available");
         assert!(b.contains("0.1.0") && b.contains("0.2.0") && b.contains("Faster patching."));
     }
