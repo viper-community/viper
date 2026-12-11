@@ -23,7 +23,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 cd "$ROOT"
 
-FROM_KV=0
+# mods.json is read from KV (the CDN copy can be a minute stale and would sign an index that reverts
+# what the publisher just wrote); --from-cdn reads the public URL instead.
+FROM_KV=1
 SKIP_DOWNLOAD_CHECK=0
 DRY_RUN=0
 MIRROR_FROM=""
@@ -40,6 +42,7 @@ log() { printf '\n==> %s\n' "$*"; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --from-kv) FROM_KV=1 ;;
+    --from-cdn) FROM_KV=0 ;;
     --skip-download-check) SKIP_DOWNLOAD_CHECK=1 ;;
     --dry-run) DRY_RUN=1 ;;
     --mirror-from) [ $# -ge 2 ] || die "--mirror-from needs a directory"; MIRROR_FROM="$2"; shift ;;

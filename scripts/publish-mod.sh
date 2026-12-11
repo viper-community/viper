@@ -348,7 +348,12 @@ fi
 
 # 5. Upload mods.json with VIPER_SIGNED_PUBLISH=1.
 log "Uploading updated mods.json to KV"
-VIPER_SIGNED_PUBLISH=1 "$ROOT/hosting/kv.sh" put mods.json "$STAGE/mods.updated.json" >/dev/null
+# Only while mods.json is still the document read above: the mod CI publisher writes it too, and an
+# unguarded put once reverted a release it had just published (weather-fix, 2026-12-11).
+MODS_GUARD="$(shasum -a 256 "$STAGE/mods.json" | cut -c1-64)"
+if ! VIPER_SIGNED_PUBLISH=1 "$ROOT/hosting/kv.sh" put-if mods.json "$STAGE/mods.updated.json" mods.json "$MODS_GUARD" >/dev/null; then
+  die "mods.json changed while publishing (the mod CI publisher wrote it); nothing was overwritten, run this again"
+fi
 echo "  kv: put mods.json"
 
 # 6. Regenerate, sign, and publish store-v1.toml (+ .sig).
