@@ -770,6 +770,66 @@ set `"auto"`) to get the game's own choice back on the next start.
 Mods can read the table and switch at run time with `viper::language` (`list`, `find`, `current`,
 `request`).
 
+The launcher's **Game language** picker writes `game_language` for the player (Off by default,
+Auto, Match VIper language, or one of the 13). It is separate from VIper's own UI language below.
+
+### Translations (VIper's UI language)
+
+`language = "<code>"` under `[viper]` is the language of VIper's own text: the launcher, the
+framework's menus, and every mod that ships translations. The launcher writes it (the language the
+player picked in its settings, or with Auto the Windows display language), so every mod shows the
+same one. `viper_rt::lang::LANGUAGES` lists the 29 languages; `viper::i18n::language()` is the one
+to show, `viper::i18n::requested()` the one picked.
+
+A mod ships one table per language, compiled in, and asks for text by key:
+
+```rust
+use viper::i18n::Strings;
+
+static TR: Strings = Strings::new(&[
+    ("en", include_str!("../i18n/en.toml")),   // English first: the source and the fallback
+    ("de", include_str!("../i18n/de.toml")),
+    ("ru", include_str!("../i18n/ru.toml")),
+    // ...
+]);
+
+g.notify(&TR.t("vehicle.repaired"))?;                                 // "Vehicle repaired"
+g.notify(&TR.f("vehicle.spawned", &[("name", &name)]))?;               // "Spawned {name}"
+g.notify(&TR.n("peds.removed", count, &[]))?;                          // "{count} people removed"
+Page::new(MAIN, TR.t("menu.title"), rows);
+if let Err(e) = result { g.notify(&TR.f("spawn.failed", &[("why", &e.localized())]))?; }
+```
+
+`i18n/en.toml` is flat TOML, one `key = "value"` per line:
+
+```toml
+menu.title = "Spawn vehicle"
+vehicle.repaired = "Vehicle repaired"
+vehicle.spawned = "Spawned {name}"
+peds.removed.one = "{count} person removed"
+peds.removed.other = "{count} people removed"
+```
+
+- **Keys** stay the same in every language; `{placeholders}` too. Never build a sentence from
+  translated pieces: one key with placeholders, so a translator can reorder.
+- **Plurals:** `TR.n` picks `key.one`, `key.few`, `key.many`, `key.other`, ... by the language's
+  CLDR rules (`viper_rt::lang::PluralRule::categories`: English needs `one` and `other`, Russian
+  and Ukrainian `one`/`few`/`many`/`other`, Czech and Romanian `one`/`few`/`other`, Japanese-style
+  languages only `other`), and fills `{count}`.
+- **Fallback:** a key missing in a language shows the English text; a key missing in English shows
+  the key.
+- **Which languages:** the in-game menu font (DejaVu Sans, in the framework's menu movie) draws
+  Latin (with Latin Extended-A and Vietnamese), Greek and Cyrillic (`viper_rt::lang::MENU_GLYPHS`;
+  `menu::drawable` checks a string). Japanese, Korean, Chinese, Thai, Hindi, Arabic and Hebrew are
+  shown in English in the game (the launcher says so in its picker), so ship tables for the 21
+  languages the game can show: `en es pt-BR fr de it ru pl tr uk nl cs sv da nb fi ro hu el id vi`.
+- **Errors:** `Error` prints English for logs; `e.localized()` gives the player's language.
+- **Logs, setting keys and hotkey action ids stay English.** Names the game gives things (vehicles,
+  weapons) come from the game in its own language.
+- **Check:** `python3 scripts/check-i18n.py path/to/your-mod` (in the VIper repo) reports missing
+  or extra keys, placeholder mismatches, missing plural forms, and characters the menu font can't
+  draw.
+
 Key names: `A`–`Z`, `0`–`9`, `Minus`, `Period`, `Comma`, `F1`–`F12`, `Numpad0`–`Numpad9`, `NumpadAdd`, `NumpadSubtract`,
 `NumpadMultiply`, `NumpadDivide`, `NumpadDecimal`, `Space`, `Enter`, `Tab`, `Backspace`, `Escape`,
 `Insert`, `Delete`, `Home`, `End`, `PageUp`, `PageDown`, `Up`, `Down`, `Left`, `Right`, `Pause`,

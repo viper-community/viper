@@ -78,9 +78,10 @@ impl Prompt {
 }
 
 fn rows(text: &str) -> alloc::vec::Vec<Row> {
+    use crate::i18n::FRAMEWORK as T;
     alloc::vec![
-        Row::action("OK").detail(text.to_string()).description("Enter accepts"),
-        Row::action("Cancel").description("Escape cancels"),
+        Row::action(T.t("prompt.ok")).detail(text.to_string()).description(T.t("prompt.enter_accepts")),
+        Row::action(T.t("prompt.cancel")).description(T.t("prompt.escape_cancels")),
     ]
 }
 

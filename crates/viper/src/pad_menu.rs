@@ -547,7 +547,7 @@ struct Picker {
 impl MenuHandler for Picker {
     fn open(&mut self, _: &Game<'_>) -> Result<Page> {
         let rows = self.entries.iter().map(|e| Row::submenu(e.title.clone())).collect();
-        Ok(Page::new(PICKER_PAGE, "VIper Mods", rows))
+        Ok(Page::new(PICKER_PAGE, crate::i18n::FRAMEWORK.t("pad.picker_title"), rows))
     }
 
     fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {

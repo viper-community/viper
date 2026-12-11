@@ -421,6 +421,8 @@ impl Settings {
                 }
                 // Read by the launcher (viper.exe), not in the game: another VIctory build to run with.
                 "runtime" => true,
+                // The UI language (`crate::lang`), read where text is shown.
+                "language" => true,
                 _ => {
                     bad.push(alloc::format!("unknown setting `viper.{k}`"));
                     continue;

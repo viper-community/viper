@@ -16,10 +16,10 @@ import flash.text.TextFormatAlign;
 import flash.events.Event;
 import flash.net.URLRequest;
 
-@:font("DejaVuSans.ttf", "\u0020-\u007E\u00A0-\u00FF\u2026\u203A")
+@:font("DejaVuSans.ttf", "\u0020-\u007E\u00A0-\u017F\u0192\u01A0-\u01A1\u01AF-\u01B0\u0218-\u021B\u02C6-\u02C7\u02D8-\u02DD\u0300-\u0301\u0303\u0309\u0323\u0384-\u03CE\u0400-\u045F\u0490-\u0491\u1EA0-\u1EF9\u2010-\u2027\u2030\u2039-\u203A\u20AC\u20B4\u20BD\u2116\u2122\u2190-\u2193")
 class MenuFont extends Font {}
 
-@:font("DejaVuSans-Bold.ttf", "\u0020-\u007E\u00A0-\u00FF\u2026\u203A")
+@:font("DejaVuSans-Bold.ttf", "\u0020-\u007E\u00A0-\u017F\u0192\u01A0-\u01A1\u01AF-\u01B0\u0218-\u021B\u02C6-\u02C7\u02D8-\u02DD\u0300-\u0301\u0303\u0309\u0323\u0384-\u03CE\u0400-\u045F\u0490-\u0491\u1EA0-\u1EF9\u2010-\u2027\u2030\u2039-\u203A\u20AC\u20B4\u20BD\u2116\u2122\u2190-\u2193")
 class MenuFontBold extends Font {}
 
 class MenuView extends Sprite {
@@ -110,7 +110,7 @@ class MenuView extends Sprite {
 	 * - `search`: the search text, or null for a page without a search field.
 	 */
 	@:keep public function viper_set(titleText:String, search:String, counterText:String, rows:String, highlighted:Int,
-			descriptionText:String):Bool {
+			descriptionText:String, ?searchLabel:String, ?noMatches:String):Bool {
 		bg.graphics.clear();
 		var y = Y;
 		rect(X, y, W, BANNER_H, BANNER, 1.0);
@@ -118,7 +118,7 @@ class MenuView extends Sprite {
 		y += BANNER_H;
 
 		rect(X, y, W, SUB_H, SUB_BG, 1.0);
-		var subText = search == null ? "" : "Search: " + search + "_";
+		var subText = search == null ? "" : (searchLabel == null ? "Search:" : searchLabel) + " " + search + "_";
 		place(sub, X + PAD, y + 8, W - 2 * PAD - 90, SUB_H, subText);
 		place(counter, X + W - PAD - 90, y + 8, 90, SUB_H, counterText);
 		y += SUB_H;
@@ -153,7 +153,7 @@ class MenuView extends Sprite {
 		if (lines.length == 0) {
 			rect(X, y, W, ROW_H, ROW_BG, 0.6);
 			labels[0].visible = true;
-			place(labels[0], X + PAD, y + 7, W - 2 * PAD, ROW_H, "No matches", TEXT);
+			place(labels[0], X + PAD, y + 7, W - 2 * PAD, ROW_H, noMatches == null ? "No matches" : noMatches, TEXT);
 			y += ROW_H;
 		}
 
