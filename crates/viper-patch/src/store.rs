@@ -101,7 +101,9 @@ impl State {
 
     /// Forgets mods whose file the user deleted.
     fn prune(&mut self, dir: &Path) {
-        self.installed.retain(|_, i| mods::dir(dir).join(&i.file).exists());
+        let m = mods::dir(dir);
+        self.installed
+            .retain(|_, i| m.join(&i.file).exists() || disabled_path(&m, &i.file).exists());
     }
 }
 
@@ -473,6 +475,22 @@ pub fn install(dir: &Path, id: &str, log: fn(&str)) -> Result<String, String> {
 
 /// Installs `m` (already from a checked index) and records it in `state`.
 pub fn install_from(dir: &Path, m: &StoreMod, state: &mut State, log: fn(&str)) -> Result<(), String> {
+    install_with(dir, m, state, log, |m| download(m, log))
+}
+
+/// [`install_from`] with the download passed in (tests run without a network).
+///
+/// The copy the player uses is the one updated: the enabled `x.dll` when there is one, else a
+/// disabled `x.dll.disabled`, which stays disabled. A second copy under the other name (one on,
+/// one off) is an older install and is removed, so the mod is listed once and its version is the
+/// one just installed.
+fn install_with(
+    dir: &Path,
+    m: &StoreMod,
+    state: &mut State,
+    log: fn(&str),
+    fetch: impl FnOnce(&StoreMod) -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
     signed::check_mod_file(&m.file)?;
     if m.abi != ABI_VERSION {
         return Err(format!(
@@ -480,7 +498,10 @@ pub fn install_from(dir: &Path, m: &StoreMod, state: &mut State, log: fn(&str)) 
             m.id, m.version, m.abi
         ));
     }
-    let dest = mods::dir(dir).join(&m.file);
+    let mods_dir = mods::dir(dir);
+    let on = mods_dir.join(&m.file);
+    let off = disabled_path(&mods_dir, &m.file);
+    let (dest, other) = if !on.exists() && off.exists() { (off, on) } else { (on, off) };
     if let Ok(have) = std::fs::read(&dest) {
         let ours = state.installed.get(&m.id).is_some_and(|i| i.file.eq_ignore_ascii_case(&m.file));
         let same = sha256_hex(&have).eq_ignore_ascii_case(&m.sha256);
@@ -497,14 +518,21 @@ pub fn install_from(dir: &Path, m: &StoreMod, state: &mut State, log: fn(&str)) 
     }
     if !std::fs::read(&dest).is_ok_and(|h| sha256_hex(&h).eq_ignore_ascii_case(&m.sha256)) {
         log(&format!("downloading {} {} ({} KiB)", m.name, m.version, m.size.div_ceil(1024)));
-        let data = download(m, log)?;
+        let data = fetch(m)?;
         write_atomic(&dest, &data)?;
         log(&format!("installed {} {} as {}", m.name, m.version, dest.display()));
+    }
+    if other.exists() {
+        match std::fs::remove_file(&other) {
+            Ok(()) => log(&format!("removed the second copy {}", other.display())),
+            Err(e) => log(&format!("could not remove the second copy {}: {e}", other.display())),
+        }
     }
     // A file renamed between versions: remove the old one.
     if let Some(prev) = state.installed.get(&m.id) {
         if !prev.file.eq_ignore_ascii_case(&m.file) {
-            let _ = std::fs::remove_file(mods::dir(dir).join(&prev.file));
+            let _ = std::fs::remove_file(mods_dir.join(&prev.file));
+            let _ = std::fs::remove_file(disabled_path(&mods_dir, &prev.file));
         }
     }
     state.installed.insert(
@@ -526,10 +554,12 @@ pub fn remove(dir: &Path, id: &str) -> Result<PathBuf, String> {
         .remove(id)
         .ok_or_else(|| format!("`{id}` was not installed from the store (delete its DLL from the mods folder by hand)"))?;
     let p = mods::dir(dir).join(&i.file);
-    match std::fs::remove_file(&p) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("cannot delete {}: {e}", p.display())),
+    for f in [p.clone(), disabled_path(&mods::dir(dir), &i.file)] {
+        match std::fs::remove_file(&f) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot delete {}: {e}", f.display())),
+        }
     }
     state.save(dir)?;
     Ok(p)
@@ -973,6 +1003,48 @@ mod tests {
         let mut m = listed("viper_coords.dll", b"x");
         m.abi = ABI_VERSION + 1;
         assert!(install_from(&d, &m, &mut State::default(), |_| {}).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn an_update_replaces_the_enabled_copy_and_removes_a_disabled_second_copy() {
+        // The player had the mod twice: on (an older store build) and off (older still).
+        let d = tmp("two-copies");
+        let m = mods::dir(&d);
+        std::fs::write(m.join("viper_coords.dll"), b"0.0.9 build").unwrap();
+        std::fs::write(m.join("viper_coords.dll.disabled"), b"0.0.8 build").unwrap();
+        let mut st = State::default();
+        st.installed.insert(
+            "coords".into(),
+            Installed { file: "viper_coords.dll".into(), version: "0.0.9".into(), sha256: sha256_hex(b"0.0.9 build") },
+        );
+        let new = listed("viper_coords.dll", b"store build");
+        install_with(&d, &new, &mut st, |_| {}, |_| Ok(b"store build".to_vec())).unwrap();
+        assert_eq!(std::fs::read(m.join("viper_coords.dll")).unwrap(), b"store build");
+        assert!(!m.join("viper_coords.dll.disabled").exists(), "the stale second copy is gone");
+        assert_eq!(st.installed["coords"].version, "0.1.0");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn an_update_of_a_disabled_mod_keeps_it_disabled() {
+        let d = tmp("disabled-only");
+        let m = mods::dir(&d);
+        std::fs::write(m.join("viper_coords.dll.disabled"), b"0.0.9 build").unwrap();
+        let mut st = State::default();
+        st.installed.insert(
+            "coords".into(),
+            Installed { file: "viper_coords.dll".into(), version: "0.0.9".into(), sha256: sha256_hex(b"0.0.9 build") },
+        );
+        st.prune(&d);
+        assert!(st.installed.contains_key("coords"), "a disabled store mod is still the store's");
+        let new = listed("viper_coords.dll", b"store build");
+        install_with(&d, &new, &mut st, |_| {}, |_| Ok(b"store build".to_vec())).unwrap();
+        assert!(!m.join("viper_coords.dll").exists(), "no second, enabled copy appears");
+        assert_eq!(std::fs::read(m.join("viper_coords.dll.disabled")).unwrap(), b"store build");
+        st.save(&d).unwrap();
+        remove(&d, "coords").unwrap();
+        assert!(!m.join("viper_coords.dll.disabled").exists(), "remove takes the disabled copy too");
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

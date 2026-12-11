@@ -950,11 +950,16 @@ fn scan_installed_mods(game_dir: &Path, store_mods: &[UiStoreMod]) -> Vec<UiInst
         let (enabled, dll_name) = if lower.ends_with(".dll") {
             (true, file_name.clone())
         } else if let Some(stripped) = lower.strip_suffix(".disabled") {
-            if stripped.ends_with(".dll") {
-                (false, file_name[..file_name.len() - ".disabled".len()].to_string())
-            } else {
+            if !stripped.ends_with(".dll") {
                 continue;
             }
+            let dll_name = file_name[..file_name.len() - ".disabled".len()].to_string();
+            // `x.dll` and `x.dll.disabled` side by side: one mod, the enabled copy wins (the next
+            // update removes the stale one). Listing both showed the mod twice under one name.
+            if mods_dir.join(&dll_name).is_file() {
+                continue;
+            }
+            (false, dll_name)
         } else {
             continue;
         };
@@ -1108,6 +1113,48 @@ fn remove_renamed_mod_file(mods_dir: &Path, old_file: &str, new_file: &str) {
     let _ = std::fs::remove_file(mods_dir.join(format!("{}.ui.html", mod_stem(old_file))));
 }
 
+/// Writes a store mod's DLL over the copy the player uses: the enabled `file` when there is one,
+/// else a disabled `file.disabled`, which stays disabled. A second copy under the other name is an
+/// older install and is removed. Returns the path written.
+fn place_mod_file(mods_dir: &Path, file: &str, data: &[u8]) -> Result<PathBuf, String> {
+    let on = mods_dir.join(file);
+    let off = mods_dir.join(format!("{file}.disabled"));
+    let (dest, other) = if !on.exists() && off.exists() { (off, on) } else { (on, off) };
+    viper_patch::fetch::write_atomic(&dest, data)?;
+    if other.exists() {
+        let _ = std::fs::remove_file(&other);
+    }
+    Ok(dest)
+}
+
+/// Install / Update of store mod `id`: the signed store index first (`store`), else the
+/// marketplace catalog (`marketplace`). The index comes from a mirror that can lag the catalog
+/// (it once still listed a mod's previous version for hours), so when the index's version is
+/// older than the catalog's `cached` one the catalog build is installed as well: an Update click
+/// ends on the version the launcher compares against, and its badge clears.
+fn install_store_mod(
+    id: &str,
+    cached: Option<&UiStoreMod>,
+    store: impl FnOnce() -> Result<String, String>,
+    marketplace: impl FnOnce() -> Result<String, String>,
+) -> String {
+    match store() {
+        Ok(v) => match cached.filter(|c| {
+            !c.url.is_empty() && !c.sha256.is_empty() && viper_patch::signed::wants_update(&v, &c.version)
+        }) {
+            Some(_) => match marketplace() {
+                Ok(msg) => msg,
+                Err(e) => format!("Installed {id} v{v} (v{} failed: {e})", cached.map_or("", |c| c.version.as_str())),
+            },
+            None => format!("Installed {id}"),
+        },
+        Err(store_err) => match marketplace() {
+            Ok(msg) => msg,
+            Err(cf_err) => format!("Install failed: {cf_err} ({store_err})"),
+        },
+    }
+}
+
 fn fetch_cloudflare_catalog() -> Result<Vec<UiStoreMod>, String> {
     #[derive(Deserialize)]
     struct CfCatalog {
@@ -1193,12 +1240,7 @@ fn install_from_cloudflare(game_dir: &Path, id: &str, cached: Option<UiStoreMod>
     let mods_dir = viper_patch::mods::dir(game_dir);
     // Assets first: the DLL only goes in once everything it needs is there.
     let assets = install_mod_assets(&mods_dir, &m)?;
-    let dest = mods_dir.join(&m.file);
-    viper_patch::fetch::write_atomic(&dest, &data)?;
-    let disabled = mods_dir.join(format!("{}.disabled", m.file));
-    if disabled.exists() {
-        let _ = std::fs::remove_file(&disabled);
-    }
+    place_mod_file(&mods_dir, &m.file, &data)?;
     install_mod_ui(&mods_dir, &m.file, m.ui_url.as_deref());
     let mut mp_state = MarketplaceState::load(&mods_dir);
     if let Some(prev) = mp_state.installed.get(&m.id) {
@@ -3088,19 +3130,19 @@ fn handle_ipc(hwnd: HWND, body: &str) {
             if let Some(dir) = game_dir {
                 let hwnd_raw = hwnd as isize;
                 std::thread::spawn(move || {
-                    let msg = match viper_patch::store::install(&dir, &id, |l| println!("{l}")) {
-                        Ok(_) => {
+                    let msg = install_store_mod(
+                        &id,
+                        cached.as_ref(),
+                        || {
+                            let v = viper_patch::store::install(&dir, &id, |l| println!("{l}"))?;
                             if let Some(m) = cached.as_ref() {
                                 install_mod_ui(&viper_patch::mods::dir(&dir), &m.file, m.ui_url.as_deref());
                             }
-                            Some(format!("Installed {id}"))
-                        }
-                        Err(store_err) => match install_from_cloudflare(&dir, &id, cached) {
-                            Ok(ok_msg) => Some(ok_msg),
-                            Err(cf_err) => Some(format!("Install failed: {cf_err} ({store_err})")),
+                            Ok(v)
                         },
-                    };
-                    post_msg(hwnd_raw as HWND, Msg::StoreActionDone(msg));
+                        || install_from_cloudflare(&dir, &id, cached.clone()),
+                    );
+                    post_msg(hwnd_raw as HWND, Msg::StoreActionDone(Some(msg)));
                 });
             }
         }
@@ -4664,6 +4706,97 @@ mod supersede_tests {
         assert!(m.has_update);
         assert_eq!(m.replaced_by.as_ref().map(|r| r.id.as_str()), Some("model-replacement"));
         assert_eq!(m.latest_version.as_deref(), Some("1.0.0"));
+        let _ = std::fs::remove_dir_all(&game);
+    }
+
+    fn listed_mod(id: &str, file: &str, version: &str, dll: &[u8]) -> UiStoreMod {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": "Collectibles Highlighter", "version": version, "author": {"name": "t"},
+            "description": "", "file": file, "size": dll.len(), "url": "https://example.invalid/x.dll",
+            "sha256": viper_patch::signed::sha256_hex(dll),
+        }))
+        .unwrap()
+    }
+
+    /// The reported folder: the store mod on (an older build) and a second, disabled copy.
+    fn two_copies(name: &str) -> (PathBuf, PathBuf, UiStoreMod) {
+        let game = tmp_game(name);
+        let mods = viper_patch::mods::dir(&game);
+        std::fs::write(mods.join("viper_collectibles_highlighter.dll"), b"0.2.4 build").unwrap();
+        std::fs::write(mods.join("viper_collectibles_highlighter.dll.disabled"), b"0.2.3 build").unwrap();
+        let mut st = MarketplaceState::load(&mods);
+        st.installed.insert(
+            "collectibles-highlighter".into(),
+            MarketplaceRecord {
+                file: "viper_collectibles_highlighter.dll".into(),
+                name: "Collectibles Highlighter".into(),
+                version: "0.2.4".into(),
+                sha256: viper_patch::signed::sha256_hex(b"0.2.4 build"),
+                ..Default::default()
+            },
+        );
+        st.save(&mods);
+        let m = listed_mod("collectibles-highlighter", "viper_collectibles_highlighter.dll", "0.2.5", b"0.2.5 build");
+        (game, mods, m)
+    }
+
+    fn listing(game: &Path, m: &UiStoreMod) -> Vec<UiInstalledMod> {
+        let mut catalog = vec![m.clone()];
+        mark_installed(game, &mut catalog);
+        scan_installed_mods(game, &catalog)
+    }
+
+    #[test]
+    fn an_enabled_and_a_disabled_copy_are_listed_once() {
+        let (game, _mods, m) = two_copies("dup-list");
+        let list = listing(&game, &m);
+        assert_eq!(list.len(), 1, "one mod, one row");
+        assert!(list[0].enabled, "the enabled copy wins");
+        assert!(list[0].has_update);
+        let _ = std::fs::remove_dir_all(&game);
+    }
+
+    #[test]
+    fn update_clears_the_badge_when_the_store_index_lags_the_catalog() {
+        let (game, mods, m) = two_copies("dup-update");
+        // The signed index (a mirror) still lists 0.2.4: the store install "succeeds" without
+        // changing anything, as it did for the player. The catalog build must follow.
+        let mut marketplace_ran = false;
+        let msg = install_store_mod(
+            &m.id,
+            Some(&m),
+            || Ok("0.2.4".into()),
+            || {
+                marketplace_ran = true;
+                place_mod_file(&mods, &m.file, b"0.2.5 build").map(|_| "Installed".into())
+            },
+        );
+        assert!(marketplace_ran, "{msg}");
+        assert!(!mods.join("viper_collectibles_highlighter.dll.disabled").exists(), "the stale copy is removed");
+        let list = listing(&game, &m);
+        assert_eq!(list.len(), 1);
+        assert!(list[0].enabled);
+        assert!(!list[0].has_update, "badge clears after the update");
+        assert_eq!(list[0].store_version.as_deref(), Some("0.2.5"));
+        let _ = std::fs::remove_dir_all(&game);
+    }
+
+    #[test]
+    fn an_up_to_date_store_install_does_not_download_twice() {
+        let m = listed_mod("x", "viper_x.dll", "1.0.0", b"x");
+        let msg = install_store_mod(&m.id, Some(&m), || Ok("1.0.0".into()), || panic!("no second install"));
+        assert_eq!(msg, "Installed x");
+    }
+
+    #[test]
+    fn updating_a_disabled_only_mod_keeps_it_disabled() {
+        let game = tmp_game("disabled-update");
+        let mods = viper_patch::mods::dir(&game);
+        std::fs::write(mods.join("viper_x.dll.disabled"), b"old").unwrap();
+        let p = place_mod_file(&mods, "viper_x.dll", b"new").unwrap();
+        assert_eq!(p, mods.join("viper_x.dll.disabled"));
+        assert!(!mods.join("viper_x.dll").exists());
+        assert_eq!(std::fs::read(&p).unwrap(), b"new");
         let _ = std::fs::remove_dir_all(&game);
     }
 }
