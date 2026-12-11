@@ -44,6 +44,7 @@ mod dev_account;
 mod emulator;
 mod foxhound_profile;
 mod keybinds;
+mod leila;
 mod runtime;
 mod runtime_detect;
 mod saves;
@@ -797,11 +798,33 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
         ChosenRuntime::Custom { .. } => None,
     };
     let mut foxhound_profile_dir: Option<PathBuf> = None;
+    // VODKA and Leila (larp forks with launchers of their own) run with their launcher's
+    // environment.
+    let vodka_rt = matches!(&chosen_runtime, ChosenRuntime::Victory(rt) if vodka::is_vodka_runtime(rt));
+    let leila_rt = !vodka_rt
+        && matches!(&chosen_runtime, ChosenRuntime::Victory(rt) if leila::is_leila_runtime(rt));
+    // Leila's downloaded launcher only carries the engine: run the one it unpacked.
+    let leila_engine: Option<PathBuf> = match &chosen_runtime {
+        ChosenRuntime::Victory(rt) if leila_rt => {
+            let install = leila::this_install_dir();
+            let engine = install.as_deref().and_then(|i| leila::engine_for(rt, i));
+            Some(engine.ok_or_else(|| {
+                format!(
+                    "Leila's engine is not unpacked yet ({}): open Leila's launcher once, press Play, \
+                     then start the game from VIper again.",
+                    install
+                        .map(|i| i.join("engine").join("leila.exe").display().to_string())
+                        .unwrap_or_else(|| "no %LOCALAPPDATA%".into())
+                )
+            })?)
+        }
+        _ => None,
+    };
     let launch_victory = match victory_source {
         Some(rt) => {
             r.step(STEP_PATCH_VICTORY);
             r.status("Patching runtime to allow modded game exe...");
-            let resolved = victory_patch::resolve_runtime_exe(rt);
+            let resolved = victory_patch::resolve_runtime_exe(leila_engine.as_deref().unwrap_or(rt));
             if resolved != rt {
                 println!(
                     "resolved runtime wrapper {} -> {}",
@@ -866,11 +889,12 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
     notes.extend(native_notice);
     #[cfg(windows)]
     notes.extend(system::preflight(active_managed, gpu_pref_set));
-    // VODKA (a larp fork with a launcher of its own) runs with its launcher's environment.
-    let vodka_rt = matches!(&chosen_runtime, ChosenRuntime::Victory(rt) if vodka::is_vodka_runtime(rt));
     notes.push(match &chosen_runtime {
         ChosenRuntime::Victory(rt) if vodka_rt => {
             format!("Starting the game with VODKA ({})...", rt.display())
+        }
+        ChosenRuntime::Victory(rt) if leila_rt => {
+            format!("Starting the game with Leila ({})...", rt.display())
         }
         ChosenRuntime::Victory(rt) => format!("Starting the game with {}...", rt.display()),
         ChosenRuntime::Custom { name, .. } => format!("Starting the game with {name}..."),
@@ -890,13 +914,12 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
     if quick_play {
         println!("quick play     skipping shader preload (using run --execute)");
     }
-    let use_victory_play = !quick_play
-        && matches!(
-            &chosen_runtime,
-            ChosenRuntime::Victory(_) | ChosenRuntime::Managed { .. }
-        )
-        && game_args.is_empty()
-        && launch_victory.as_deref().is_some_and(victory_supports_play);
+    // Leila always starts with `play`, as its launcher does (its `play` makes no shader preload).
+    let use_victory_play = matches!(
+        &chosen_runtime,
+        ChosenRuntime::Victory(_) | ChosenRuntime::Managed { .. }
+    ) && game_args.is_empty()
+        && (leila_rt || (!quick_play && launch_victory.as_deref().is_some_and(victory_supports_play)));
     let show_console = viper_patch::update::show_console(&program_dir);
     let perf_mode = viper_patch::update::performance_mode(&program_dir);
     let configured_preload_jobs = viper_patch::update::preload_jobs(&program_dir);
@@ -912,7 +935,7 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
     // `options.ini` (`stream_budget` and `frame_rate`, matching `Larp/bin/launch.ps1`) and
     // auto-populate sibling `dlss`/`fsr`/`shader-replace`/`cache`/`data` env vars.
     let runtime_exe_path: Option<PathBuf> = match &chosen_runtime {
-        ChosenRuntime::Victory(rt) => Some(rt.clone()),
+        ChosenRuntime::Victory(rt) => Some(leila_engine.clone().unwrap_or_else(|| rt.clone())),
         ChosenRuntime::Custom { command, .. } => {
             let trimmed = command.trim();
             let exe_token = if let Some(rest) = trimmed.strip_prefix('"') {
@@ -945,7 +968,24 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
             None => println!("runtime kind   VODKA, with its launcher's defaults (no launcher-config.json)"),
         }
     }
+    // Leila gets the `play` command and `LEILA_*` folders its launcher would give it
+    // (`leila::plan`); a custom command naming it gets the folders.
+    let leila_plan: Option<leila::Plan> = runtime_exe_path
+        .as_deref()
+        .filter(|p| {
+            vodka_plan.is_none()
+                && (leila_rt
+                    || (matches!(chosen_runtime, ChosenRuntime::Custom { .. }) && leila::is_leila_runtime(p)))
+        })
+        .map(leila::plan_for);
+    if let Some(ref lp) = leila_plan {
+        match lp.config_file {
+            Some(ref f) => println!("runtime kind   Leila, with its launcher's settings ({})", f.display()),
+            None => println!("runtime kind   Leila, with its launcher's defaults (no config.json)"),
+        }
+    }
     let is_larp_runtime = vodka_plan.is_none()
+        && leila_plan.is_none()
         && runtime_exe_path.as_deref().is_some_and(|p| {
             p.file_name()
                 .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("larp"))
@@ -987,6 +1027,12 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
                 .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("larp"));
             let add_console_series_s =
                 uses_console_series_s && perf_mode && !has_cli_flag(&custom_args, "--console");
+            // Flags after `play`: Leila's launcher's, else VIper's performance mode.
+            let play_flags: Vec<String> = match &leila_plan {
+                Some(lp) => leila::play_flags(&lp.play_args, perf_mode, &custom_args),
+                None if perf_mode => vec!["--series-s".into(), "--fps".into(), "30".into()],
+                None => Vec::new(),
+            };
             // Flags after `run <game> --execute`, and the title's own arguments after them.
             let (run_flags, title_args) = match &vodka_plan {
                 Some(vp) => (
@@ -1009,9 +1055,11 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
                 use std::os::windows::process::CommandExt;
                 let mut inner = format!("\"{}\" ", bin.display());
                 if use_victory_play {
-                    let perf_flags = if perf_mode { "--series-s --fps 30 " } else { "" };
+                    let perf_flags: String = play_flags.iter().map(|f| format!("{f} ")).collect();
                     println!("runtime        {} play {}{} (console)", bin.display(), perf_flags, exe.display());
-                    inner.push_str(&format!("play {perf_flags}\"{}\"", exe.display()));
+                    inner.push_str("play");
+                    append_shell_args(&mut inner, &play_flags);
+                    inner.push_str(&format!(" \"{}\"", exe.display()));
                 } else {
                     let flags: String = run_flags.iter().map(|f| format!(" {f}")).collect();
                     println!(
@@ -1043,11 +1091,9 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
                 use std::os::windows::process::CommandExt;
                 let mut c = std::process::Command::new(bin);
                 if use_victory_play {
-                    println!("runtime        {} play {}", bin.display(), exe.display());
+                    println!("runtime        {} play {} {}", bin.display(), play_flags.join(" "), exe.display());
                     c.arg("play");
-                    if perf_mode {
-                        c.arg("--series-s").arg("--fps").arg("30");
-                    }
+                    c.args(&play_flags);
                     c.arg(&exe);
                     c.args(&custom_args);
                     c.stdin(std::process::Stdio::null());
@@ -1066,11 +1112,9 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
                 let _ = show_console;
                 let mut c = std::process::Command::new(bin);
                 if use_victory_play {
-                    println!("runtime        {} play {}", bin.display(), exe.display());
+                    println!("runtime        {} play {} {}", bin.display(), play_flags.join(" "), exe.display());
                     c.arg("play");
-                    if perf_mode {
-                        c.arg("--series-s").arg("--fps").arg("30");
-                    }
+                    c.args(&play_flags);
                     c.arg(&exe);
                     c.args(&custom_args);
                     c.stdin(std::process::Stdio::null());
@@ -1179,6 +1223,7 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
         }
         ChosenRuntime::Victory(rt) if !use_victory_play => {
             let is_external_larp = vodka_plan.is_some()
+                || leila_plan.is_some()
                 || rt
                     .file_name()
                     .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("larp"));
@@ -1270,6 +1315,14 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
             }
         }
     }
+    // Leila: its launcher's `LEILA_*` folders (an outer value and custom env below still win).
+    if let Some(ref lp) = leila_plan {
+        for (key, value) in &lp.env {
+            if std::env::var_os(key).is_none() {
+                cmd.env(key, value);
+            }
+        }
+    }
     // Unified saves across all runtimes: point VIctory, Darner, and LARP at one shared folder
     // unless the user disabled sharing or explicitly set an override in env / Custom Runtime Settings.
     if share_saves {
@@ -1294,6 +1347,16 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
                 println!(
                     "saves          VODKA keeps its own ({})",
                     vp.data_dir
+                        .as_deref()
+                        .map(|d| d.display().to_string())
+                        .unwrap_or_else(|| "the runtime's default folder".into())
+                );
+            }
+            if let Some(ref lp) = leila_plan {
+                // Leila reads `LEILA_DATA_DIR` only, and keeps its own settings.ini there.
+                println!(
+                    "saves          Leila keeps its own ({})",
+                    lp.data_dir
                         .as_deref()
                         .map(|d| d.display().to_string())
                         .unwrap_or_else(|| "the runtime's default folder".into())
