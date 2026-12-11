@@ -145,10 +145,12 @@ struct Runtime {
     images: ImageRuntime,
     /// The mod's name on the bus (the controller menu picker lists it).
     bus_name: String,
-    /// The controller open/close chord (L3 + R3 held).
+    /// The controller open/close chord's hold.
     chord: crate::pad_menu::Chord,
-    /// After the chord fired: block the game's controls until this time, pushed on while either
-    /// stick is still in (0: not blocking).
+    /// The chord's buttons and hold (ms) every mod uses: the host's ([`crate::pad_menu::chord_of`]).
+    pad_chord: (u16, u64),
+    /// After every chord button went down (or the hold fired, for L3 + R3): block the game's
+    /// controls until this time, pushed on while any chord button is still held (0: not blocking).
     chord_block_until: u64,
     /// The "VIper Mods" picker's place in [`Runtime::menus`], once made.
     picker: Option<usize>,
@@ -156,6 +158,8 @@ struct Runtime {
     /// that was last worked out.
     pad_host: bool,
     pad_host_at: u64,
+    /// Whether some mod hosts the chord (a mod menu is running).
+    pad_any_host: bool,
     /// Whether the host is relaying the pad to the bus (a menu is up).
     relaying: bool,
     /// Whether the host is blocking the game's controls for another mod's menu (until its keys and
@@ -415,6 +419,8 @@ fn init(register: fn(&mut Mod), name: &str, version: &str, home: Option<u32>) ->
     }
     let (settings, bad) = Settings::from_config(&cfg);
     problems.extend(bad);
+    crate::pad_menu::set_active_chord(settings.pad_menu_chord);
+    let (pad_chord, pad_hold) = (settings.pad_menu_chord, settings.pad_menu_hold_ms);
     let (speech_cfg, bad) = viper_rt::config::SpeechSettings::from_config(&cfg);
     problems.extend(bad);
     // One of several mods: each logs to its own file, `mods\<name>.log`.
@@ -526,6 +532,11 @@ fn init(register: fn(&mut Mod), name: &str, version: &str, home: Option<u32>) ->
     if let Some(&(index, _)) = menus.first() {
         listed.push((bus::KIND_MENU, m.actions[index].name.clone(), crate::pad_menu::title_of(name)));
         listed.push((bus::KIND_PAD_HOST, bus::PAD_HOST_NAME.into(), alloc::format!("{}", crate::pad_menu::PAD_LEVEL)));
+        listed.push((
+            bus::KIND_PAD_HOST,
+            bus::PAD_CHORD_NAME.into(),
+            crate::pad_menu::chord_listing(settings.pad_menu_chord, settings.pad_menu_hold_ms),
+        ));
     }
     // Every mod can draw every mod's speech lines; the bus elects one.
     listed.push((bus::KIND_SPEECH_HOST, bus::SPEECH_HOST_NAME.into(), alloc::format!("{}", crate::speech::HOST_LEVEL)));
@@ -573,10 +584,12 @@ fn init(register: fn(&mut Mod), name: &str, version: &str, home: Option<u32>) ->
         images: ImageRuntime::default(),
         bus_name: name.into(),
         chord: Default::default(),
+        pad_chord: (pad_chord, pad_hold),
         chord_block_until: 0,
         picker: None,
         pad_host: false,
         pad_host_at: 0,
+        pad_any_host: false,
         relaying: false,
         carry_block: false,
         speech: crate::speech::Host::default(),
@@ -652,7 +665,7 @@ impl Runtime {
                 let key_inputs: Vec<Input> =
                     mr.presses.poll(&table, now).into_iter().filter_map(|k| Input::from_key(k, shift)).collect();
                 let sources = crate::pad_menu::Sources::read(&table, now);
-                let pad_state = mr.arbiter.pick(&sources, now);
+                let pad_state = mr.chord_filter.apply(mr.arbiter.pick(&sources, now), crate::pad_menu::active_chord());
                 let pad_inputs: Vec<Input> = mr.pad_presses.poll(&pad_state, now).into_iter().filter_map(Input::from_pad).collect();
                 let seen = key_inputs.len() + pad_inputs.len();
                 let counted = mr.gate.filter(
@@ -967,7 +980,8 @@ impl Runtime {
         }
     }
 
-    /// L3 + R3 opens (or closes) the mod menus ([`crate::pad_menu`]). Home thread.
+    /// The chord (`[viper] pad_menu_chord`, the host's) opens or closes the mod menus
+    /// ([`crate::pad_menu`]). Home thread.
     fn pad_menu_tick(&mut self, table: &keys::KeyTable, now: u64) {
         if !self.settings.pad_menu {
             return;
@@ -979,13 +993,20 @@ impl Runtime {
         {
             self.pad_host_at = now.max(1);
             if let Some(b) = &self.state.borrow().events.bus {
-                let host = crate::pad_menu::host_of(&b.exports(now));
-                let was = self.pad_host;
+                let exports = b.exports(now);
+                let host = crate::pad_menu::host_of(&exports);
+                let own = (self.settings.pad_menu_chord, self.settings.pad_menu_hold_ms);
+                let chord = crate::pad_menu::chord_of(&exports, host.as_deref(), own);
+                let was = (self.pad_host, self.pad_chord);
                 self.pad_host = host.as_deref() == Some(self.bus_name.as_str());
+                self.pad_any_host = host.is_some();
+                self.pad_chord = chord;
+                crate::pad_menu::set_active_chord(chord.0);
+                let named = viper_rt::pad::format_chord(chord.0);
                 if self.pad_host && b.promote_export(bus::KIND_MENU) {
-                    crate::log!("pad menu: this mod hosts L3 + R3 (its menu moved first on the bus for older mods)");
-                } else if self.pad_host != was {
-                    crate::log!("pad menu: L3 + R3 hosted by {}", host.as_deref().unwrap_or("no mod"));
+                    crate::log!("pad menu: this mod hosts the chord, {named} held {} ms (its menu moved first on the bus for older mods)", chord.1);
+                } else if (self.pad_host, self.pad_chord) != was {
+                    crate::log!("pad menu: {named} held {} ms, hosted by {}", chord.1, host.as_deref().unwrap_or("no mod"));
                 }
             }
         }
@@ -998,12 +1019,26 @@ impl Runtime {
         } else if core::mem::take(&mut self.relaying) {
             bus::publish_raw_pad_buttons(0, now);
         }
-        let chord = crate::pad_menu::CHORD;
-        let sticks = sources.pad().buttons & chord;
-        // After the hold opened or closed a menu, the game's controls stay blocked until both
-        // sticks are out (focus mode / look behind would toggle on their release otherwise).
+        let (chord, hold_ms) = self.pad_chord;
+        let held = sources.pad().buttons & chord;
+        // Every chord button down (not L3 + R3, whose tap is the game's focus mode): block the game's
+        // controls from now on, so the chord's buttons do nothing in the game while held (a held
+        // View would open the map). It isn't a combination the game uses.
+        if held == chord
+            && self.pad_any_host
+            && crate::pad_menu::blocks_while_pending(chord)
+            && !self.state.borrow().menu_allow_game_input
+        {
+            if self.chord_block_until == 0 {
+                crate::log!("pad menu: {} down, game controls held back", viper_rt::pad::format_chord(chord));
+            }
+            self.chord_block_until = now.saturating_add(MENU_CLOSE_BLOCK_GRACE_MS);
+        }
+        // Once blocking (the chord went down, or its hold opened or closed a menu), the game's
+        // controls stay blocked until every chord button is let go (focus mode / look behind / the
+        // camera would toggle on their release otherwise).
         if self.chord_block_until != 0 {
-            if sticks != 0 {
+            if held != 0 {
                 self.chord_block_until = now.saturating_add(MENU_CLOSE_BLOCK_GRACE_MS);
             }
             if now < self.chord_block_until {
@@ -1014,18 +1049,19 @@ impl Runtime {
                 self.chord_block_until = 0;
             }
         }
-        // A hold, not a press: a short L3 + R3 is the game's, and nothing is blocked meanwhile.
-        if !self.chord.update(sticks == chord, now, self.settings.pad_menu_hold_ms) {
+        // A hold, not a press: a short press does nothing here.
+        if !self.chord.update(held == chord, now, hold_ms) {
             return;
         }
-        crate::log!("pad menu: L3 + R3 held {} ms", self.settings.pad_menu_hold_ms);
+        let named = viper_rt::pad::format_chord(chord);
+        crate::log!("pad menu: {named} held {hold_ms} ms");
         if !self.state.borrow().menu_allow_game_input {
             self.chord_block_until = now.saturating_add(MENU_CLOSE_BLOCK_GRACE_MS);
             block_menu_game_controls();
         }
         if let Some(k) = self.menus.iter().position(|mr| mr.menu.is_open()) {
             if self.menus[k].prompt.is_none() {
-                crate::log!("pad menu: closed with L3 + R3");
+                crate::log!("pad menu: closed with {named}");
                 self.toggle_menu(k, now);
             }
             return;
@@ -1042,7 +1078,7 @@ impl Runtime {
             None => {}
             Some(host) if host != self.bus_name => {} // the host mod shows the picker
             Some(_) if list.len() == 1 => {
-                crate::log!("pad menu: opened with L3 + R3");
+                crate::log!("pad menu: opened with {named}");
                 self.toggle_menu(0, now);
             }
             Some(_) => {
@@ -1250,6 +1286,8 @@ struct MenuRuntime {
     /// One pad source at a time, and one menu input per physical press across the keyboard and
     /// the pad ([`crate::pad_menu::Arbiter`], [`crate::pad_menu::PressGate`]).
     arbiter: crate::pad_menu::Arbiter,
+    /// Hides the chord's buttons from the menu while they are held together.
+    chord_filter: crate::pad_menu::ChordFilter,
     gate: crate::pad_menu::PressGate,
     /// Menu inputs seen while open (keyboard + controller), applied on the home thread.
     queued: Vec<Input>,
@@ -1290,6 +1328,7 @@ impl MenuRuntime {
             presses: KeyPresses::new(),
             pad_presses: PadPresses::new(),
             arbiter: Default::default(),
+            chord_filter: Default::default(),
             gate: Default::default(),
             queued: Vec::new(),
             movie: None,
@@ -1308,9 +1347,10 @@ impl MenuRuntime {
     fn sync_input(&mut self, table: &keys::KeyTable, sources: &crate::pad_menu::Sources, now: u64) {
         self.presses.sync(table);
         self.arbiter.sync(sources);
-        let pad = self.arbiter.pick(sources, now);
-        self.pad_presses.sync(&sources.pad());
-        self.gate.sync(crate::pad_menu::keys_held(table), crate::pad_menu::pad_held(&pad) | crate::pad_menu::pad_held(&sources.pad()), now);
+        let all = self.chord_filter.apply(sources.pad(), crate::pad_menu::active_chord());
+        let pad = self.chord_filter.hide(self.arbiter.pick(sources, now));
+        self.pad_presses.sync(&all);
+        self.gate.sync(crate::pad_menu::keys_held(table), crate::pad_menu::pad_held(&pad) | crate::pad_menu::pad_held(&all), now);
     }
 
     fn render(&mut self) {

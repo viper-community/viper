@@ -1,13 +1,19 @@
 //! Mod menus with a controller, for every mod by default.
 //!
-//! - **Open:** hold both sticks in (L3 + R3) for `[viper] pad_menu_hold_ms` (600 ms; a short
-//!   press stays the game's focus mode, untouched). With one mod menu running it opens; with
-//!   several, one mod shows a "VIper Mods" picker and the chosen mod opens its own menu. The same
-//!   hold closes an open menu, and the game's controls stay blocked until both sticks are let go.
-//!   `[viper] pad_menu = false` turns the chord off.
+//! - **Open:** hold the chord, `[viper] pad_menu_chord` (View + D-pad down unless set; `"L3+R3"`
+//!   is the old one), for `[viper] pad_menu_hold_ms` (600 ms). With one mod menu running it opens;
+//!   with several, one mod shows a "VIper Mods" picker and the chosen mod opens its own menu. The
+//!   same hold closes an open menu. Once every chord button is down the game's controls are blocked
+//!   until they are all let go (so a held View doesn't open the map), except for L3 + R3: a short
+//!   L3 + R3 is the game's focus mode, so that chord blocks only once the hold completes. Chord
+//!   buttons held together never steer a menu. `[viper] pad_menu = false` turns the chord off.
 //! - **Which mod:** mods built on different VIper revisions run side by side. Each lists its
 //!   controller-menu level on the bus ([`PAD_LEVEL`]; older mods list none), and the first mod with
-//!   the highest level hosts the chord and the picker ([`host_of`]). It moves its menu entry to the
+//!   the highest level hosts the chord and the picker ([`host_of`]). Level-3 mods also list the
+//!   chord they read ([`bus::PAD_CHORD_NAME`]); every mod uses the host's ([`chord_of`]), so one
+//!   config decides for all of them. Mods from before level 3 only know L3 + R3: with a level-3
+//!   mod hosting they leave the chord to it, but a menu of theirs that is open closes on their own
+//!   L3 + R3 hold too. The host moves its menu entry to the
 //!   front of the bus, where older mods look for the host, so they leave the chord to it. While
 //!   any menu is up it relays the pad it reads to the bus, so an older mod's menu opened from the
 //!   picker can be driven by a pad only the newer mod sees. Mods from before controller menus
@@ -42,8 +48,28 @@ use viper_rt::pad::{self, PadButton, PadState};
 use crate::menu::{Event, Input, Menu, MenuHandler, Page, Row};
 use crate::{Game, Result};
 
-/// Both sticks in.
-pub(crate) const CHORD: u16 = pad::BTN_LEFT_THUMB | pad::BTN_RIGHT_THUMB;
+/// Both sticks in: the chord before level 3 (what older hosts use), and the one chord a tap of
+/// which is the game's (focus mode).
+pub(crate) const L3_R3: u16 = pad::BTN_LEFT_THUMB | pad::BTN_RIGHT_THUMB;
+
+/// The chord in use (the host's, see [`chord_of`]), for [`menu_input_held`].
+static ACTIVE_CHORD: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(pad::DEFAULT_MENU_CHORD);
+
+/// Sets the chord in use.
+pub(crate) fn set_active_chord(chord: u16) {
+    ACTIVE_CHORD.store(chord, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// The chord in use.
+pub(crate) fn active_chord() -> u16 {
+    ACTIVE_CHORD.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether holding every button of `chord` blocks the game's controls before the hold completes.
+/// Every chord but L3 + R3: a short L3 + R3 is the game's focus mode and must reach it.
+pub(crate) fn blocks_while_pending(chord: u16) -> bool {
+    chord != L3_R3
+}
 
 /// Whether any key or mouse button is down.
 fn keyboard_busy(table: &KeyTable) -> bool {
@@ -129,7 +155,7 @@ pub(crate) fn menu_pad(table: &KeyTable, now: u64) -> PadState {
 /// are let go.
 pub(crate) const MENU_VKS: [u8; 15] = [0x25, 0x26, 0x27, 0x28, 0x0D, 0x1B, 0x08, 0x21, 0x22, 0x60, 0x62, 0x64, 0x65, 0x66, 0x68];
 
-/// Pad buttons a menu reads (D-pad, A, B, LB, RB, both sticks in).
+/// Pad buttons a menu reads (D-pad, A, B, LB, RB); the chord's buttons count too.
 pub(crate) const MENU_BUTTONS: u16 = pad::BTN_DPAD_UP
     | pad::BTN_DPAD_DOWN
     | pad::BTN_DPAD_LEFT
@@ -137,13 +163,37 @@ pub(crate) const MENU_BUTTONS: u16 = pad::BTN_DPAD_UP
     | pad::BTN_A
     | pad::BTN_B
     | pad::BTN_LB
-    | pad::BTN_RB
-    | CHORD;
+    | pad::BTN_RB;
 
 /// Whether a key or button that worked the menu is still held: a menu key, one of `bound` (the
-/// menu's own hotkeys), or a menu button on the pad.
+/// menu's own hotkeys), a menu button or a chord button on the pad.
 pub(crate) fn menu_input_held(table: &KeyTable, bound: &[u8], pad: &PadState) -> bool {
-    MENU_VKS.iter().chain(bound).any(|&vk| table.vk_down(vk)) || pad.buttons & MENU_BUTTONS != 0
+    MENU_VKS.iter().chain(bound).any(|&vk| table.vk_down(vk)) || pad.buttons & (MENU_BUTTONS | active_chord()) != 0
+}
+
+/// Keeps the chord's buttons out of a menu: once every button of the chord is down, each of them
+/// is hidden from the menu until it is let go. So holding View + D-pad down to close a menu doesn't
+/// scroll it, and letting go of View first after opening one doesn't read as a D-pad press.
+#[derive(Default)]
+pub(crate) struct ChordFilter {
+    hidden: u16,
+}
+
+impl ChordFilter {
+    /// `pad` as the menu should see it.
+    pub(crate) fn apply(&mut self, pad: PadState, chord: u16) -> PadState {
+        if chord != 0 && pad.buttons & chord == chord {
+            self.hidden = chord;
+        }
+        self.hidden &= pad.buttons;
+        self.hide(pad)
+    }
+
+    /// `pad` without the buttons [`Self::apply`] hides now.
+    pub(crate) fn hide(&self, mut pad: PadState) -> PadState {
+        pad.buttons &= !self.hidden;
+        pad
+    }
 }
 
 /// Both readings of the same pad: buttons held in either, the stronger stick and trigger.
@@ -164,8 +214,7 @@ fn combine(a: PadState, b: PadState) -> PadState {
 /// reading). Within it, the same menu input counts once.
 pub(crate) const DEBOUNCE_MS: u64 = 120;
 
-/// The open/close chord: both sticks held in for `[viper] pad_menu_hold_ms`. A short L3 + R3 is
-/// the game's (focus mode), so nothing happens and nothing is blocked until the hold completes.
+/// The open/close chord held for `[viper] pad_menu_hold_ms`: a short press does nothing here.
 #[derive(Default)]
 pub(crate) struct Chord {
     /// When both sticks went in (`None`: not held).
@@ -177,8 +226,8 @@ pub(crate) struct Chord {
 }
 
 impl Chord {
-    /// `true` once per hold, when both sticks have been in for `hold_ms` (0: at once). A reading
-    /// without them shorter than [`DEBOUNCE_MS`] (a source dropping a frame) doesn't end the hold.
+    /// `true` once per hold, when the chord has been held for `hold_ms` (0: at once). A reading
+    /// without it shorter than [`DEBOUNCE_MS`] (a source dropping a frame) doesn't end the hold.
     pub(crate) fn update(&mut self, held: bool, now: u64, hold_ms: u64) -> bool {
         if held {
             let since = *self.since.get_or_insert(now);
@@ -392,8 +441,29 @@ pub(crate) struct Entry {
 /// reads the game's own pad devices (a native DualSense under LARP), takes the chord and the picker
 /// over from older mods, and relays the pad to their menus. Level 2: the chord is a hold (a tap
 /// stays the game's focus mode) and one press is one menu input across every source; it takes the
-/// chord over from level-1 mods, which open on a tap. Older mods list no level (0).
-pub(crate) const PAD_LEVEL: u32 = 2;
+/// chord over from level-1 mods, which open on a tap. Level 3: the chord is configurable
+/// (`[viper] pad_menu_chord`) and listed on the bus ([`bus::PAD_CHORD_NAME`]); every level-3 mod
+/// uses the host's. Older mods list no level (0).
+pub(crate) const PAD_LEVEL: u32 = 3;
+
+/// What a mod lists as [`bus::PAD_CHORD_NAME`]: `"View + DPadDown;600"`.
+pub(crate) fn chord_listing(chord: u16, hold_ms: u64) -> String {
+    alloc::format!("{};{hold_ms}", pad::format_chord(chord))
+}
+
+/// The chord and hold every mod uses: the one `host` lists, or L3 + R3 and `own_hold_ms` when the
+/// host is from before level 3 (which knows only that chord), or `own` when no mod hosts.
+pub(crate) fn chord_of(exports: &[bus::ExportInfo], host: Option<&str>, own: (u16, u64)) -> (u16, u64) {
+    let Some(host) = host else { return own };
+    exports
+        .iter()
+        .filter(|e| e.kind == bus::KIND_PAD_HOST && e.running && e.module == host && e.name == bus::PAD_CHORD_NAME)
+        .find_map(|e| {
+            let (chord, hold) = e.help.split_once(';')?;
+            Some((pad::parse_chord(chord).ok()?, hold.trim().parse::<u64>().ok()?.min(5000)))
+        })
+        .unwrap_or((L3_R3, own.1))
+}
 
 /// Every running mod menu on the bus (`exports`), in bus order.
 pub(crate) fn menus_of(exports: &[bus::ExportInfo]) -> Vec<Entry> {
@@ -404,7 +474,7 @@ pub(crate) fn menus_of(exports: &[bus::ExportInfo]) -> Vec<Entry> {
         .collect()
 }
 
-/// The mod that owns the L3 + R3 chord and shows the picker: of the running mods with a menu,
+/// The mod that owns the chord and shows the picker: of the running mods with a menu,
 /// the first in bus order among those with the highest [`PAD_LEVEL`]. Older mods take the first
 /// menu in bus order, so the host also moves its menu to the front ([`bus::Bus::promote_export`]).
 pub(crate) fn host_of(exports: &[bus::ExportInfo]) -> Option<String> {
@@ -513,6 +583,52 @@ mod tests {
         assert_eq!(title_of("viper_no_hunger"), "No Hunger");
         assert_eq!(title_of("trainer"), "Trainer");
         assert_eq!(title_of("viper_"), "viper_");
+    }
+
+    #[test]
+    fn chord_buttons_held_together_never_steer_a_menu() {
+        let chord = pad::DEFAULT_MENU_CHORD;
+        let at = |buttons| PadState { buttons, connected: true, ..Default::default() };
+        let mut f = ChordFilter::default();
+        // D-pad down alone is a menu press.
+        assert_eq!(f.apply(at(pad::BTN_DPAD_DOWN), chord).buttons, pad::BTN_DPAD_DOWN);
+        // With View it's the chord: both hidden, other buttons pass.
+        assert_eq!(f.apply(at(chord | pad::BTN_A), chord).buttons, pad::BTN_A);
+        // View let go first: D-pad down stays hidden until it's let go too.
+        assert_eq!(f.apply(at(pad::BTN_DPAD_DOWN), chord).buttons, 0);
+        assert_eq!(f.hide(at(pad::BTN_DPAD_DOWN)).buttons, 0);
+        assert_eq!(f.apply(at(0), chord).buttons, 0);
+        assert_eq!(f.apply(at(pad::BTN_DPAD_DOWN), chord).buttons, pad::BTN_DPAD_DOWN, "a fresh press counts");
+    }
+
+    #[test]
+    fn only_l3_r3_lets_a_short_press_reach_the_game() {
+        assert!(!blocks_while_pending(L3_R3));
+        assert!(blocks_while_pending(pad::DEFAULT_MENU_CHORD));
+        assert!(blocks_while_pending(L3_R3 | pad::BTN_DPAD_DOWN));
+    }
+
+    #[test]
+    fn every_mod_uses_the_hosts_chord() {
+        let own = (pad::BTN_LB | pad::BTN_RB, 300);
+        let all = vec![
+            ex("viper_a", bus::KIND_MENU, "menu", "A"),
+            ex("viper_a", bus::KIND_PAD_HOST, bus::PAD_HOST_NAME, "3"),
+            ex("viper_a", bus::KIND_PAD_HOST, bus::PAD_CHORD_NAME, &chord_listing(pad::DEFAULT_MENU_CHORD, 800)),
+            ex("viper_b", bus::KIND_MENU, "menu", "B"),
+            ex("viper_b", bus::KIND_PAD_HOST, bus::PAD_HOST_NAME, "2"),
+        ];
+        assert_eq!(chord_listing(pad::DEFAULT_MENU_CHORD, 800), "View + DPadDown;800");
+        let host = host_of(&all);
+        assert_eq!(host.as_deref(), Some("viper_a"));
+        assert_eq!(chord_of(&all, host.as_deref(), own), (pad::DEFAULT_MENU_CHORD, 800), "the host's, not ours");
+        // An older host knows only L3 + R3.
+        assert_eq!(chord_of(&all, Some("viper_b"), own), (L3_R3, 300));
+        // No host: our own settings.
+        assert_eq!(chord_of(&all, None, own), own);
+        // A listing that doesn't parse reads like an older host.
+        let bad = vec![ex("viper_c", bus::KIND_PAD_HOST, bus::PAD_CHORD_NAME, "Jump;600")];
+        assert_eq!(chord_of(&bad, Some("viper_c"), own), (L3_R3, 300));
     }
 
     #[test]
@@ -651,11 +767,11 @@ mod tests {
     fn a_dualsense_seen_only_by_the_game_still_drives_the_menu() {
         // LARP + native DualSense: no XInput pad, nothing on the bus, GameInput may be missing; the
         // game's own pad device has L3 + R3.
-        let dev = PadState { buttons: CHORD, connected: true, ..Default::default() };
+        let dev = PadState { buttons: L3_R3, connected: true, ..Default::default() };
         let s = Sources { device: Some(dev), ..Default::default() };
-        assert_eq!(s.pad().buttons & CHORD, CHORD);
+        assert_eq!(s.pad().buttons & L3_R3, L3_R3);
         let s = Sources { gameinput: Some(PadState { buttons: pad::BTN_A, connected: true, ..Default::default() }), ..s };
-        assert_eq!(s.pad().buttons, CHORD | pad::BTN_A, "both read, one pad");
+        assert_eq!(s.pad().buttons, L3_R3 | pad::BTN_A, "both read, one pad");
     }
 
     #[test]

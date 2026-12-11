@@ -107,7 +107,10 @@ plain `#[repr(C)]` data under a slim reader/writer lock in the block:
 
 * 64 mod slots: package name, version, generation (a new copy of a mod takes over its slot), a
   heartbeat refreshed on every hook call, and the mod's call entry (`bus::CallFn`);
-* 512 export slots: owning mod, kind (export or console command), name, usage;
+* 512 export slots: owning mod, kind (export, console command, menu, controller-menu host,
+  speech host), name, usage. The controller-menu host entries carry the level (`pad_host`) and,
+  from level 3, the chord and hold the mod read from `[viper]` (`pad_chord`, e.g.
+  `View + DPadDown;600`): the mods elect one host and all use its chord;
 * a ring of 256 events: sequence number, sender, name, up to 448 bytes of arguments.
 
 Arguments and results are `bus::Args` in a small tagged encoding (integers, numbers, booleans,

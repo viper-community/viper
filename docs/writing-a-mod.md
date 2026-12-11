@@ -136,11 +136,19 @@ m.action("panic_button", Chord::new(Key::K).ctrl().shift(), |g| { ... });
   `chord_held_mask()` read that, so an input mod such as Keyboard & Mouse skips them. The
   modifier's first press still reaches the game before the chord exists, so prefer plain keys
   that Keyboard & Mouse doesn't bind.
-* **Every menu works with a controller, with no code in the mod.** Holding both sticks in
-  (L3 + R3) for 600 ms (`viper.pad_menu_hold_ms`) opens the menus; a short L3 + R3 stays the
-  game's (focus mode) and nothing is blocked while the hold is pending. One mod menu opens at once;
+* **Every menu works with a controller, with no code in the mod.** Holding the menu chord for
+  600 ms (`viper.pad_menu_hold_ms`) opens the menus. The chord is `viper.pad_menu_chord`: View +
+  D-pad down by default (View is Back on older Xbox pads, Create / Share on a DualSense), or any two
+  or more buttons such as `"L3+R3"` (the chord before this version), `"DPadDown+L3+R3"`,
+  `"LB+RB+DPadUp"` or `"View+Menu"`. Once every chord button is down the game's controls are
+  blocked until they are all let go, so the held buttons do nothing in the game (a held View doesn't
+  open the map); press D-pad down first, since View alone switches the camera before the chord
+  exists. L3 + R3 is the exception: a short L3 + R3 is the game's focus mode, so with that chord
+  nothing is blocked until the hold completes. One mod menu opens at once;
   with several, a "VIper Mods" list shows them and the chosen mod opens its own. The same hold
-  closes an open menu, and the game's controls stay blocked until both sticks are let go. One
+  closes an open menu, and the game's controls stay blocked until every chord button is let go.
+  Chord buttons held together never steer a menu (holding View + D-pad down to close one doesn't
+  scroll it). One
   physical press is one menu input: menu presses take one pad source at a time, and the same input
   from the keyboard and the pad (a runtime turning keys into pad buttons, LARP's Enter / Backspace /
   arrows, or the other way round) within 120 ms counts once. In a menu the D-pad or
@@ -153,8 +161,14 @@ m.action("panic_button", Chord::new(Key::K).ctrl().shift(), |g| { ... });
   Mods built on different VIper versions share the chord: the newest one hosts it and the picker
   (it lists its level on the bus and moves its menu ahead of older mods', where they look for the
   host), lists older mods' menus (mods from before controller menus aren't listed), relays the pad
-  to their menus, and blocks the game's controls for them too. Keys and buttons that
-  worked the menu (arrows, Enter, Esc, Backspace, the menu's hotkey, D-pad, A, B) keep the game's
+  to their menus, and blocks the game's controls for them too. The host also lists its chord and
+  hold on the bus, and every mod on this version or later uses the host's, so one `viper.toml`
+  decides for all of them. Mods built before the chord could be set know only L3 + R3, and no
+  setting changes them: alone (or hosting, when no newer mod has a menu) they still open on L3 + R3
+  (older ones on a tap); with a newer mod hosting they leave the chord to it, but a menu of theirs
+  opened from the picker closes with B / Circle or their own L3 + R3 hold, not the new chord. They
+  need a rebuild on this version. Keys and buttons that
+  worked the menu (arrows, Enter, Esc, Backspace, the menu's hotkey, D-pad, A, B, the chord) keep the game's
   controls blocked until they are let go, so backing out never reaches the game as a punch or the
   pause menu. Each menu open logs a `pad sources:` line (what each source reads) to the mod's log.
   Design menus for it: changing a value is selecting its row (cycle through
@@ -714,8 +728,9 @@ embedded settings. With a single mod, `viper-patch --config` / `--set` embed set
 log_file = true          # viper.log next to the game
 model_wait_ms = 5000
 enabled = true           # false: run no actions
-pad_menu = true          # false: L3 + R3 doesn't open the mod menus
-pad_menu_hold_ms = 600   # how long L3 + R3 must be held (0: at once; a tap is the game's focus mode)
+pad_menu = true          # false: no controller chord opens the mod menus
+pad_menu_chord = "View+DPadDown"  # 2+ of A B X Y LB RB L3 R3 View Menu DPadUp/Down/Left/Right ("L3+R3": the old one)
+pad_menu_hold_ms = 600   # how long the chord must be held (0: at once)
 
 [speech]                 # NPC speech text from every mod (see "NPC speech" above)
 mode = "auto"            # auto, bubble or subtitle; also enabled, size, secs, distance, ambient

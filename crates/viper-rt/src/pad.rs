@@ -109,6 +109,105 @@ impl PadButton {
     }
 }
 
+/// Button names a chord may use, by bit, with every accepted spelling (compared without case,
+/// spaces, `-` or `_`). The first spelling is how [`format_chord`] writes the button.
+const CHORD_NAMES: &[(u16, &[&str])] = &[
+    (BTN_BACK, &["View", "Back", "Select", "Share", "Create"]),
+    (BTN_START, &["Menu", "Start", "Options"]),
+    (BTN_DPAD_UP, &["DPadUp", "Up", "DUp"]),
+    (BTN_DPAD_DOWN, &["DPadDown", "Down", "DDown"]),
+    (BTN_DPAD_LEFT, &["DPadLeft", "Left", "DLeft"]),
+    (BTN_DPAD_RIGHT, &["DPadRight", "Right", "DRight"]),
+    (BTN_LB, &["LB", "L1"]),
+    (BTN_RB, &["RB", "R1"]),
+    (BTN_LEFT_THUMB, &["L3", "LS", "LeftThumb", "LeftStick"]),
+    (BTN_RIGHT_THUMB, &["R3", "RS", "RightThumb", "RightStick"]),
+    (BTN_A, &["A", "Cross"]),
+    (BTN_B, &["B", "Circle"]),
+    (BTN_X, &["X", "Square"]),
+    (BTN_Y, &["Y", "Triangle"]),
+];
+
+/// Why a chord text was refused ([`parse_chord`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChordError {
+    /// A name that is no pad button.
+    Unknown,
+    /// LT / RT (L2 / R2) are analog, not buttons.
+    Trigger,
+    /// The same button twice.
+    Repeated,
+    /// Fewer than two buttons: one button alone is always a game action.
+    TooFew,
+}
+
+impl core::fmt::Display for ChordError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            ChordError::Unknown => "unknown button (use A B X Y LB RB L3 R3 View Menu DPadUp/Down/Left/Right)",
+            ChordError::Trigger => "triggers (LT / RT) can't be in a chord",
+            ChordError::Repeated => "a button is named twice",
+            ChordError::TooFew => "a chord needs at least two buttons",
+        })
+    }
+}
+
+fn chord_name_eq(text: &str, name: &str) -> bool {
+    let mut t = text.chars().filter(|c| !matches!(c, ' ' | '-' | '_'));
+    let mut n = name.chars();
+    loop {
+        match (t.next(), n.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if a.eq_ignore_ascii_case(&b) => {}
+            _ => return false,
+        }
+    }
+}
+
+/// Reads a pad chord like `"View+DPadDown"`, `"L3+R3"` or `"LB + RB + DPadUp"`: two or more
+/// buttons joined by `+` (Xbox or PlayStation names, any case). Returns the `BTN_*` mask.
+pub fn parse_chord(text: &str) -> Result<u16, ChordError> {
+    let mut mask = 0u16;
+    let mut count = 0;
+    for part in text.split('+') {
+        let part = part.trim();
+        if ["LT", "RT", "L2", "R2", "LeftTrigger", "RightTrigger"].iter().any(|n| chord_name_eq(part, n)) {
+            return Err(ChordError::Trigger);
+        }
+        let bit = CHORD_NAMES
+            .iter()
+            .find(|(_, names)| names.iter().any(|n| chord_name_eq(part, n)))
+            .map(|&(bit, _)| bit)
+            .ok_or(ChordError::Unknown)?;
+        if mask & bit != 0 {
+            return Err(ChordError::Repeated);
+        }
+        mask |= bit;
+        count += 1;
+    }
+    if count < 2 {
+        return Err(ChordError::TooFew);
+    }
+    Ok(mask)
+}
+
+/// A chord mask as text, e.g. `"View + DPadDown"` (in a fixed button order).
+pub fn format_chord(mask: u16) -> alloc::string::String {
+    let mut out = alloc::string::String::new();
+    for &(bit, names) in CHORD_NAMES {
+        if mask & bit != 0 {
+            if !out.is_empty() {
+                out.push_str(" + ");
+            }
+            out.push_str(names[0]);
+        }
+    }
+    out
+}
+
+/// The default controller-menu chord: View (Back / Create) + D-pad down.
+pub const DEFAULT_MENU_CHORD: u16 = BTN_BACK | BTN_DPAD_DOWN;
+
 /// Snapshot of the player's controller state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PadState {
@@ -650,5 +749,40 @@ mod tests {
             presses.poll(&held, 1100 + RELEASE_DEBOUNCE_MS),
             vec![PadButton::Up, PadButton::A]
         );
+    }
+    #[test]
+    fn chords_parse_in_any_spelling() {
+        assert_eq!(parse_chord("L3+R3"), Ok(BTN_LEFT_THUMB | BTN_RIGHT_THUMB));
+        assert_eq!(parse_chord("View+DPadDown"), Ok(DEFAULT_MENU_CHORD));
+        assert_eq!(parse_chord(" back + d-pad down "), Ok(DEFAULT_MENU_CHORD));
+        assert_eq!(parse_chord("Share+Down"), Ok(DEFAULT_MENU_CHORD));
+        assert_eq!(parse_chord("DPadDown+L3+R3"), Ok(BTN_DPAD_DOWN | BTN_LEFT_THUMB | BTN_RIGHT_THUMB));
+        assert_eq!(parse_chord("LB+RB+DPadUp"), Ok(BTN_LB | BTN_RB | BTN_DPAD_UP));
+        assert_eq!(parse_chord("L1+R1+dpad_up"), Ok(BTN_LB | BTN_RB | BTN_DPAD_UP));
+        assert_eq!(parse_chord("View+Menu"), Ok(BTN_BACK | BTN_START));
+        assert_eq!(parse_chord("Select+Options"), Ok(BTN_BACK | BTN_START));
+        assert_eq!(parse_chord("cross+circle"), Ok(BTN_A | BTN_B));
+    }
+
+    #[test]
+    fn bad_chords_are_refused() {
+        assert_eq!(parse_chord("L3"), Err(ChordError::TooFew));
+        assert_eq!(parse_chord(""), Err(ChordError::Unknown));
+        assert_eq!(parse_chord("L3+"), Err(ChordError::Unknown));
+        assert_eq!(parse_chord("L3+L3"), Err(ChordError::Repeated));
+        assert_eq!(parse_chord("L3+LS"), Err(ChordError::Repeated));
+        assert_eq!(parse_chord("LT+RT"), Err(ChordError::Trigger));
+        assert_eq!(parse_chord("L2+R3"), Err(ChordError::Trigger));
+        assert_eq!(parse_chord("View+Jump"), Err(ChordError::Unknown));
+    }
+
+    #[test]
+    fn chords_format_back() {
+        assert_eq!(format_chord(DEFAULT_MENU_CHORD), "View + DPadDown");
+        assert_eq!(format_chord(BTN_LEFT_THUMB | BTN_RIGHT_THUMB), "L3 + R3");
+        for text in ["LB+RB+DPadUp", "View+Menu", "DPadDown+L3+R3", "A+Y"] {
+            let m = parse_chord(text).unwrap();
+            assert_eq!(parse_chord(&format_chord(m)), Ok(m), "{text}");
+        }
     }
 }

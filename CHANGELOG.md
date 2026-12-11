@@ -6,6 +6,12 @@ Each release starts with a `> ` summary of at most 3 sentences: it is what the l
 update card shows (the publish script refuses a release without one). The bullets below
 it are the full details, shown under "Full changelog".
 
+## Unreleased
+> The controller chord that opens mod menus can be set, and it is now View + D-pad down held for 600 ms instead of L3 + R3, which the game uses for focus mode.
+
+- **Controller menu chord**: `pad_menu_chord` under `[viper]` in `viper.toml` sets the buttons held to open and close the mod menus: two or more of A, B, X, Y, LB, RB, L3, R3, View, Menu and the D-pad (`"View+DPadDown"` by default, `"L3+R3"` for the old chord, `"LB+RB+DPadUp"`, `"View+Menu"`, ...; PlayStation names work too). Once all of them are down the game's controls are blocked until they are let go, so the held buttons do nothing in the game; with L3 + R3 a short press still reaches the game (focus mode). Held together, chord buttons never move the cursor in a menu.
+- Every mod built on this version uses the chord of the mod hosting the menus, so one `viper.toml` decides for all of them. Mods built on older versions open only on L3 + R3 and need a rebuild to follow the setting.
+
 ## v0.2.26-beta.1 - 2026-12-11
 > VODKA builds start the way their own launcher starts them, so they no longer crash at launch through VIper. A store mod is never listed twice and Update always ends on the catalog's version, and a crash caused by frame generation now says so.
 

@@ -76,6 +76,10 @@ pub const KIND_MENU: u8 = 3;
 pub const KIND_PAD_HOST: u8 = 4;
 /// The name of a [`KIND_PAD_HOST`] export.
 pub const PAD_HOST_NAME: &str = "pad_host";
+/// A second [`KIND_PAD_HOST`] export (level 3 and up): the controller-menu chord this mod read from
+/// its settings, as help text `"<chord>;<hold ms>"` (e.g. `"View + DPadDown;600"`). Every mod uses
+/// the host's, so they all agree. Older mods look only for [`PAD_HOST_NAME`] and skip it.
+pub const PAD_CHORD_NAME: &str = "pad_chord";
 /// A mod's NPC speech renderer level (name [`SPEECH_HOST_NAME`], help the level as decimal text):
 /// of the mods with the highest level, the first in bus order draws every mod's speech lines (sent
 /// as [`SPEECH_EVENT`] events). Calling it does nothing.

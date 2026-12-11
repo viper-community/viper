@@ -358,11 +358,14 @@ pub struct Settings {
     pub profile_ms: u64,
     /// Time every action, timer, event handler and console command in the profiler.
     pub profile_actions: bool,
-    /// Holding both sticks in (L3 + R3) opens the mod menus with a controller.
+    /// Holding the controller chord ([`Self::pad_menu_chord`]) opens the mod menus.
     pub pad_menu: bool,
-    /// How long both sticks must stay in before the chord opens or closes a menu (ms; 0 = at once).
-    /// A short L3 + R3 press stays the game's (focus mode).
+    /// How long every chord button must stay held before the chord opens or closes a menu (ms;
+    /// 0 = at once). A shorter press stays the game's.
     pub pad_menu_hold_ms: u64,
+    /// The buttons that open and close the mod menus (`BTN_*` mask, two or more), written like
+    /// `pad_menu_chord = "View+DPadDown"` (the default) or `"L3+R3"` ([`crate::pad::parse_chord`]).
+    pub pad_menu_chord: u16,
 }
 
 impl Default for Settings {
@@ -376,6 +379,7 @@ impl Default for Settings {
             profile_actions: false,
             pad_menu: true,
             pad_menu_hold_ms: 600,
+            pad_menu_chord: crate::pad::DEFAULT_MENU_CHORD,
         }
     }
 }
@@ -395,6 +399,16 @@ impl Settings {
                 "profile_actions" => parse_bool(v).map(|b| s.profile_actions = b).is_some(),
                 "pad_menu" => parse_bool(v).map(|b| s.pad_menu = b).is_some(),
                 "pad_menu_hold_ms" => parse_u64(v).filter(|&ms| ms <= 5000).map(|ms| s.pad_menu_hold_ms = ms).is_some(),
+                "pad_menu_chord" => match crate::pad::parse_chord(v) {
+                    Ok(mask) => {
+                        s.pad_menu_chord = mask;
+                        true
+                    }
+                    Err(e) => {
+                        bad.push(alloc::format!("bad value for `viper.pad_menu_chord`: {v} ({e})"));
+                        continue;
+                    }
+                },
                 // Read by the launcher (viper.exe), not in the game: another VIctory build to run with.
                 "runtime" => true,
                 _ => {
@@ -597,8 +611,17 @@ mod tests {
                 profile_actions: false,
                 pad_menu: true,
                 pad_menu_hold_ms: 600,
+                pad_menu_chord: crate::pad::DEFAULT_MENU_CHORD,
             }
         );
+        let (c, _) = Config::parse("[viper]\npad_menu_chord = \"L3+R3\"\n");
+        let (s3, bad3) = Settings::from_config(&c);
+        assert_eq!((s3.pad_menu_chord, bad3.len()), (crate::pad::BTN_LEFT_THUMB | crate::pad::BTN_RIGHT_THUMB, 0));
+        let (c, _) = Config::parse("pad_menu_chord = LB+RB+DPadUp\n");
+        assert_eq!(Settings::from_config(&c).0.pad_menu_chord, crate::pad::BTN_LB | crate::pad::BTN_RB | crate::pad::BTN_DPAD_UP);
+        let (c, _) = Config::parse("[viper]\npad_menu_chord = \"L3\"\n");
+        let (s4, bad4) = Settings::from_config(&c);
+        assert_eq!((s4.pad_menu_chord, bad4.len()), (crate::pad::DEFAULT_MENU_CHORD, 1), "one button is refused: {bad4:?}");
         let (c, _) = Config::parse("[viper]\npad_menu_hold_ms = 900\n");
         assert_eq!(Settings::from_config(&c).0.pad_menu_hold_ms, 900);
         let (c, _) = Config::parse("[viper]\npad_menu_hold_ms = 60000\n");
