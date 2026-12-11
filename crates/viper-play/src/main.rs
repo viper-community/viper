@@ -56,6 +56,7 @@ mod tuned;
 #[cfg(windows)]
 mod ui;
 mod victory_patch;
+mod vodka;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -865,7 +866,12 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
     notes.extend(native_notice);
     #[cfg(windows)]
     notes.extend(system::preflight(active_managed, gpu_pref_set));
+    // VODKA (a larp fork with a launcher of its own) runs with its launcher's environment.
+    let vodka_rt = matches!(&chosen_runtime, ChosenRuntime::Victory(rt) if vodka::is_vodka_runtime(rt));
     notes.push(match &chosen_runtime {
+        ChosenRuntime::Victory(rt) if vodka_rt => {
+            format!("Starting the game with VODKA ({})...", rt.display())
+        }
         ChosenRuntime::Victory(rt) => format!("Starting the game with {}...", rt.display()),
         ChosenRuntime::Custom { name, .. } => format!("Starting the game with {name}..."),
         ChosenRuntime::Managed {
@@ -922,10 +928,28 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
         } => managed_exe.clone(),
         ChosenRuntime::Managed { .. } => None,
     };
-    let is_larp_runtime = runtime_exe_path.as_deref().is_some_and(|p| {
-        p.file_name()
-            .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("larp"))
-    });
+    // A VODKA build gets the command and `LARP_*` environment its own launcher would give it
+    // (`vodka::plan`), instead of VIper's LarpCity defaults.
+    let vodka_plan: Option<vodka::Plan> = runtime_exe_path
+        .as_deref()
+        .filter(|p| {
+            vodka_rt
+                || (matches!(chosen_runtime, ChosenRuntime::Custom { .. }) && vodka::is_vodka_runtime(p))
+        })
+        .and_then(|p| p.parent())
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(vodka::plan_for);
+    if let Some(ref vp) = vodka_plan {
+        match vp.config_file {
+            Some(ref f) => println!("runtime kind   VODKA, with its launcher's settings ({})", f.display()),
+            None => println!("runtime kind   VODKA, with its launcher's defaults (no launcher-config.json)"),
+        }
+    }
+    let is_larp_runtime = vodka_plan.is_none()
+        && runtime_exe_path.as_deref().is_some_and(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("larp"))
+        });
     let larp_options = if is_larp_runtime {
         runtime_exe_path
             .as_deref()
@@ -963,6 +987,23 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
                 .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("larp"));
             let add_console_series_s =
                 uses_console_series_s && perf_mode && !has_cli_flag(&custom_args, "--console");
+            // Flags after `run <game> --execute`, and the title's own arguments after them.
+            let (run_flags, title_args) = match &vodka_plan {
+                Some(vp) => (
+                    vodka_run_flags(&vp.run_flags, perf_mode, &custom_args),
+                    vodka_title_args(&vp.title_args, game_args.is_empty(), &custom_args),
+                ),
+                None => {
+                    let mut flags: Vec<String> = Vec::new();
+                    if add_console_series_s {
+                        flags.extend(["--console".into(), "series-s".into()]);
+                    }
+                    if let Some(budget) = larp_stream_budget_arg {
+                        flags.extend(["--stream-budget".into(), budget.to_owned()]);
+                    }
+                    (flags, Vec::new())
+                }
+            };
             #[cfg(windows)]
             let c = if show_console {
                 use std::os::windows::process::CommandExt;
@@ -972,22 +1013,16 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
                     println!("runtime        {} play {}{} (console)", bin.display(), perf_flags, exe.display());
                     inner.push_str(&format!("play {perf_flags}\"{}\"", exe.display()));
                 } else {
-                    let console_flag = if add_console_series_s { " --console series-s" } else { "" };
-                    let budget_flag = larp_stream_budget_arg
-                        .map(|b| format!(" --stream-budget {b}"))
-                        .unwrap_or_default();
+                    let flags: String = run_flags.iter().map(|f| format!(" {f}")).collect();
                     println!(
-                        "runtime        {} run {} --execute{}{} (console)",
+                        "runtime        {} run {} --execute{} (console)",
                         bin.display(),
                         exe.display(),
-                        console_flag,
-                        budget_flag
+                        flags,
                     );
-                    inner.push_str(&format!(
-                        "run \"{}\" --execute{console_flag}{budget_flag}",
-                        exe.display()
-                    ));
-                    for a in &game_args {
+                    inner.push_str(&format!("run \"{}\" --execute{flags}", exe.display()));
+                    let title_os: Vec<OsString> = title_args.iter().map(OsString::from).collect();
+                    for a in game_args.iter().copied().chain(title_os.iter()) {
                         let s = a.to_string_lossy();
                         if s.contains(' ') || s.contains('\t') {
                             inner.push_str(&format!(" \"{s}\""));
@@ -1018,13 +1053,9 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
                     c.stdin(std::process::Stdio::null());
                 } else {
                     c.arg("run").arg(&exe).arg("--execute");
-                    if add_console_series_s {
-                        c.arg("--console").arg("series-s");
-                    }
-                    if let Some(budget) = larp_stream_budget_arg {
-                        c.arg("--stream-budget").arg(budget);
-                    }
+                    c.args(&run_flags);
                     c.args(&game_args);
+                    c.args(&title_args);
                     c.args(&custom_args);
                 }
                 c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -1045,13 +1076,9 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
                     c.stdin(std::process::Stdio::null());
                 } else {
                     c.arg("run").arg(&exe).arg("--execute");
-                    if add_console_series_s {
-                        c.arg("--console").arg("series-s");
-                    }
-                    if let Some(budget) = larp_stream_budget_arg {
-                        c.arg("--stream-budget").arg(budget);
-                    }
+                    c.args(&run_flags);
                     c.args(&game_args);
+                    c.args(&title_args);
                     c.args(&custom_args);
                 }
                 c
@@ -1151,9 +1178,10 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
             }
         }
         ChosenRuntime::Victory(rt) if !use_victory_play => {
-            let is_external_larp = rt
-                .file_name()
-                .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("larp"));
+            let is_external_larp = vodka_plan.is_some()
+                || rt
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("larp"));
             if is_external_larp {
                 if perf_mode && std::env::var_os("LARP_FRAME_RATE").is_none() {
                     cmd.env("LARP_FRAME_RATE", "30");
@@ -1233,6 +1261,15 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
             }
         }
     }
+    // VODKA: its launcher's `LARP_*` set, over the generic folder guesses above (an outer value,
+    // like the launcher's own pass-through, and custom env below still win).
+    if let Some(ref vp) = vodka_plan {
+        for (key, value) in &vp.env {
+            if std::env::var_os(key).is_none() {
+                cmd.env(key, value);
+            }
+        }
+    }
     // Unified saves across all runtimes: point VIctory, Darner, and LARP at one shared folder
     // unless the user disabled sharing or explicitly set an override in env / Custom Runtime Settings.
     if share_saves {
@@ -1245,7 +1282,21 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
             );
             let _ = std::fs::create_dir_all(&shared);
             println!("saves          shared ({})", shared.display());
+            if let Some(ref vp) = vodka_plan {
+                // VODKA keeps saves and its own `<title>\settings.ini` in one folder: VIper's
+                // shared one holds LarpCity's settings, which VODKA must not run with.
+                println!(
+                    "saves          VODKA keeps its own ({})",
+                    vp.data_dir
+                        .as_deref()
+                        .map(|d| d.display().to_string())
+                        .unwrap_or_else(|| "the runtime's default folder".into())
+                );
+            }
             for env_key in ["VICTORY_DATA_DIR", "DARNER_DATA_DIR", "LARP_DATA_DIR"] {
+                if env_key == "LARP_DATA_DIR" && vodka_plan.is_some() {
+                    continue;
+                }
                 let in_custom = custom_env_pairs
                     .iter()
                     .any(|(k, _)| k.eq_ignore_ascii_case(env_key));
@@ -1355,6 +1406,36 @@ fn append_shell_args(buf: &mut String, args: &[String]) {
             buf.push_str(&format!(" {a}"));
         }
     }
+}
+
+/// VODKA's `run` flags (`vodka::Plan::run_flags`), with VIper's performance mode (Series S) and the
+/// player's own custom `--console` / budget flags taking precedence.
+fn vodka_run_flags(flags: &[String], perf_mode: bool, custom_args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut it = flags.iter();
+    while let (Some(flag), Some(value)) = (it.next(), it.next()) {
+        if has_cli_flag(custom_args, flag) {
+            continue;
+        }
+        let value = if flag == "--console" && perf_mode { "series-s" } else { value.as_str() };
+        out.push(flag.clone());
+        out.push(value.to_owned());
+    }
+    out
+}
+
+/// VODKA's title arguments (`-skipToIIS`), after `--` unless the game arguments already opened
+/// them, and not twice when the player's custom arguments carry them.
+fn vodka_title_args(title_args: &[String], game_args_empty: bool, custom_args: &[String]) -> Vec<String> {
+    let args: Vec<String> = title_args
+        .iter()
+        .filter(|a| !custom_args.iter().any(|c| c.eq_ignore_ascii_case(a)))
+        .cloned()
+        .collect();
+    if args.is_empty() || !game_args_empty || custom_args.iter().any(|c| c == "--") {
+        return args;
+    }
+    std::iter::once("--".to_owned()).chain(args).collect()
 }
 
 /// Returns true when an external `victory.exe` supports the `play` subcommand (VIctory-NVIDIA's
@@ -1475,6 +1556,26 @@ fn switch_version(args: &[OsString]) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vodka_flags_follow_its_launcher_with_viper_and_player_overrides() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let flags = s(&["--console", "series-x", "--stream-budget", "4096"]);
+        assert_eq!(vodka_run_flags(&flags, false, &[]), flags);
+        assert_eq!(
+            vodka_run_flags(&flags, true, &[]),
+            s(&["--console", "series-s", "--stream-budget", "4096"])
+        );
+        assert_eq!(
+            vodka_run_flags(&flags, false, &s(&["--console", "series-x"])),
+            s(&["--stream-budget", "4096"])
+        );
+        let title = s(&["-skipToIIS"]);
+        assert_eq!(vodka_title_args(&title, true, &[]), s(&["--", "-skipToIIS"]));
+        assert_eq!(vodka_title_args(&title, false, &[]), s(&["-skipToIIS"]));
+        assert_eq!(vodka_title_args(&title, true, &s(&["--", "-skipToIIS"])), Vec::<String>::new());
+        assert_eq!(vodka_title_args(&[], true, &[]), Vec::<String>::new());
+    }
 
     #[test]
     fn parses_larp_options_ini() {

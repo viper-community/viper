@@ -163,6 +163,92 @@ fn mirror_d3d12_dir(src_parent: Option<&Path>, dest_dir: &Path) {
     }
 }
 
+/// Largest side file copied when a hard link cannot be made (another volume): bigger ones are left
+/// out rather than duplicated.
+const MAX_SIDE_COPY: u64 = 64 << 20;
+
+/// Makes everything beside the original runtime available beside its patched copy in `dest_dir`:
+/// `D3D12/` copied ([`mirror_d3d12_dir`]), every other file hard-linked (copied when small and a
+/// link cannot be made) and every other folder linked (a junction on Windows, a symlink
+/// elsewhere). Runtimes look for side files beside their own executable (`SDL3.dll`,
+/// `streamline\`, `bindings.ini`, `mods\`, `ultrawide\`, `xinput1_4.dll`, ...), which for the
+/// copy is `dest_dir`. A file the original folder has replaces a different one in `dest_dir`
+/// (such as a default `bindings.ini` the runtime wrote there before), so the original folder's
+/// files win. Best effort: what cannot be mirrored is left out.
+fn mirror_runtime_dir(src_parent: Option<&Path>, dest_dir: &Path, exe_name: &std::ffi::OsStr) {
+    mirror_d3d12_dir(src_parent, dest_dir);
+    let Some(src_parent) = src_parent else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(src_parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name == exe_name
+            || name_str.eq_ignore_ascii_case("D3D12")
+            || name_str.starts_with(CACHE_DIR_PREFIX)
+            || name_str.starts_with(CACHE_PREFIX)
+        {
+            continue;
+        }
+        let src = entry.path();
+        let dst = dest_dir.join(&name);
+        if src == dest_dir {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&src) else {
+            continue;
+        };
+        if meta.is_dir() {
+            if std::fs::symlink_metadata(&dst).is_err() {
+                link_dir(&src, &dst);
+            }
+        } else if meta.is_file() {
+            mirror_side_file(&src, &meta, &dst);
+        }
+    }
+}
+
+fn mirror_side_file(src: &Path, meta: &std::fs::Metadata, dst: &Path) {
+    if let Ok(d) = std::fs::symlink_metadata(dst) {
+        let same = d.is_file() && d.len() == meta.len() && d.modified().ok() == meta.modified().ok();
+        if same || d.is_dir() {
+            return;
+        }
+        if std::fs::remove_file(dst).is_err() {
+            return; // in use by a running copy
+        }
+    }
+    if std::fs::hard_link(src, dst).is_err() && meta.len() <= MAX_SIDE_COPY {
+        let _ = std::fs::copy(src, dst);
+    }
+}
+
+/// Links folder `dst` to `src`: a junction on Windows (no rights needed), a symlink elsewhere.
+fn link_dir(src: &Path, dst: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if std::os::windows::fs::symlink_dir(src, dst).is_ok() {
+            return;
+        }
+        let _ = std::process::Command::new("cmd")
+            .arg("/C")
+            .raw_arg(format!("mklink /J \"{}\" \"{}\" >nul 2>&1", dst.display(), src.display()))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::os::unix::fs::symlink(src, dst);
+    }
+}
+
 fn is_valid_cached_file(path: &Path, expected_len: u64) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == expected_len)
 }
@@ -240,14 +326,14 @@ fn prepare_with_fallback(
         let candidate_dir = dir.join(&dir_name);
         let candidate = candidate_dir.join(exe_name);
         if is_valid_cached_file(&candidate, expected_len) {
-            mirror_d3d12_dir(primary_dir, &candidate_dir);
+            mirror_runtime_dir(primary_dir, &candidate_dir, exe_name);
             return Ok(Outcome::Cached(candidate));
         }
     }
     let fallback_sub = fallback_dir.join(&dir_name);
     let fallback_candidate = fallback_sub.join(exe_name);
     if is_valid_cached_file(&fallback_candidate, expected_len) {
-        mirror_d3d12_dir(primary_dir, &fallback_sub);
+        mirror_runtime_dir(primary_dir, &fallback_sub, exe_name);
         return Ok(Outcome::Cached(fallback_candidate));
     }
 
@@ -258,7 +344,7 @@ fn prepare_with_fallback(
         if std::fs::create_dir_all(&dest_dir).is_ok() {
             let dest = dest_dir.join(exe_name);
             if write_atomic_unique(&dest, &rt_bytes, expected_len).is_ok() {
-                mirror_d3d12_dir(primary_dir, &dest_dir);
+                mirror_runtime_dir(primary_dir, &dest_dir, exe_name);
                 cleanup_stale(dir, &dir_name);
                 return Ok(Outcome::Patched {
                     path: dest,
@@ -271,7 +357,7 @@ fn prepare_with_fallback(
     std::fs::create_dir_all(&fallback_sub)
         .map_err(|e| format!("cannot create {}: {e}", fallback_sub.display()))?;
     write_atomic_unique(&fallback_candidate, &rt_bytes, expected_len)?;
-    mirror_d3d12_dir(primary_dir, &fallback_sub);
+    mirror_runtime_dir(primary_dir, &fallback_sub, exe_name);
     cleanup_stale(fallback_dir, &dir_name);
     Ok(Outcome::Patched {
         path: fallback_candidate,
@@ -510,6 +596,51 @@ mod tests {
             }
             other => panic!("expected Patched after victory.exe change, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn patched_copy_sees_the_runtimes_side_files_and_folders() {
+        let tmp = TempDir::new("side-files");
+        let rt_dir = tmp.0.join("GTA_6_vodka");
+        let fallback = tmp.0.join("fallback");
+        std::fs::create_dir_all(rt_dir.join("streamline")).unwrap();
+        std::fs::create_dir_all(rt_dir.join("ultrawide")).unwrap();
+        std::fs::write(rt_dir.join("streamline").join("sl.interposer.dll"), b"sl").unwrap();
+        std::fs::write(rt_dir.join("SDL3.dll"), b"sdl").unwrap();
+        std::fs::write(rt_dir.join("bindings.ini"), b"player's bindings").unwrap();
+        let rt = rt_dir.join("vodka.exe");
+        std::fs::write(&rt, fake_victory_binary(1)).unwrap();
+        let exe = tmp.0.join("game.viper");
+        std::fs::write(&exe, b"modded game").unwrap();
+
+        let Outcome::Patched { path, .. } = prepare_with_fallback(&rt, &exe, &fallback).unwrap() else {
+            panic!("expected Patched");
+        };
+        let copy_dir = path.parent().unwrap().to_path_buf();
+        assert_eq!(std::fs::read(copy_dir.join("SDL3.dll")).unwrap(), b"sdl");
+        assert_eq!(
+            std::fs::read(copy_dir.join("streamline").join("sl.interposer.dll")).unwrap(),
+            b"sl"
+        );
+        assert!(copy_dir.join("ultrawide").is_dir());
+        // The patched exe is not replaced by the original, and the copy folder is not mirrored
+        // into itself.
+        assert!(!contains_retail_hash(&std::fs::read(&path).unwrap()));
+        assert!(!copy_dir.join(copy_dir.file_name().unwrap()).exists());
+
+        // A default bindings.ini the runtime wrote into the copy gives way to the player's.
+        std::fs::remove_file(copy_dir.join("bindings.ini")).unwrap();
+        std::fs::write(copy_dir.join("bindings.ini"), b"defaults").unwrap();
+        assert_eq!(
+            prepare_with_fallback(&rt, &exe, &fallback).unwrap(),
+            Outcome::Cached(path.clone())
+        );
+        assert_eq!(std::fs::read(copy_dir.join("bindings.ini")).unwrap(), b"player's bindings");
+
+        // Removing the copy removes the links, never what they point at.
+        std::fs::remove_dir_all(&copy_dir).unwrap();
+        assert!(rt_dir.join("streamline").join("sl.interposer.dll").is_file());
+        assert_eq!(std::fs::read(rt_dir.join("bindings.ini")).unwrap(), b"player's bindings");
     }
 
     #[cfg(unix)]
