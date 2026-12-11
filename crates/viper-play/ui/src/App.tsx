@@ -720,6 +720,98 @@ function isModUpdateAvailable(m: Pick<StoreModItem, "installed" | "version" | "c
   return Boolean(m.installed && m.compatible && wantsUpdate(m.installed, m.version));
 }
 
+/**
+ * Old names and ids of catalog mods merged into another one, keyed by the id that absorbed them, so
+ * searching for a retired mod's name finds the mod that carries it now.
+ */
+function retiredNamesBySuccessor(catalog: StoreModItem[]): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  for (const m of catalog) {
+    const to = m.supersededBy?.trim();
+    if (!to || to === m.id) continue;
+    const list = out.get(to) ?? [];
+    list.push(m.name, m.id);
+    out.set(to, list);
+  }
+  return out;
+}
+
+/** Whether any of `fields` contains the lower-cased query `q`. */
+function anyFieldMatches(q: string, fields: (string | null | undefined)[]): boolean {
+  return fields.some((f) => Boolean(f) && (f as string).toLowerCase().includes(q));
+}
+
+/** The searchable text of a store mod: name, id, author, description, tags and retired names. */
+function storeModSearchFields(m: StoreModItem, retired: Map<string, string[]>): string[] {
+  const tags = normalizeModTags(m.tags);
+  return [
+    m.name,
+    m.id,
+    normalizeAuthor(m.author).name,
+    m.description,
+    ...tags,
+    ...tags.map(formatTagLabel),
+    ...(retired.get(m.id) ?? []),
+  ];
+}
+
+export type ModStatusKind = "installed" | "update" | "disabled" | "pinned" | "beta" | "replaced" | "skipped" | "maintenance";
+
+export interface ModStatus {
+  kind: ModStatusKind;
+  label: string;
+  title: string;
+}
+
+const MOD_STATUS_ICON: Record<ModStatusKind, string> = {
+  installed: "✓",
+  update: "↑",
+  disabled: "–",
+  pinned: "⏷",
+  beta: "β",
+  replaced: "⇄",
+  skipped: "!",
+  maintenance: "⚠",
+};
+
+/**
+ * The status pills of a mod in the mods folder, most important first. `hasUpdate` overrides the
+ * installed copy's own flag (the marketplace works it out from the catalog version).
+ */
+function installedModStatuses(m: InstalledModItem, hasUpdate = m.hasUpdate): ModStatus[] {
+  if (m.native) return [{ kind: "skipped", label: "Skipped", title: "Not a VIper mod: left out of the game" }];
+  const out: ModStatus[] = [];
+  if (m.replacedBy) {
+    out.push({ kind: "replaced", label: "Replaced", title: `Replaced by ${m.replacedBy.name}` });
+  } else if (hasUpdate) {
+    const v = m.latestVersion ? ` v${m.latestVersion}` : "";
+    out.push({ kind: "update", label: "Update", title: `Update available${v}` });
+  } else if (m.pinned) {
+    out.push({ kind: "pinned", label: `Pinned v${m.pinned}`, title: "Rolled back: gets no updates until unpinned" });
+  } else if (m.enabled) {
+    const v = m.storeVersion ? ` v${m.storeVersion}` : "";
+    out.push({ kind: "installed", label: "Installed", title: `Installed and enabled${v}` });
+  }
+  if (!m.enabled) out.push({ kind: "disabled", label: "Disabled", title: "Installed but turned off: not loaded into the game" });
+  if (m.betaOptIn) out.push({ kind: "beta", label: "Beta", title: "Gets beta versions of this mod" });
+  return out;
+}
+
+export function ModStatusPills({ statuses }: { statuses: ModStatus[] }) {
+  return (
+    <>
+      {statuses.map((s) => (
+        <span key={s.kind} className={`mod-status-pill status-${s.kind}`} title={s.title}>
+          <span className="mod-status-icon" aria-hidden="true">
+            {MOD_STATUS_ICON[s.kind]}
+          </span>
+          {s.label}
+        </span>
+      ))}
+    </>
+  );
+}
+
 /** Shown on a DLL in the mods folder that isn't a VIper mod (see viper-patch `native`). */
 const NATIVE_NOTE =
   "Not a VIper mod: left out of the game. LARP/LARPcity mods go in the LARP mods folder (Larp\\mods).";
@@ -1248,6 +1340,7 @@ export default function App() {
   const [changelogFocus, setChangelogFocus] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(true);
   const [search, setSearch] = useState("");
+  const [installedSearch, setInstalledSearch] = useState("");
   // The search bar gets its backdrop only once it is pinned to the top while scrolling.
   const searchSentinelRef = useRef<HTMLDivElement | null>(null);
   const [searchStuck, setSearchStuck] = useState(false);
@@ -2268,6 +2361,8 @@ export default function App() {
     [state.storeMods]
   );
 
+  const retiredNames = useMemo(() => retiredNamesBySuccessor(state.storeMods), [state.storeMods]);
+
   const searchMatchedStore = useMemo(() => {
     const q = search.trim().toLowerCase();
     // Base order: most downloaded first (the server sends them in that order too).
@@ -2276,15 +2371,32 @@ export default function App() {
       .sort((a, b) => (b.m.downloads || 0) - (a.m.downloads || 0) || a.i - b.i)
       .map(({ m }) => m);
     if (!q) return sorted;
-    return sorted.filter(
-      (m) =>
-        m.name.toLowerCase().includes(q) ||
-        m.id.toLowerCase().includes(q) ||
-        normalizeAuthor(m.author).name.toLowerCase().includes(q) ||
-        m.description.toLowerCase().includes(q) ||
-        normalizeModTags(m.tags).some((t) => t.includes(q) || formatTagLabel(t).toLowerCase().includes(q))
+    return sorted.filter((m) => anyFieldMatches(q, storeModSearchFields(m, retiredNames)));
+  }, [visibleStoreMods, search, retiredNames]);
+
+  // The mods folder with each mod's catalog entry, filtered by the Mod Settings search box.
+  const installedRows = useMemo(
+    () =>
+      state.installedMods.map((m) => ({
+        m,
+        store: state.storeMods.find((s) => (m.storeId && s.id === m.storeId) || s.file === m.file),
+      })),
+    [state.installedMods, state.storeMods]
+  );
+  const filteredInstalled = useMemo(() => {
+    const q = installedSearch.trim().toLowerCase();
+    if (!q) return installedRows;
+    return installedRows.filter(({ m, store }) =>
+      anyFieldMatches(q, [
+        m.displayName,
+        m.name,
+        m.file,
+        m.storeId,
+        ...(m.retired ?? []).map((r) => r.name),
+        ...(store ? storeModSearchFields(store, retiredNames) : []),
+      ])
     );
-  }, [visibleStoreMods, search]);
+  }, [installedRows, installedSearch, retiredNames]);
 
   const creatorCounts = useMemo(() => {
     let official = 0;
@@ -3821,6 +3933,13 @@ export default function App() {
                     placeholder="Search mods by name, author, tag, or description..."
                     value={search}
                     onChange={(e) => setSearch(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape" && search) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setSearch("");
+                      }
+                    }}
                   />
                   {search && (
                     <button
@@ -3991,6 +4110,22 @@ export default function App() {
                   const needsUpdate = Boolean(m.installed && wantsUpdate(m.installed, m.version));
                   const author = normalizeAuthor(m.author);
                   const isFav = favoriteMods.has(m.id);
+                  const local = m.installed
+                    ? state.installedMods.find((x) => x.storeId === m.id || x.file === m.file)
+                    : undefined;
+                  const statuses: ModStatus[] = [];
+                  if (isMaintenanceRequired(m)) {
+                    statuses.push({ kind: "maintenance", label: "Maintenance", title: "Needs maintenance: may not work right now" });
+                  }
+                  if (local) {
+                    statuses.push(...installedModStatuses(local, needsUpdate && !local.pinned));
+                  } else if (m.installed) {
+                    statuses.push(
+                      needsUpdate
+                        ? { kind: "update", label: "Update", title: `Update available v${m.version}` }
+                        : { kind: "installed", label: "Installed", title: `Installed v${m.installed}` }
+                    );
+                  }
                   return (
                     <article
                       key={m.id}
@@ -4031,19 +4166,7 @@ export default function App() {
                           {isFav ? "★" : "☆"}
                         </button>
                         <div className="mod-poster-top">
-                          {isMaintenanceRequired(m) && (
-                            <span
-                              className="installed-pill"
-                              style={{ background: "rgba(217, 119, 6, 0.92)", color: "#fff" }}
-                            >
-                              Maintenance
-                            </span>
-                          )}
-                          {m.installed && (
-                            <span className="installed-pill">
-                              {needsUpdate ? "Update" : "Installed"}
-                            </span>
-                          )}
+                          <ModStatusPills statuses={statuses} />
                         </div>
                         <span
                           className="dl-badge"
@@ -4645,11 +4768,55 @@ export default function App() {
                     No mods found in your mods folder yet. Visit the Mod Marketplace or drop a <code>.dll</code> into <code>mods/</code>.
                   </div>
                 ) : (
+                  <>
+                  <div className="marketplace-controls-top installed-search-row">
+                    <div className="marketplace-search-wrap">
+                      <svg className="search-icon" viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true">
+                        <circle cx="7.2" cy="7.2" r="4.8" stroke="currentColor" strokeWidth="1.6" />
+                        <path d="M10.9 10.9L14 14" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+                      </svg>
+                      <input
+                        type="text"
+                        className="marketplace-search-input"
+                        placeholder="Search installed mods by name, author, tag, or description..."
+                        aria-label="Search installed mods"
+                        value={installedSearch}
+                        onChange={(e) => setInstalledSearch(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Escape" && installedSearch) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setInstalledSearch("");
+                          }
+                        }}
+                      />
+                      {installedSearch && (
+                        <button
+                          type="button"
+                          className="search-clear"
+                          aria-label="Clear search"
+                          onClick={() => setInstalledSearch("")}
+                        >
+                          ×
+                        </button>
+                      )}
+                    </div>
+                    {installedSearch.trim() && (
+                      <span className="installed-search-count" aria-live="polite">
+                        {filteredInstalled.length} of {installedRows.length}
+                      </span>
+                    )}
+                  </div>
+                  {filteredInstalled.length === 0 ? (
+                    <div className="empty-state">
+                      No installed mod matches “{installedSearch.trim()}”.{" "}
+                      <button type="button" className="btn-ghost btn-sm" onClick={() => setInstalledSearch("")}>
+                        Clear search
+                      </button>
+                    </div>
+                  ) : (
                   <div className="mod-grid">
-                    {state.installedMods.map((m) => {
-                      const storeMatch = state.storeMods.find(
-                        (s) => (m.storeId && s.id === m.storeId) || s.file === m.file
-                      );
+                    {filteredInstalled.map(({ m, store: storeMatch }) => {
                       const title = m.displayName || storeMatch?.name || m.name;
                       const thumbUrl = storeMatch?.thumbnailUrl;
                       const favId = m.storeId || storeMatch?.id || null;
@@ -4696,19 +4863,7 @@ export default function App() {
                               </button>
                             )}
                             <div className="mod-poster-top">
-                              <span className="installed-pill">
-                                {m.native
-                                  ? "Skipped"
-                                  : m.replacedBy
-                                  ? "Replaced"
-                                  : m.hasUpdate
-                                  ? "Update"
-                                  : m.pinned
-                                  ? `Pinned v${m.pinned}`
-                                  : m.enabled
-                                    ? "Enabled"
-                                    : "Disabled"}
-                              </span>
+                              <ModStatusPills statuses={installedModStatuses(m)} />
                             </div>
                             <div className="mod-poster-scrim" />
                           </div>
@@ -4742,6 +4897,8 @@ export default function App() {
                       );
                     })}
                   </div>
+                  )}
+                  </>
                 )}
               </>
             )}

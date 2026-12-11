@@ -2175,7 +2175,62 @@ body {
   position: absolute;
   top: 10px;
   right: 10px;
+  left: 52px;
   z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+  pointer-events: none;
+}
+
+/* Mod status pills: a solid fill so they read over any thumbnail, dark text on it (contrast
+   >= 7:1), an icon and a text label so colour is never the only cue. */
+.mod-status-pill {
+  --pill-bg: var(--green);
+  --pill-fg: #03241a;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.5;
+  padding: 1px 8px 1px 6px;
+  border-radius: 999px;
+  color: var(--pill-fg);
+  background: var(--pill-bg);
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.45);
+  white-space: nowrap;
+  pointer-events: auto;
+}
+
+.mod-status-icon {
+  font-size: 10px;
+  font-weight: 900;
+  line-height: 1;
+}
+
+.mod-status-pill.status-installed { --pill-bg: var(--green); --pill-fg: #03241a; }
+.mod-status-pill.status-update { --pill-bg: var(--amber); --pill-fg: #2b1200; }
+.mod-status-pill.status-disabled {
+  --pill-bg: #2a3044;
+  --pill-fg: #dfe4f0;
+  box-shadow: inset 0 0 0 1px rgba(223, 228, 240, 0.35), 0 1px 6px rgba(0, 0, 0, 0.45);
+}
+.mod-status-pill.status-pinned { --pill-bg: #c4b5fd; --pill-fg: #1e1046; }
+.mod-status-pill.status-beta { --pill-bg: var(--cyan); --pill-fg: #032830; }
+.mod-status-pill.status-replaced { --pill-bg: #fda4af; --pill-fg: #3b0710; }
+.mod-status-pill.status-skipped { --pill-bg: #4b5470; --pill-fg: #f4f6fb; }
+.mod-status-pill.status-maintenance { --pill-bg: #b45309; --pill-fg: #fff; }
+
+.installed-search-row {
+  margin-bottom: 16px;
+}
+
+.installed-search-count {
+  flex-shrink: 0;
+  font-size: 12.5px;
+  color: var(--text-dim);
 }
 
 .version-badge {
