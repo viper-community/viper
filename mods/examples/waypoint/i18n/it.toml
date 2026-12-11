@@ -1,0 +1,5 @@
+# Testi di Waypoint nel gioco (italiano). Le chiavi e i {placeholder} non cambiano;
+# vedi docs/writing-a-mod.md, "Translations".
+
+# Mostrato quando si preme go_waypoint prima di save_waypoint.
+waypoint.none_saved = "Nessun segnalino salvato (premi prima F10)"

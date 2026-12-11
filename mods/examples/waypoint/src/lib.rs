@@ -24,7 +24,33 @@ extern crate alloc;
 use alloc::rc::Rc;
 use core::cell::Cell;
 
-use viper::{Error, Key, Mod, Vec3};
+use viper::i18n::Strings;
+use viper::{Key, Mod, Vec3};
+
+/// Waypoint's in-game text, one table per language the menu can draw (`i18n/*.toml`).
+static TR: Strings = Strings::new(&[
+    ("en", include_str!("../i18n/en.toml")),
+    ("es", include_str!("../i18n/es.toml")),
+    ("pt-BR", include_str!("../i18n/pt-BR.toml")),
+    ("fr", include_str!("../i18n/fr.toml")),
+    ("de", include_str!("../i18n/de.toml")),
+    ("it", include_str!("../i18n/it.toml")),
+    ("ru", include_str!("../i18n/ru.toml")),
+    ("pl", include_str!("../i18n/pl.toml")),
+    ("tr", include_str!("../i18n/tr.toml")),
+    ("uk", include_str!("../i18n/uk.toml")),
+    ("nl", include_str!("../i18n/nl.toml")),
+    ("cs", include_str!("../i18n/cs.toml")),
+    ("sv", include_str!("../i18n/sv.toml")),
+    ("da", include_str!("../i18n/da.toml")),
+    ("nb", include_str!("../i18n/nb.toml")),
+    ("fi", include_str!("../i18n/fi.toml")),
+    ("ro", include_str!("../i18n/ro.toml")),
+    ("hu", include_str!("../i18n/hu.toml")),
+    ("el", include_str!("../i18n/el.toml")),
+    ("id", include_str!("../i18n/id.toml")),
+    ("vi", include_str!("../i18n/vi.toml")),
+]);
 
 viper::register!(register);
 
@@ -41,7 +67,11 @@ fn register(m: &mut Mod) {
     });
 
     m.action("go_waypoint", Key::F11, move |g| {
-        let (p, h) = saved.get().ok_or(Error::InvalidArgument("no waypoint saved yet (press F10 first)"))?;
+        let Some((p, h)) = saved.get() else {
+            viper::log!("go_waypoint: no waypoint saved yet");
+            let _ = g.notify(&TR.t("waypoint.none_saved"));
+            return Ok(());
+        };
         let me = g.player()?;
         me.teleport(p)?;
         me.set_heading(h)?;

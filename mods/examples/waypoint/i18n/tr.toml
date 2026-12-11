@@ -1,0 +1,5 @@
+# Waypoint's in-game strings (Turkish). Keys and {placeholders} stay as they are in
+# every language; see docs/writing-a-mod.md, "Translations".
+
+# Shown when go_waypoint is pressed before save_waypoint.
+waypoint.none_saved = "Henüz kayıtlı işaret yok (önce F10'a bas)"

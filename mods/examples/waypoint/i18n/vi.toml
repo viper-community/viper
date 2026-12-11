@@ -1,0 +1,5 @@
+# Chuỗi trong game của Waypoint (tiếng Việt). Khóa và {placeholder} giữ nguyên như bản tiếng Anh;
+# xem docs/writing-a-mod.md, "Translations".
+
+# Hiện khi nhấn go_waypoint trước save_waypoint.
+waypoint.none_saved = "Chưa lưu điểm đánh dấu nào (nhấn F10 trước)"

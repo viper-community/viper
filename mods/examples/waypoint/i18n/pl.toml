@@ -1,0 +1,5 @@
+# Waypoint's in-game strings (Polish). Keys and {placeholders} stay as they are in
+# every language; see docs/writing-a-mod.md, "Translations".
+
+# Shown when go_waypoint is pressed before save_waypoint.
+waypoint.none_saved = "Nie zapisano jeszcze znacznika (najpierw naciśnij F10)"
