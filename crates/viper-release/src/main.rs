@@ -486,6 +486,9 @@ struct SourceMod {
     source: String,
     #[serde(default)]
     license: String,
+    /// A beta build for players who opted in (`signed::StoreMod::beta`).
+    #[serde(default)]
+    beta: Option<signed::BetaBuild>,
 }
 
 #[derive(Deserialize)]
@@ -532,6 +535,7 @@ fn store_index(args: &[String]) {
                 abi: m.abi,
                 source: m.source,
                 license: m.license,
+                beta: m.beta.map(|b| signed::BetaBuild { url: b.url.replace("{tag}", tag), ..b }),
             }
         })
         .collect();

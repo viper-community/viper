@@ -106,6 +106,28 @@ if not mods:
 def toml_str(val: str) -> str:
     return json.dumps(str(val or ""), ensure_ascii=False)
 
+def semver_key(v):
+    # SemVer 2.0 precedence (X.Y.Z-beta.N < X.Y.Z); None when not SemVer.
+    import re
+    m = re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?", str(v or "").strip())
+    if not m:
+        return None
+    pre = m.group(4)
+    ids = [(0, int(x), "") if x.isdigit() else (1, 0, x) for x in pre.split(".")] if pre else []
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), 0 if pre else 1, ids)
+
+def check_blob(what, url, size, sha256):
+    # Returns an error string, or None when the live download matches.
+    try:
+        blob = subprocess.check_output(["curl", "-fsSL", "--max-time", "30", url], stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as e:
+        return f"{what}: download failed from {url}: {e.stderr.decode(errors='replace').strip()}"
+    got_sha = hashlib.sha256(blob).hexdigest()
+    if len(blob) != size or got_sha != sha256:
+        return (f"{what}: live download mismatch at {url} "
+                f"(expected size={size} sha={sha256[:12]}.., got size={len(blob)} sha={got_sha[:12]}..)")
+    return None
+
 lines = [
     "# Auto-generated from live mods.json by scripts/publish-store-index.sh",
     "",
@@ -160,6 +182,31 @@ for m in mods:
     else:
         print(f"  ADD {mid:28s} v{version:12s} ({size} bytes)")
 
+    # A beta build for players who opted in (`beta` in mods.json), while it is ahead of the release.
+    beta_line = None
+    b = m.get("beta") if isinstance(m.get("beta"), dict) else None
+    if b:
+        bv = (b.get("version") or "").strip()
+        burl = (b.get("url") or "").strip()
+        bsha = (b.get("sha256") or "").strip().lower()
+        bsize = int(b.get("size") or 0)
+        babi = int(b.get("abi") or abi)
+        if semver_key(bv) is None or semver_key(version) is None:
+            failures.append(f"{mid}: beta version {bv!r} or version {version!r} is not SemVer")
+            continue
+        if semver_key(bv) > semver_key(version):
+            if not burl or len(bsha) != 64 or bsize <= 0:
+                failures.append(f"{mid}: incomplete beta metadata (version={bv!r})")
+                continue
+            if not skip_check:
+                err = check_blob(f"{mid} beta v{bv}", burl, bsize, bsha)
+                if err:
+                    failures.append(err)
+                    continue
+            beta_line = (f"beta = {{ version = {toml_str(bv)}, url = {toml_str(burl)}, "
+                         f"sha256 = {toml_str(bsha)}, size = {bsize}, abi = {babi} }}")
+            print(f"  BETA {mid:27s} v{bv}")
+
     lines.extend([
         "[[mod]]",
         f"id = {toml_str(mid)}",
@@ -174,8 +221,10 @@ for m in mods:
         f"abi = {abi}",
         f"source = {toml_str(source)}",
         f"license = {toml_str(license_str)}",
-        "",
     ])
+    if beta_line:
+        lines.append(beta_line)
+    lines.append("")
 
 # Mods merged into another one: `replaced` in mods.json -> [[replaced]] (skipped while the id or
 # its file is listed again).

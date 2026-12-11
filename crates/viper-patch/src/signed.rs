@@ -298,6 +298,46 @@ pub struct StoreMod {
     pub source: String,
     #[serde(default)]
     pub license: String,
+    /// A newer test build for players who asked for beta versions of this mod (`beta = { ... }`).
+    /// Its version is newer than `version` (usually a SemVer pre-release, `0.4.17-beta.1`); once a
+    /// stable release reaches it, it is ignored. Launchers from before this key skip it, so stable
+    /// players never see a beta build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beta: Option<BetaBuild>,
+}
+
+/// The beta build of a store mod ([`StoreMod::beta`]): same id and file, another version and bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BetaBuild {
+    pub version: String,
+    pub url: String,
+    pub sha256: String,
+    pub size: u64,
+    /// The link ABI it was built for (the stable build's when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abi: Option<u32>,
+}
+
+impl StoreMod {
+    /// The beta build, when there is one newer than the stable build.
+    pub fn live_beta(&self) -> Option<&BetaBuild> {
+        self.beta.as_ref().filter(|b| is_newer(&b.version, &self.version))
+    }
+
+    /// This mod as a player on the beta channel (`beta`) or the stable one gets it: the beta
+    /// build's version, URL, hash, size and ABI in place of the stable ones when `beta` and
+    /// [`Self::live_beta`]. Everything else (id, file, name) stays.
+    pub fn on_channel(&self, beta: bool) -> StoreMod {
+        let mut m = self.clone();
+        if let Some(b) = beta.then(|| self.live_beta()).flatten() {
+            m.version = b.version.clone();
+            m.url = b.url.clone();
+            m.sha256 = b.sha256.clone();
+            m.size = b.size;
+            m.abi = b.abi.unwrap_or(self.abi);
+        }
+        m
+    }
 }
 
 /// A mod build that must not run (malicious or badly broken): every copy with this SHA-256 that
@@ -404,6 +444,10 @@ pub fn parse_store(doc: &[u8], sig: &[u8], keys: &[VerifyingKey], now: u64) -> R
         check_mod_file(&m.file)?;
         semver::Version::parse(&m.version).map_err(|e| format!("store index: {} version {}: {e}", m.id, m.version))?;
         check_entry(&m.url, &m.sha256)?;
+        if let Some(b) = &m.beta {
+            semver::Version::parse(&b.version).map_err(|e| format!("store index: {} beta version {}: {e}", m.id, b.version))?;
+            check_entry(&b.url, &b.sha256)?;
+        }
         if !ids.insert(m.id.clone()) || !files.insert(m.file.to_ascii_lowercase()) {
             return Err(format!("store index: {} or its file is listed twice", m.id));
         }
@@ -635,6 +679,40 @@ size = 3
         assert!(parse_update(STORE.as_bytes(), sign(STORE).as_bytes(), &keys(), NOW).is_err());
         assert!(parse_store(STORE.as_bytes(), sign(STORE).as_bytes(), &keys(), NOW).is_ok());
         assert!(parse_store(MANIFEST.as_bytes(), sign(MANIFEST).as_bytes(), &keys(), NOW).is_err());
+    }
+
+    const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn store_with_beta(stable: &str, beta: &str) -> String {
+        format!(
+            "{STORE}\n[[mod]]\nid = \"m\"\nname = \"M\"\nversion = \"{stable}\"\nauthor = \"a\"\ndescription = \"\"\nfile = \"m.dll\"\n\
+             url = \"https://example.com/m.dll\"\nsha256 = \"{SHA_A}\"\nsize = 3\nabi = 2\n\
+             beta = {{ version = \"{beta}\", url = \"https://example.com/beta/m.dll\", sha256 = \"{SHA_B}\", size = 4 }}\n"
+        )
+    }
+
+    #[test]
+    fn beta_builds_go_only_to_the_beta_channel() {
+        let doc = store_with_beta("0.4.16", "0.4.17-beta.1");
+        let s = parse_store(doc.as_bytes(), sign(&doc).as_bytes(), &keys(), NOW).unwrap();
+        let m = &s.mods[0];
+        let stable = m.on_channel(false);
+        assert_eq!((stable.version.as_str(), stable.sha256.as_str(), stable.size), ("0.4.16", SHA_A, 3));
+        let beta = m.on_channel(true);
+        assert_eq!((beta.version.as_str(), beta.sha256.as_str(), beta.size, beta.abi), ("0.4.17-beta.1", SHA_B, 4, 2));
+        assert_eq!(beta.file, "m.dll");
+        // X.Y.Z-beta.N < X.Y.Z: once the stable release is out, beta players get it too.
+        let doc = store_with_beta("0.4.17", "0.4.17-beta.1");
+        let s = parse_store(doc.as_bytes(), sign(&doc).as_bytes(), &keys(), NOW).unwrap();
+        assert!(s.mods[0].live_beta().is_none());
+        assert_eq!(s.mods[0].on_channel(true).version, "0.4.17");
+        // A beta with a bad hash or version refuses the index, like any entry.
+        let doc = store_with_beta("0.4.16", "next");
+        assert!(parse_store(doc.as_bytes(), sign(&doc).as_bytes(), &keys(), NOW).is_err());
+        // Round trip through the index writer keeps it.
+        let text = toml::to_string(&s).unwrap();
+        assert!(text.contains("[mod.beta]") || text.contains("beta ="), "{text}");
     }
 
     #[test]

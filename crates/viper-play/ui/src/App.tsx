@@ -52,6 +52,26 @@ export interface StoreModItem {
   warning?: string | null;
   /** The id of the mod that replaces this one; such mods are hidden from the marketplace. */
   supersededBy?: string | null;
+  /** A newer test build for players who opted into beta versions of this mod. */
+  beta?: { version: string } | null;
+  /** The beta build stands in for the stable release (version, download are the beta's). */
+  onBeta?: boolean;
+}
+
+/** A kept earlier build of an installed mod (rollback). */
+export interface ModBackup {
+  version: string;
+  sha256: string;
+  /** Milliseconds since 1970. */
+  saved: number;
+}
+
+/** A kept build of a mod the store merged into this one. */
+export interface RetiredBackup {
+  file: string;
+  name: string;
+  version: string;
+  sha256: string;
 }
 
 export interface ModReplacement {
@@ -76,6 +96,16 @@ export interface InstalledModItem {
   native?: boolean;
   configText: string;
   customUiHtml: string | null;
+  /** The version the player rolled back to: no updates until unpinned or Update is picked. */
+  pinned?: string | null;
+  /** Earlier builds it can roll back to, newest first. */
+  rollback?: ModBackup[];
+  /** The player gets beta versions of this mod. */
+  betaOptIn?: boolean;
+  /** The store's beta version, when one newer than the stable release is listed. */
+  betaVersion?: string | null;
+  /** Kept builds of mods merged into this one, which can be put back. */
+  retired?: RetiredBackup[];
 }
 
 export interface RuntimeItem {
@@ -162,6 +192,8 @@ export interface LauncherState {
   performanceMode?: boolean;
   /** Marketplace favorites saved by the launcher (store mod ids). */
   favoriteMods?: string[];
+  /** Beta versions for every mod without its own choice. */
+  betaModsDefault?: boolean;
   preloadJobs?: number;
   ramGb?: number | null;
   vramGb?: number | null;
@@ -2015,6 +2047,35 @@ export default function App() {
         installedMods: s.installedMods.map((m) => (m.name === name ? { ...m, enabled } : m)),
       }));
     }
+  };
+
+  /** Puts back a kept build of `file` (checked against its SHA-256) and pins it. */
+  const handleRollback = (file: string, sha256: string) => {
+    if (isNative) send({ type: "mod_rollback", file, sha256 });
+    else setState((s) => ({ ...s, toast: "Rollback works in the launcher (preview: nothing is written)" }));
+  };
+
+  const handleUnpin = (file: string) => {
+    if (isNative) send({ type: "mod_unpin", file });
+    else
+      setState((s) => ({
+        ...s,
+        installedMods: s.installedMods.map((m) => (m.file === file ? { ...m, pinned: null } : m)),
+      }));
+  };
+
+  const handleSetBeta = (id: string, enabled: boolean) => {
+    if (isNative) send({ type: "store_set_beta", id, enabled });
+    else
+      setState((s) => ({
+        ...s,
+        installedMods: s.installedMods.map((m) => (m.storeId === id ? { ...m, betaOptIn: enabled } : m)),
+      }));
+  };
+
+  const handleSetBetaDefault = (enabled: boolean) => {
+    if (isNative) send({ type: "store_set_beta_default", enabled });
+    else setState((s) => ({ ...s, betaModsDefault: enabled }));
   };
 
   const handleUninstallMod = (name: string) => {
@@ -4278,10 +4339,15 @@ export default function App() {
                           ? "Migrating..."
                           : `Migrate to ${activeMod.replacedBy.name}`}
                       </button>
-                    ) : activeMod.hasUpdate && activeMod.storeId && (
+                    ) : (activeMod.hasUpdate ||
+                        (activeMod.pinned &&
+                          activeMod.latestVersion &&
+                          activeMod.latestVersion !== activeMod.storeVersion)) &&
+                      activeMod.storeId && (
                       <button
                         type="button"
-                        className="btn-play btn-sm"
+                        className={activeMod.pinned ? "btn-ghost btn-sm" : "btn-play btn-sm"}
+                        title={activeMod.pinned ? "Unpins the mod and installs the store version" : undefined}
                         disabled={state.storeBusyId === activeMod.storeId}
                         onClick={() => handleStoreInstall(activeMod.storeId!)}
                       >
@@ -4325,6 +4391,76 @@ export default function App() {
                     </div>
                   </div>
                 )}
+
+                {!activeMod.native &&
+                  (activeMod.pinned ||
+                    (activeMod.rollback?.length ?? 0) > 0 ||
+                    (activeMod.retired?.length ?? 0) > 0 ||
+                    activeMod.storeId) && (
+                    <div className="mod-versions">
+                      {activeMod.pinned && (
+                        <div className="mod-versions-row mod-versions-pinned">
+                          <span>
+                            <strong>Pinned to v{activeMod.pinned}</strong> · you rolled back, so this mod gets no
+                            updates until you unpin it or pick Update.
+                          </span>
+                          <button type="button" className="btn-ghost btn-sm" onClick={() => handleUnpin(activeMod.file)}>
+                            Unpin
+                          </button>
+                        </div>
+                      )}
+                      {(activeMod.rollback ?? []).map((b) => (
+                        <div className="mod-versions-row" key={b.sha256}>
+                          <span>
+                            Previous build v{b.version}
+                            {b.saved ? ` · kept ${new Date(b.saved).toLocaleDateString()}` : ""}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn-ghost btn-sm"
+                            disabled={state.storeBusyId === activeMod.file}
+                            title="Puts this build back (checked against its recorded SHA-256). Your settings stay as they are."
+                            onClick={() => handleRollback(activeMod.file, b.sha256)}
+                          >
+                            Roll back to v{b.version}
+                          </button>
+                        </div>
+                      ))}
+                      {(activeMod.retired ?? []).map((b) => (
+                        <div className="mod-versions-row" key={b.sha256}>
+                          <span>
+                            {b.name} v{b.version} is now part of this mod.
+                          </span>
+                          <button
+                            type="button"
+                            className="btn-ghost btn-sm"
+                            disabled={state.storeBusyId === b.file}
+                            title={`Puts ${b.name} back and turns ${activeMod.displayName || activeMod.name} off`}
+                            onClick={() => handleRollback(b.file, b.sha256)}
+                          >
+                            Put back {b.name} v{b.version}
+                          </button>
+                        </div>
+                      ))}
+                      {activeMod.storeId && (
+                        <label className="mod-versions-row mod-versions-beta">
+                          <span>
+                            Get beta versions
+                            <small>
+                              {activeMod.betaVersion
+                                ? ` · beta v${activeMod.betaVersion} available`
+                                : " · no beta right now"}
+                            </small>
+                          </span>
+                          <input
+                            type="checkbox"
+                            checked={Boolean(activeMod.betaOptIn)}
+                            onChange={(e) => handleSetBeta(activeMod.storeId!, e.target.checked)}
+                          />
+                        </label>
+                      )}
+                    </div>
+                  )}
 
                 <GithubContributeButton
                   source={
@@ -4442,6 +4578,19 @@ export default function App() {
                     </p>
                   </div>
                   <div className="view-actions">
+                    {state.gameDir && (
+                      <label
+                        className="mod-beta-default"
+                        title="Mods you haven't chosen for get their beta versions too. Turning it off never downgrades a mod."
+                      >
+                        <input
+                          type="checkbox"
+                          checked={Boolean(state.betaModsDefault)}
+                          onChange={(e) => handleSetBetaDefault(e.target.checked)}
+                        />
+                        Beta versions for all mods
+                      </label>
+                    )}
                     {state.installedMods.some((m) => m.hasUpdate) && (
                       <button
                         type="button"
@@ -4534,6 +4683,8 @@ export default function App() {
                                   ? "Replaced"
                                   : m.hasUpdate
                                   ? "Update"
+                                  : m.pinned
+                                  ? `Pinned v${m.pinned}`
                                   : m.enabled
                                     ? "Enabled"
                                     : "Disabled"}

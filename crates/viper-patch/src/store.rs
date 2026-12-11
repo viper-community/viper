@@ -159,6 +159,14 @@ pub fn disable_revoked(dir: &Path, index: &StoreIndex, state: &mut State, log: f
     if index.revoked.is_empty() {
         return Ok(Vec::new());
     }
+    // A withdrawn build is never offered back as a rollback either.
+    let withdrawn: Vec<String> = index
+        .revoked
+        .iter()
+        .filter(|r| !index.replaced.iter().any(|x| x.sha256s.iter().any(|h| h.eq_ignore_ascii_case(&r.sha256))))
+        .map(|r| r.sha256.clone())
+        .collect();
+    crate::rollback::forget_builds(dir, &withdrawn);
     let mut done = Vec::new();
     for m in mods::scan_files(dir)? {
         let Ok(data) = std::fs::read(&m) else { continue };
@@ -319,6 +327,13 @@ fn replace_one(
     signed::check_mod_file(&r.file)?;
     let mods_dir = mods::dir(dir);
     let old = display(r);
+    // The player rolled back to it: leave it until they unpin it.
+    if let Some(p) = crate::rollback::pinned(dir, &r.file) {
+        if crate::rollback::player_copy(dir, &r.file).is_some() {
+            log(&format!("VIper: {old} is pinned to v{}; not swapping it for `{}`", p.version, r.replaced_by));
+            return Ok(None);
+        }
+    }
     // `mods/.disabled/<file>`: where a launcher without [[replaced]] put it when the build was
     // also revoked; it was on until then.
     let copies: Vec<(PathBuf, bool)> = [
@@ -399,6 +414,22 @@ fn replace_one(
         Ok(a) if !a.is_empty() => log(&format!("VIper: carried {old}'s hotkeys over to {}: {}", new.name, a.join(", "))),
         Ok(_) => {}
         Err(e) => log(&format!("VIper: {e}")),
+    }
+    // Kept for rollback before it goes (the enabled or turned-off copy; a copy a launcher without
+    // [[replaced]] moved to .disabled/ is the same build).
+    if crate::rollback::player_copy(dir, &r.file).is_some() {
+        let version = state.installed.get(&r.id).map(|i| i.version.clone()).unwrap_or_default();
+        if let Err(e) = crate::rollback::keep(
+            dir,
+            &r.file,
+            crate::rollback::Label {
+                version: &version,
+                id: &r.id,
+                replaced_by: &new.id,
+            },
+        ) {
+            log(&format!("VIper: could not keep {old} for rollback: {e}"));
+        }
     }
     for (p, _) in &ours {
         match std::fs::remove_file(p) {
@@ -485,11 +516,14 @@ pub fn install(dir: &Path, id: &str, log: fn(&str)) -> Result<String, String> {
             Some(r) => format!("{} is now part of `{}`: install that instead", display(r), r.replaced_by),
             None => format!("the store has no mod `{id}`"),
         })?;
+    let m = &m.on_channel(crate::rollback::Prefs::load(dir).wants_beta(&m.id));
     if index.revoked.iter().any(|r| r.sha256.eq_ignore_ascii_case(&m.sha256)) {
         return Err(format!("{} {} was withdrawn from the store", m.id, m.version));
     }
     install_from(dir, m, &mut state, log)?;
     state.save(dir)?;
+    // Asked for by hand: a pin from a rollback is over.
+    crate::rollback::unpin(dir, &m.file)?;
     Ok(m.version.clone())
 }
 
@@ -539,6 +573,23 @@ fn install_with(
     if !std::fs::read(&dest).is_ok_and(|h| sha256_hex(&h).eq_ignore_ascii_case(&m.sha256)) {
         log(&format!("downloading {} {} ({} KiB)", m.name, m.version, m.size.div_ceil(1024)));
         let data = fetch(m)?;
+        let prev = state
+            .installed
+            .get(&m.id)
+            .filter(|i| i.file.eq_ignore_ascii_case(&m.file))
+            .map(|i| i.version.clone())
+            .unwrap_or_default();
+        crate::rollback::keep_before_replace(
+            dir,
+            &m.file,
+            &m.sha256,
+            crate::rollback::Label {
+                version: &prev,
+                id: &m.id,
+                replaced_by: "",
+            },
+            log,
+        );
         write_atomic(&dest, &data)?;
         log(&format!("installed {} {} as {}", m.name, m.version, dest.display()));
     }
@@ -606,10 +657,16 @@ pub fn upgrade_all(dir: &Path, log: fn(&str)) -> Result<Vec<String>, String> {
         .into_iter()
         .map(|n| n.replaced_by)
         .collect();
+    let prefs = crate::rollback::Prefs::load(dir);
     for (id, inst) in state.installed.clone() {
         let Some(m) = index.mods.iter().find(|m| m.id == id) else {
             continue;
         };
+        if let Some(p) = prefs.pin(&inst.file) {
+            log(&format!("{id} is pinned to v{} (rolled back); not updating it", p.version));
+            continue;
+        }
+        let m = &m.on_channel(prefs.wants_beta(&id));
         if !signed::is_newer(&m.version, &inst.version) {
             continue;
         }
@@ -688,6 +745,7 @@ mod tests {
             abi: ABI_VERSION,
             source: String::new(),
             license: String::new(),
+            beta: None,
         }
     }
 
@@ -829,6 +887,49 @@ mod tests {
         // Nothing left to do the next time.
         let mut st = State::load(&d).unwrap();
         assert!(apply_replaced(&d, &merged("https://example.invalid/x", ABI_VERSION), &mut st, &[], |_| {}).is_empty());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_replaced_mod_is_kept_for_rollback_and_a_pinned_one_is_left_alone() {
+        let d = tmp("replaced-rollback");
+        let m = mods::dir(&d);
+        std::fs::write(m.join("viper_partner_slap.dll"), OLD).unwrap();
+        std::fs::write(m.join("viper_partner_slap.toml"), "[keys]\nslap = \"G\"\n").unwrap();
+        // Pinned (rolled back): not swapped.
+        crate::rollback::pin(&d, "viper_partner_slap.dll", crate::rollback::Pin { version: "0.1.0".into(), ..Default::default() }).unwrap();
+        let mut st = State::default();
+        assert!(apply_replaced(&d, &merged(&serve(NEW), ABI_VERSION), &mut st, &[], |_| {}).is_empty());
+        assert!(m.join("viper_partner_slap.dll").exists());
+        // Unpinned: swapped, and the old build is kept, marked as replaced by its successor.
+        crate::rollback::unpin(&d, "viper_partner_slap.dll").unwrap();
+        assert_eq!(apply_replaced(&d, &merged(&serve(NEW), ABI_VERSION), &mut st, &[], |_| {}).len(), 1);
+        assert!(!m.join("viper_partner_slap.dll").exists());
+        let kept = crate::rollback::list(&d, "viper_partner_slap.dll");
+        assert_eq!(kept.len(), 1);
+        assert_eq!((kept[0].sha256.as_str(), kept[0].replaced_by.as_str()), (sha256_hex(OLD).as_str(), "partner-loot"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn an_update_keeps_the_previous_build() {
+        let d = tmp("update-keeps");
+        let mut st = State::default();
+        let v1 = listed("viper_coords.dll", b"build one");
+        install_with(&d, &v1, &mut st, |_| {}, |_| Ok(b"build one".to_vec())).unwrap();
+        assert!(crate::rollback::list(&d, "viper_coords.dll").is_empty(), "nothing replaced on a first install");
+        let v2 = StoreMod { version: "0.2.0".into(), ..listed("viper_coords.dll", b"build two") };
+        install_with(&d, &v2, &mut st, |_| {}, |_| Ok(b"build two".to_vec())).unwrap();
+        let kept = crate::rollback::list(&d, "viper_coords.dll");
+        assert_eq!(kept.len(), 1);
+        assert_eq!((kept[0].version.as_str(), kept[0].id.as_str()), ("0.1.0", "coords"));
+        st.save(&d).unwrap();
+        // Rolling back updates the store's record, so it reads 0.1.0 and the pin holds it.
+        crate::rollback::restore(&d, "viper_coords.dll", &kept[0].sha256, "0.2.0").unwrap();
+        let st = State::load(&d).unwrap();
+        assert_eq!(st.installed["coords"].version, "0.1.0");
+        assert_eq!(std::fs::read(mods::dir(&d).join("viper_coords.dll")).unwrap(), b"build one");
+        assert_eq!(crate::rollback::pinned(&d, "viper_coords.dll").unwrap().version, "0.1.0");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

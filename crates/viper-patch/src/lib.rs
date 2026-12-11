@@ -31,6 +31,7 @@ pub mod owner;
 pub mod pe;
 pub mod prompt;
 pub mod resolve;
+pub mod rollback;
 pub mod signed;
 pub mod store;
 pub mod update;

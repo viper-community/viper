@@ -225,6 +225,25 @@ fn seed_built_in(game_dir: &Path, spec: &BuiltInSpec<'_>) -> Result<bool, String
     let state_value = format!("{now} {}", spec.bundled_version);
     let write = || -> Result<bool, String> {
         std::fs::create_dir_all(&d).map_err(|e| crate::fetch::format_io_error("cannot create", &d, &e))?;
+        // A working copy being replaced is kept for rollback (a corrupt one is not worth keeping).
+        if let Some(have) = std::fs::read(&file).ok().filter(|b| b.len() >= 4096 && b.starts_with(b"MZ")) {
+            let sha = sha256_hex(&have);
+            let version = marketplace_version_for_hash(&d, &sha)
+                .or_else(|| store_version_for_hash(game_dir, &sha))
+                .or_else(|| {
+                    let t = std::fs::read_to_string(&state).ok()?;
+                    let (h, v) = parse_built_in_state(&t)?;
+                    h.eq_ignore_ascii_case(&sha).then(|| v.map(str::to_string)).flatten()
+                })
+                .unwrap_or_default();
+            crate::rollback::keep_before_replace(
+                game_dir,
+                spec.dll_file,
+                &now,
+                crate::rollback::Label { version: &version, id: "", replaced_by: "" },
+                |l| eprintln!("{l}"),
+            );
+        }
         crate::fetch::write_atomic(&file, spec.bundled_dll)?;
         if let Some(ui) = spec.bundled_ui {
             let _ = crate::fetch::write_atomic(&ui_file, ui.as_bytes());
@@ -249,6 +268,10 @@ fn seed_built_in(game_dir: &Path, spec: &BuiltInSpec<'_>) -> Result<bool, String
         return write();
     }
     let have = sha256_hex(&bytes);
+    // Rolled back by the player: held where it is until they unpin it.
+    if have != now && crate::rollback::pinned(game_dir, spec.dll_file).is_some() {
+        return Ok(false);
+    }
     if have != now && spec.bad_hashes.iter().any(|h| h.eq_ignore_ascii_case(&have)) {
         return write();
     }
@@ -296,6 +319,14 @@ fn seed_built_in(game_dir: &Path, spec: &BuiltInSpec<'_>) -> Result<bool, String
                 return Ok(false);
             }
         }
+    }
+    // A build VIper replaced earlier and the player rolled back to (and has since unpinned): one
+    // of ours, so a newer bundled copy follows it again.
+    if let Some(b) = crate::rollback::list(game_dir, spec.dll_file)
+        .into_iter()
+        .find(|b| b.sha256.eq_ignore_ascii_case(&have) && b.version != "unknown")
+    {
+        return if is_newer(spec.bundled_version, &b.version) { write() } else { Ok(false) };
     }
     // Known ancient built-in hashes (0.1.0..0.2.0) shipped before state tracking: upgrade.
     if spec.shipped_hashes.iter().any(|h| h.eq_ignore_ascii_case(&have)) {
@@ -758,6 +789,29 @@ mod tests {
         assert!(seed_built_in(&d, &trainer_spec(&newer, "0.2.44")).unwrap());
         assert!(!seed_built_in(&d, &trainer_spec(&new, "0.2.42")).unwrap());
         assert_eq!(std::fs::read(&file).unwrap(), newer);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A newer bundled copy keeps the one it replaces for rollback; a rolled-back (pinned) copy
+    /// is not seeded over.
+    #[test]
+    fn seed_keeps_the_replaced_copy_and_respects_a_pin() {
+        let d = tmp("seed-rollback");
+        let file = dir(&d).join(BUILT_IN_FILE);
+        let old = fake_pe(b"trainer-0.2.40");
+        let new = fake_pe(b"trainer-0.2.41");
+        assert!(seed_built_in(&d, &trainer_spec(&old, "0.2.40")).unwrap());
+        assert!(seed_built_in(&d, &trainer_spec(&new, "0.2.41")).unwrap());
+        let kept = crate::rollback::list(&d, BUILT_IN_FILE);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].version, "0.2.40");
+        crate::rollback::restore(&d, BUILT_IN_FILE, &kept[0].sha256, "0.2.41").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), old);
+        let newer = fake_pe(b"trainer-0.2.42");
+        assert!(!seed_built_in(&d, &trainer_spec(&newer, "0.2.42")).unwrap(), "pinned: left alone");
+        assert_eq!(std::fs::read(&file).unwrap(), old);
+        crate::rollback::unpin(&d, BUILT_IN_FILE).unwrap();
+        assert!(seed_built_in(&d, &trainer_spec(&newer, "0.2.42")).unwrap());
         std::fs::remove_dir_all(&d).unwrap();
     }
 

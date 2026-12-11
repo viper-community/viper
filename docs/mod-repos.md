@@ -95,6 +95,25 @@ Pull requests build too, so authors see failures, but they are never attested or
    `store-v1.toml`. Anything the scan finds holds the release for a maintainer to approve or
    reject; it is not an error, and the author sees the findings.
 
+### Beta versions
+
+A SemVer pre-release version (`0.4.17-beta.1`) is published as the mod's **beta**, beside its
+release: the DLL goes to `mods/beta/<file>`, and the `mods.json` entry and the signed index get a
+`beta` block (version, URL, SHA-256, size, ABI) while `version`, `url` and `sha256` stay the
+release's. Only players who turned on *Get beta versions* for the mod (or *Beta versions for all
+mods*) in the launcher get it; launchers from before beta versions ignore the block. A beta needs a
+release first, keeps the mod's file name and must be newer than the beta already out. Precedence
+is SemVer's, so `0.4.17-beta.2 < 0.4.17`: publishing the release `0.4.17` ends the beta, and beta
+players move on to it. For a beta of the next version, bump the patch first (`0.4.17-beta.1`
+after `0.4.16`, never `0.4.16-beta.1`, which is older than `0.4.16`). The checks are the same as
+for a release.
+
+### Rollback
+
+The launcher keeps the last two builds of every mod it updates or replaces (in
+`mods/.backups/`), so a player can roll back from the mod's page. A rolled-back mod is pinned:
+no update reaches it until the player unpins it or picks Update.
+
 ## Who can do what
 
 The organization's base permission is *No access*, and members can't create repositories. The

@@ -3976,6 +3976,46 @@ button {
   font-size: 13px;
 }
 
+/* Rollback, pin and beta channel of an installed mod. */
+.mod-versions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  font-size: 12.5px;
+}
+
+.mod-versions-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.mod-versions-row small {
+  opacity: 0.7;
+}
+
+.mod-versions-pinned strong {
+  color: var(--amber);
+}
+
+.mod-versions-beta {
+  cursor: pointer;
+}
+
+.mod-beta-default {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  opacity: 0.85;
+  cursor: pointer;
+}
+
 /* A DLL in the mods folder that isn't a VIper mod (left out of the game). */
 .mod-native-note {
   display: block;
