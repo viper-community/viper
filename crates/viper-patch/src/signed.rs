@@ -199,6 +199,11 @@ pub struct UpdateManifest {
     pub abi: u32,
     #[serde(default)]
     pub notes: String,
+    /// Known-bad launcher versions (exact versions). A copy running one of them moves to the newest
+    /// good release for its channel at start, without a click; none of them is ever offered.
+    /// Signed with the rest of the manifest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bad: Vec<String>,
     #[serde(rename = "file")]
     pub files: Vec<FileEntry>,
     /// Releases for some A/B test groups only (see [`crate::ab`]).
@@ -231,6 +236,11 @@ pub struct Release<'a> {
 }
 
 impl UpdateManifest {
+    /// Whether `version` is listed as known-bad.
+    pub fn is_bad(&self, version: &str) -> bool {
+        self.bad.iter().any(|b| b.trim() == version)
+    }
+
     /// The newest release for a copy: the release for everyone, or — when `group` is `Some`
     /// (beta opt-in enabled) — a newer `[[test]]` release that names `group`.
     pub fn release_for(&self, group: Option<u16>) -> Release<'_> {
@@ -243,7 +253,7 @@ impl UpdateManifest {
         };
         if let Some(group) = group {
             for t in &self.tests {
-                if crate::ab::in_ranges(&t.groups, group) && is_newer(&t.version, best.version) {
+                if crate::ab::in_ranges(&t.groups, group) && is_newer(&t.version, best.version) && !self.is_bad(&t.version) {
                     best = Release {
                         version: &t.version,
                         abi: t.abi,
@@ -402,6 +412,9 @@ pub fn parse_update(doc: &[u8], sig: &[u8], keys: &[VerifyingKey], now: u64) -> 
     check_header("manifest", m.format, m.expires, now)?;
     semver::Version::parse(&m.version).map_err(|e| format!("manifest: version {}: {e}", m.version))?;
     check_files("manifest", &m.files)?;
+    for b in &m.bad {
+        semver::Version::parse(b.trim()).map_err(|e| format!("manifest: bad version {b}: {e}"))?;
+    }
     // Every release in it has its own version: one version is always the same files.
     let mut versions = std::collections::BTreeSet::from([semver::Version::parse(&m.version).map_err(|e| e.to_string())?]);
     for t in &m.tests {
@@ -579,6 +592,7 @@ mod tests {
             platform: PLATFORM.into(),
             abi: 1,
             notes: String::new(),
+            bad: Vec::new(),
             files: Vec::new(),
             tests: Vec::new(),
         };
@@ -612,6 +626,21 @@ size = 3
 "#;
 
     const STORE: &str = "kind = \"viper-store\"\nformat = 1\nexpires = 1900000000\nserial = 1\n";
+
+    #[test]
+    fn a_signed_bad_list_parses_and_a_forged_one_is_refused() {
+        let doc = MANIFEST.replace("abi = 2\n", "abi = 2\nbad = [\"0.1.9-beta.3\"]\n");
+        let m = parse_update(doc.as_bytes(), sign(&doc).as_bytes(), &keys(), NOW).unwrap();
+        assert!(m.is_bad("0.1.9-beta.3") && !m.is_bad("0.2.0"));
+        // Adding a version to the list after signing breaks the signature.
+        let forged = doc.replace("[\"0.1.9-beta.3\"]", "[\"0.1.9-beta.3\", \"0.2.0\"]");
+        assert!(parse_update(forged.as_bytes(), sign(&doc).as_bytes(), &keys(), NOW).is_err());
+        // And an unsigned list is no list.
+        assert!(parse_update(doc.as_bytes(), b"", &keys(), NOW).is_err());
+        // Entries are exact versions.
+        let junk = MANIFEST.replace("abi = 2\n", "abi = 2\nbad = [\"not a version\"]\n");
+        assert!(parse_update(junk.as_bytes(), sign(&junk).as_bytes(), &keys(), NOW).is_err());
+    }
 
     #[test]
     fn signed_manifest_parses() {

@@ -895,7 +895,7 @@ fn check_offer_inner(dir: &Path, opts: &Options, state: &UpdateState, now: u64) 
         return Ok(None);
     };
     let r = m.release_for(active_group);
-    if !signed::is_newer(r.version, &opts.current_version) || r.version == state.went_back_from {
+    if !signed::is_newer(r.version, &opts.current_version) || r.version == state.went_back_from || m.is_bad(r.version) {
         return Ok(None);
     }
     Ok(Some(Offer {
@@ -903,6 +903,51 @@ fn check_offer_inner(dir: &Path, opts: &Options, state: &UpdateState, now: u64) 
         version: r.version.into(),
         notes: r.notes.into(),
     }))
+}
+
+/// Whether the running launcher is a known-bad version (`bad` in the signed manifest).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BadStatus {
+    /// Not listed.
+    NotBad,
+    /// Listed, and this newer good release is there for the copy's channel: move to it without a
+    /// click (the only update that is applied without asking).
+    Fix(Offer),
+    /// Listed, but no newer good release exists yet: warn and carry on.
+    NoFix,
+}
+
+/// [`BadStatus`] of `current` in `m`, for a copy whose `[[test]]` group is `group` (`None` when
+/// Beta Tester is off). Never a downgrade, and never to another bad version.
+pub fn bad_status(m: &signed::UpdateManifest, current: &str, group: Option<u16>) -> BadStatus {
+    if !m.is_bad(current) {
+        return BadStatus::NotBad;
+    }
+    let r = m.release_for(group);
+    if signed::is_newer(r.version, current) && !m.is_bad(r.version) {
+        BadStatus::Fix(Offer {
+            current: current.to_string(),
+            version: r.version.to_string(),
+            notes: r.notes.to_string(),
+        })
+    } else {
+        BadStatus::NoFix
+    }
+}
+
+/// Fetches the signed manifest and tells whether the running launcher is known-bad (see
+/// [`bad_status`]). Offline / no manifest: [`BadStatus::NotBad`]. Ignores snooze and
+/// `went_back_from`: a known-bad version is left even if the player went back to it.
+pub fn check_bad(dir: &Path, opts: &Options) -> Result<BadStatus, String> {
+    if opts.current_exe.as_deref().is_some_and(is_previous) || !cfg!(windows) && !cfg!(test) {
+        return Ok(BadStatus::NotBad);
+    }
+    let active_group = active_ab_group(dir);
+    let keys = signed::release_keys();
+    let Some(m) = fetch_best_manifest(&opts.manifest_url, active_group, &keys, signed::now())? else {
+        return Ok(BadStatus::NotBad);
+    };
+    Ok(bad_status(&m, &opts.current_version, active_group))
 }
 
 /// [`check_and_apply`], even when updates are turned off or snoozed, and without asking (for an
@@ -952,6 +997,10 @@ fn run(dir: &Path, opts: &Options, ask: bool) -> Result<Outcome, String> {
     };
     let r = m.release_for(active_group);
     let mut newer = signed::is_newer(r.version, &opts.current_version);
+    if newer && m.is_bad(r.version) {
+        log(&format!("VIper: {} is listed as a known-bad version; not installed", r.version));
+        newer = false;
+    }
     if newer && ask && r.version == state.went_back_from {
         log(&format!("VIper: {} is available; not offered, since you went back from it", r.version));
         newer = false;
@@ -1364,6 +1413,48 @@ impl Drop for Lock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bad_manifest(main: &str, tests: &[&str], bad: &[&str]) -> signed::UpdateManifest {
+        signed::UpdateManifest {
+            kind: "viper-update".into(),
+            format: 1,
+            expires: u64::MAX,
+            issued: 0,
+            version: main.into(),
+            platform: PLATFORM.into(),
+            abi: ABI_VERSION,
+            notes: String::new(),
+            bad: bad.iter().map(|s| s.to_string()).collect(),
+            files: Vec::new(),
+            tests: tests
+                .iter()
+                .map(|v| signed::TestRelease { groups: vec!["0000-ffff".into()], version: v.to_string(), abi: ABI_VERSION, notes: String::new(), files: Vec::new() })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_known_bad_version_moves_to_a_newer_good_one() {
+        // Beta channel: beta.3 is bad, beta.5 is good and newer: forced update.
+        let m = bad_manifest("0.2.25", &["0.2.26-beta.5"], &["0.2.26-beta.3"]);
+        assert!(matches!(bad_status(&m, "0.2.26-beta.3", Some(0x1234)), BadStatus::Fix(ref o) if o.version == "0.2.26-beta.5"));
+        // Not listed: no change.
+        assert_eq!(bad_status(&m, "0.2.26-beta.4", Some(0x1234)), BadStatus::NotBad);
+        assert_eq!(bad_status(&m, "0.2.25", None), BadStatus::NotBad);
+    }
+
+    #[test]
+    fn a_known_bad_version_without_a_good_newer_one_only_warns() {
+        // Nothing newer for the copy's channel (stable copy, beta off): warning only, no downgrade.
+        let m = bad_manifest("0.2.25", &["0.2.26-beta.5"], &["0.2.26-beta.3"]);
+        assert_eq!(bad_status(&m, "0.2.26-beta.3", None), BadStatus::NoFix);
+        // The newer release is itself bad: not applied.
+        let m = bad_manifest("0.2.25", &["0.2.26-beta.4"], &["0.2.26-beta.3", "0.2.26-beta.4"]);
+        assert_eq!(bad_status(&m, "0.2.26-beta.3", Some(0x1234)), BadStatus::NoFix);
+        // And a bad release is never chosen as the one to offer.
+        assert_eq!(m.release_for(Some(0x1234)).version, "0.2.25");
+    }
+
 
     #[test]
     fn favorite_mods_persist_cleaned_and_keep_runtimes_last() {

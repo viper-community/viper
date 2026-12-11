@@ -37,6 +37,8 @@ viper-release: sign VIper updates and the mod store index
   viper-release update-manifest --version V --zip ZIP --zip-url URL --out FILE [--expires-days N]
                                                 (or --base-url URL <package-dir>: one asset per file)
   viper-release add-test --groups RANGES --release TEST FILE
+  viper-release mark-bad FILE VERSION...   add known-bad launcher versions (they move to a newer good
+                                           release at start; update-manifest keeps them with --keep-bad-from)
                                                 add the release of manifest TEST to manifest FILE as a
                                                 test release for ab_group RANGES (hex, comma-separated:
                                                 0000-3fff,a7c0); then sign FILE
@@ -70,6 +72,7 @@ fn main() {
         "keygen" => keygen(rest),
         "update-manifest" => update_manifest(rest),
         "add-test" => add_test(rest),
+        "mark-bad" => mark_bad(rest),
         "store-index" => store_index(rest),
         "renew" => renew(rest),
         "sign" => rest.iter().for_each(|f| sign(Path::new(f))),
@@ -343,7 +346,7 @@ fn require_changelog_notes(version: &str, changelog_opt: Option<&str>) -> String
 fn update_manifest(args: &[String]) {
     let (opts, pos) = options(
         args,
-        &["version", "base-url", "zip", "zip-url", "out", "notes", "changelog", "expires-days"],
+        &["version", "base-url", "zip", "zip-url", "out", "notes", "changelog", "expires-days", "bad", "keep-bad-from"],
     );
     let version = need(&opts, "version");
     semver::Version::parse(version).unwrap_or_else(|e| fail(format!("--version {version}: {e}")));
@@ -417,10 +420,53 @@ fn update_manifest(args: &[String]) {
         platform: PLATFORM.into(),
         abi: viper_layout::ABI_VERSION,
         notes,
+        bad: bad_list(&opts),
         files: entries,
         tests: Vec::new(),
     };
+    if m.is_bad(&m.version) {
+        fail(format!("{} is in the known-bad list: it can't be released", m.version));
+    }
     write_toml(Path::new(need(&opts, "out")), &m);
+}
+
+/// The known-bad list for a new manifest: `--keep-bad-from FILE` (the live manifest it replaces,
+/// so regenerating never drops the list) plus `--bad V[,V...]`.
+fn bad_list(opts: &[(String, String)]) -> Vec<String> {
+    let mut bad: Vec<String> = opt(opts, "keep-bad-from").map(|f| read_manifest(f).bad).unwrap_or_default();
+    if let Some(list) = opt(opts, "bad") {
+        bad.extend(list.split(',').map(|v| v.trim().to_string()).filter(|v| !v.is_empty()));
+    }
+    normalize_bad(bad)
+}
+
+fn normalize_bad(mut bad: Vec<String>) -> Vec<String> {
+    for v in &bad {
+        semver::Version::parse(v).unwrap_or_else(|e| fail(format!("known-bad version {v}: {e}")));
+    }
+    bad.sort_by(|a, b| semver::Version::parse(a).unwrap().cmp(&semver::Version::parse(b).unwrap()));
+    bad.dedup();
+    bad
+}
+
+/// `mark-bad FILE VERSION...`: adds versions to a manifest's known-bad list (sign it afterwards).
+/// Copies running one of them move to the newest good release for their channel at start.
+fn mark_bad(args: &[String]) {
+    let [file, versions @ ..] = args else {
+        fail("give the manifest and the versions to mark as known-bad")
+    };
+    if versions.is_empty() {
+        fail("give at least one version to mark as known-bad");
+    }
+    let mut m = read_manifest(file);
+    let before = m.bad.len();
+    m.bad.extend(versions.iter().cloned());
+    m.bad = normalize_bad(std::mem::take(&mut m.bad));
+    if m.is_bad(&m.version) || m.tests.iter().any(|t| m.is_bad(&t.version)) {
+        fail("a release this manifest offers would be known-bad: publish a fixed one first");
+    }
+    write_toml(Path::new(file), &m);
+    println!("{file}: known-bad {:?} ({} added); sign it before uploading", m.bad, m.bad.len() - before);
 }
 
 fn read_manifest(f: &str) -> UpdateManifest {
