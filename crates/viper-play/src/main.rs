@@ -1274,11 +1274,17 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
     // unless the user disabled sharing or explicitly set an override in env / Custom Runtime Settings.
     if share_saves {
         if let Some(shared) = saves::shared_saves_dir() {
+            // Never pull saves out of another launcher's own folder (VODKA's, Leila's): those
+            // runtimes keep their own saves and settings there.
+            let mut other_launchers = saves::other_launcher_data_dirs(&saved_runtimes);
+            other_launchers.extend(vodka_plan.as_ref().and_then(|vp| vp.data_dir.clone()));
+            other_launchers.extend(leila_plan.as_ref().and_then(|lp| lp.data_dir.clone()));
             saves::maybe_auto_seed_shared_saves(
                 &shared,
                 &saved_runtimes,
                 Some(&game_dir),
                 &program_dir,
+                &other_launchers,
             );
             let _ = std::fs::create_dir_all(&shared);
             println!("saves          shared ({})", shared.display());
