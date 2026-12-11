@@ -160,6 +160,8 @@ struct Runtime {
     pad_host_at: u64,
     /// Whether some mod hosts the chord (a mod menu is running).
     pad_any_host: bool,
+    /// A mod with a menu lists no controller-menu level: the host relays the pad for it.
+    pad_relay: bool,
     /// Whether the host is relaying the pad to the bus (a menu is up).
     relaying: bool,
     /// Whether the host is blocking the game's controls for another mod's menu (until its keys and
@@ -602,6 +604,7 @@ fn init(register: fn(&mut Mod), name: &str, version: &str, home: Option<u32>) ->
         pad_host: false,
         pad_host_at: 0,
         pad_any_host: false,
+        pad_relay: false,
         relaying: false,
         carry_block: false,
         speech: crate::speech::Host::default(),
@@ -1014,6 +1017,7 @@ impl Runtime {
                 let was = (self.pad_host, self.pad_chord);
                 self.pad_host = host.as_deref() == Some(self.bus_name.as_str());
                 self.pad_any_host = host.is_some();
+                self.pad_relay = crate::pad_menu::relay_needed(&exports);
                 self.pad_chord = chord;
                 crate::pad_menu::set_active_chord(chord.0);
                 let named = viper_rt::pad::format_chord(chord.0);
@@ -1025,9 +1029,11 @@ impl Runtime {
             }
         }
         let sources = crate::pad_menu::Sources::read(table, now);
-        // While any menu is up, the host relays the pad to the bus for older mods' menus (they read
-        // the bus, not the game's own pad devices); a last empty reading when it stops.
-        if self.pad_host && bus::any_menu_blocking(now) {
+        // While any menu is up, the host relays the pad to the bus for the menus of mods without a
+        // controller-menu level (they may read the bus, not the game's own pad devices); a last
+        // empty reading when it stops. Never for the others: they read the devices themselves, and
+        // the relay lagging the device made every short press two menu inputs.
+        if self.pad_host && self.pad_relay && bus::any_menu_blocking(now) {
             bus::publish_raw_pad_buttons(crate::pad_menu::relay_buttons(&sources), now);
             self.relaying = true;
         } else if core::mem::take(&mut self.relaying) {

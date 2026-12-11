@@ -161,7 +161,9 @@ m.action("panic_button", Chord::new(Key::K).ctrl().shift(), |g| { ... });
   Mods built on different VIper versions share the chord: the newest one hosts it and the picker
   (it lists its level on the bus and moves its menu ahead of older mods', where they look for the
   host), lists older mods' menus (mods from before controller menus aren't listed), relays the pad
-  to their menus, and blocks the game's controls for them too. The host also lists its chord and
+  to the menus of mods too old to list a level (only while one runs: every newer mod reads the
+  game's pad devices itself and ignores the relay, which would otherwise count a short press twice),
+  and blocks the game's controls for them too. The host also lists its chord and
   hold on the bus, and every mod on this version or later uses the host's, so one `viper.toml`
   decides for all of them. Mods built before the chord could be set know only L3 + R3, and no
   setting changes them: alone (or hosting, when no newer mod has a menu) they still open on L3 + R3

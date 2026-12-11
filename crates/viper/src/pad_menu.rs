@@ -15,9 +15,10 @@
 //!   mod hosting they leave the chord to it, but a menu of theirs that is open closes on their own
 //!   L3 + R3 hold too. The host moves its menu entry to the
 //!   front of the bus, where older mods look for the host, so they leave the chord to it. While
-//!   any menu is up it relays the pad it reads to the bus, so an older mod's menu opened from the
-//!   picker can be driven by a pad only the newer mod sees. Mods from before controller menus
-//!   aren't listed.
+//!   any menu is up and a mod without a level has a menu, it relays the pad it reads to the bus, so
+//!   that mod's menu can be driven by a pad only the newer mod sees; mods that read the game's
+//!   devices themselves leave the bus out ([`with_bus`]). Mods from before controller menus aren't
+//!   listed.
 //! - **In a menu:** D-pad or left stick move, A / Cross selects, B / Circle goes back (closes on
 //!   the first page), LB / RB (L1 / R1) page.
 //!
@@ -79,7 +80,8 @@ fn keyboard_busy(table: &KeyTable) -> bool {
 /// One tick's readings of the player's pad, from every source the menus know.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Sources {
-    /// XInput pads, the raw buttons input mods publish on the bus, test injections.
+    /// XInput pads and test injections, plus the raw buttons other mods publish on the bus when
+    /// neither GameInput nor the game's devices read a pad here ([`with_bus`]).
     pub xinput_bus: PadState,
     /// GameInput's current gamepad reading (`None`: no GameInput or no reading).
     pub gameinput: Option<PadState>,
@@ -92,10 +94,13 @@ pub(crate) struct Sources {
 impl Sources {
     /// Reads every source now.
     pub(crate) fn read(table: &KeyTable, now: u64) -> Self {
+        let (xinput, bus) = pad::read_xinput_and_bus(now);
+        let gameinput = pad::read_gameinput().map(|g| g.to_pad_state());
+        let device = pad::read_game_devices();
         Sources {
-            xinput_bus: pad::read_game_pad(now),
-            gameinput: pad::read_gameinput().map(|g| g.to_pad_state()),
-            device: pad::read_game_devices(),
+            xinput_bus: with_bus(xinput, bus, gameinput.is_some() || device.is_some()),
+            gameinput,
+            device,
             keyboard_busy: keyboard_busy(table),
         }
     }
@@ -142,6 +147,19 @@ impl Sources {
         out.push_str(if self.keyboard_busy { ", keyboard busy" } else { ", keyboard idle" });
         out
     }
+}
+
+/// XInput with the bus's raw buttons, unless this mod reads the pad through GameInput or the game's
+/// devices itself (`sees_pad`). What is on the bus was read from that same pad by another mod (a
+/// menu host's relay, `viper_kbm`), a reading or more later: taking it too made one short press
+/// two menu inputs (the bus still showed it after the device let go, for up to
+/// [`bus::RAW_PAD_STALE_MS`], past [`DEBOUNCE_MS`]).
+pub(crate) fn with_bus(mut xinput: PadState, bus: u16, sees_pad: bool) -> PadState {
+    if bus != 0 && !sees_pad {
+        xinput.buttons |= bus;
+        xinput.connected = true;
+    }
+    xinput
 }
 
 /// The player's pad for the menus: every source combined ([`Sources::pad`]).
@@ -443,8 +461,11 @@ pub(crate) struct Entry {
 /// stays the game's focus mode) and one press is one menu input across every source; it takes the
 /// chord over from level-1 mods, which open on a tap. Level 3: the chord is configurable
 /// (`[viper] pad_menu_chord`) and listed on the bus ([`bus::PAD_CHORD_NAME`]); every level-3 mod
-/// uses the host's. Older mods list no level (0).
-pub(crate) const PAD_LEVEL: u32 = 3;
+/// uses the host's. Level 4: the host relays the pad only while a mod with no level (one that may
+/// not read the game's devices) has a menu ([`relay_needed`]), and a mod that reads GameInput or the
+/// devices itself ignores the bus's raw buttons ([`with_bus`]): the relay was the second press of
+/// every double input. Older mods list no level (0).
+pub(crate) const PAD_LEVEL: u32 = 4;
 
 /// What a mod lists as [`bus::PAD_CHORD_NAME`]: `"View + DPadDown;600"`.
 pub(crate) fn chord_listing(chord: u16, hold_ms: u64) -> String {
@@ -489,6 +510,18 @@ pub(crate) fn host_of(exports: &[bus::ExportInfo]) -> Option<String> {
     let menus = menus_of(exports);
     let best = menus.iter().map(|m| level(&m.module)).max()?;
     menus.into_iter().find(|m| level(&m.module) == best).map(|m| m.module)
+}
+
+/// Whether the host has to relay the pad to the bus: some running mod with a menu lists no
+/// controller-menu level (it may read only XInput and the bus, so a native DualSense under LARP
+/// reaches its menu only through the relay). Every listed level reads the game's devices itself and
+/// would read a relayed press a second time.
+pub(crate) fn relay_needed(exports: &[bus::ExportInfo]) -> bool {
+    menus_of(exports).iter().any(|m| {
+        !exports
+            .iter()
+            .any(|e| e.kind == bus::KIND_PAD_HOST && e.running && e.module == m.module && e.name == bus::PAD_HOST_NAME)
+    })
 }
 
 /// What the host puts on the bus as the raw pad while a menu is up: the pad as GameInput and the
@@ -853,6 +886,59 @@ mod tests {
             ex("viper_next", bus::KIND_PAD_HOST, bus::PAD_HOST_NAME, "2"),
         ];
         assert_eq!(host_of(&all).as_deref(), Some("viper_next"));
+    }
+
+    #[test]
+    fn the_relay_runs_only_for_mods_without_a_level() {
+        let mut all = vec![
+            ex("viper_a", bus::KIND_MENU, "menu", "A"),
+            ex("viper_a", bus::KIND_PAD_HOST, bus::PAD_HOST_NAME, "4"),
+            ex("viper_b", bus::KIND_MENU, "menu", "B"),
+            ex("viper_b", bus::KIND_PAD_HOST, bus::PAD_HOST_NAME, "2"),
+            ex("viper_tool", bus::KIND_EXPORT, "x", ""),
+        ];
+        assert!(!relay_needed(&all), "every menu reads the game's devices itself");
+        all.push(ex("viper_old", bus::KIND_MENU, "menu", "Old"));
+        assert!(relay_needed(&all), "a menu from before levels");
+        all.last_mut().unwrap().running = false;
+        assert!(!relay_needed(&all), "a stopped mod doesn't count");
+    }
+
+    #[test]
+    fn a_relayed_press_never_counts_twice() {
+        // The host relays D-pad down; on its next reading the device has let go, the bus still
+        // shows the press (fresh for 250 ms). One tap, one Down, also past the debounce.
+        let mut arb = Arbiter::default();
+        let mut presses = pad::PadPresses::new();
+        let mut gate = PressGate::default();
+        let mut n = 0;
+        let frames: [(u16, u16); 8] = [
+            (pad::BTN_DPAD_DOWN, pad::BTN_DPAD_DOWN),
+            (0, pad::BTN_DPAD_DOWN),
+            (0, pad::BTN_DPAD_DOWN),
+            (0, pad::BTN_DPAD_DOWN),
+            (0, pad::BTN_DPAD_DOWN),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+        ];
+        for (i, (dev, bus)) in frames.into_iter().enumerate() {
+            let now = 1000 + i as u64 * 45;
+            let s = Sources {
+                device: Some(btn(dev)),
+                xinput_bus: with_bus(PadState::default(), bus, true),
+                ..Default::default()
+            };
+            let p = arb.pick(&s, now);
+            let pads: Vec<Input> = presses.poll(&p, now).into_iter().filter_map(Input::from_pad).collect();
+            n += gate.filter(Vec::new(), pads, 0, pad_held(&p), now).len();
+        }
+        assert_eq!(n, 1);
+        // Without GameInput or a device the bus is the pad (an older game, an input mod).
+        assert_eq!(with_bus(PadState::default(), pad::BTN_A, false).buttons, pad::BTN_A);
+        assert!(with_bus(PadState::default(), pad::BTN_A, false).connected);
+        let x = PadState { buttons: pad::BTN_B, connected: true, ..Default::default() };
+        assert_eq!(with_bus(x, pad::BTN_A, true).buttons, pad::BTN_B, "XInput always counts");
     }
 
     #[test]

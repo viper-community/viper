@@ -278,7 +278,21 @@ fn stronger_axis(a: i16, b: i16) -> i16 {
 /// focused) and any fresh raw controller buttons published on the shared VIper bus (e.g. native
 /// DualSense HID pads via `viper_kbm`).
 pub fn read_game_pad(now_ms: u64) -> PadState {
+    let (mut out, bus_buttons) = read_xinput_and_bus(now_ms);
+    if bus_buttons != 0 {
+        out.connected = true;
+        out.buttons |= bus_buttons;
+    }
+    out
+}
+
+/// [`read_game_pad`] in two parts: XInput pads (with test injections) and the raw buttons fresh on
+/// the bus (0: none). The bus carries what another mod read from the same pad (a menu host's relay
+/// of the game's pad devices, `viper_kbm`), so a reader that sees those devices itself can leave it
+/// out instead of reading one press twice, a moment apart.
+pub fn read_xinput_and_bus(now_ms: u64) -> (PadState, u16) {
     let mut out = PadState::default();
+    let mut bus = 0u16;
     if crate::win32::focused_window().is_some() {
         for user_index in 0..4u32 {
             if let Some(st) = crate::win32::xinput_get_state(user_index) {
@@ -290,15 +304,10 @@ pub fn read_game_pad(now_ms: u64) -> PadState {
                 out.right_trigger = out.right_trigger.max(st.gamepad.right_trigger);
             }
         }
-        if let Some(bus_buttons) = crate::bus::recent_raw_pad_buttons(now_ms) {
-            if bus_buttons != 0 {
-                out.connected = true;
-                out.buttons |= bus_buttons;
-            }
-        }
+        bus = crate::bus::recent_raw_pad_buttons(now_ms).unwrap_or(0);
     }
     merge_injected(&mut out, now_ms);
-    out
+    (out, bus)
 }
 
 // --- GameInput -----------------------------------------------------------------------------------
