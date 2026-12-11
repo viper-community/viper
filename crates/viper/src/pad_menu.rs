@@ -1,8 +1,10 @@
 //! Mod menus with a controller, for every mod by default.
 //!
-//! - **Open:** hold both sticks in (L3 + R3). With one mod menu running it opens at once; with
+//! - **Open:** hold both sticks in (L3 + R3) for `[viper] pad_menu_hold_ms` (600 ms; a short
+//!   press stays the game's focus mode, untouched). With one mod menu running it opens; with
 //!   several, one mod shows a "VIper Mods" picker and the chosen mod opens its own menu. The same
-//!   chord closes an open menu. `[viper] pad_menu = false` turns the chord off.
+//!   hold closes an open menu, and the game's controls stay blocked until both sticks are let go.
+//!   `[viper] pad_menu = false` turns the chord off.
 //! - **Which mod:** mods built on different VIper revisions run side by side. Each lists its
 //!   controller-menu level on the bus ([`PAD_LEVEL`]; older mods list none), and the first mod with
 //!   the highest level hosts the chord and the picker ([`host_of`]). It moves its menu entry to the
@@ -17,7 +19,9 @@
 //! disabled and still see every press. The sources below all describe the same physical pad, so
 //! they are combined, never counted twice.
 //! GameInput and game-device presses are ignored while a key or mouse button is down, so a runtime
-//! that turns keys into pad buttons never steers a menu through them twice.
+//! that turns keys into pad buttons never steers a menu through them twice. Menu presses take one
+//! pad source at a time ([`Arbiter`]), and one physical press is one menu input across the keyboard
+//! and the pad ([`PressGate`], within [`DEBOUNCE_MS`]).
 //!
 //! Sources, any of which may be missing on a PC: XInput (Xbox pads), the bus (input mods),
 //! GameInput (the game's pad API, whatever the runtime puts behind it), and the game's own pad
@@ -33,9 +37,9 @@ use alloc::vec::Vec;
 
 use viper_rt::bus;
 use viper_rt::keys::KeyTable;
-use viper_rt::pad::{self, PadState};
+use viper_rt::pad::{self, PadButton, PadState};
 
-use crate::menu::{Event, Menu, MenuHandler, Page, Row};
+use crate::menu::{Event, Input, Menu, MenuHandler, Page, Row};
 use crate::{Game, Result};
 
 /// Both sticks in.
@@ -155,18 +159,224 @@ fn combine(a: PadState, b: PadState) -> PadState {
     }
 }
 
-/// Edge detection for the open/close chord.
+/// How long one physical press may take to show up on every source that reads it (a runtime's
+/// keyboard stand-in pad lags the key by a frame or so, GameInput and the game's devices by a
+/// reading). Within it, the same menu input counts once.
+pub(crate) const DEBOUNCE_MS: u64 = 120;
+
+/// The open/close chord: both sticks held in for `[viper] pad_menu_hold_ms`. A short L3 + R3 is
+/// the game's (focus mode), so nothing happens and nothing is blocked until the hold completes.
 #[derive(Default)]
 pub(crate) struct Chord {
-    down: bool,
+    /// When both sticks went in (`None`: not held).
+    since: Option<u64>,
+    /// The last reading with both sticks in.
+    last_held: u64,
+    /// This hold already opened or closed a menu.
+    fired: bool,
 }
 
 impl Chord {
-    /// `true` once when both sticks go in together.
-    pub(crate) fn pressed(&mut self, held: bool) -> bool {
-        let edge = held && !self.down;
-        self.down = held;
-        edge
+    /// `true` once per hold, when both sticks have been in for `hold_ms` (0: at once). A reading
+    /// without them shorter than [`DEBOUNCE_MS`] (a source dropping a frame) doesn't end the hold.
+    pub(crate) fn update(&mut self, held: bool, now: u64, hold_ms: u64) -> bool {
+        if held {
+            let since = *self.since.get_or_insert(now);
+            self.last_held = now;
+            if !self.fired && now.saturating_sub(since) >= hold_ms {
+                self.fired = true;
+                return true;
+            }
+        } else if self.since.is_some() && now.saturating_sub(self.last_held) >= DEBOUNCE_MS {
+            self.since = None;
+            self.fired = false;
+        }
+        false
+    }
+}
+
+/// One pad source of [`Sources`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Source {
+    Device,
+    GameInput,
+    XinputBus,
+}
+
+/// Whether a reading has any button in or the left stick past the navigation deadzone.
+fn active(p: &PadState) -> bool {
+    PadButton::ALL.iter().any(|&b| p.is_down(b))
+}
+
+/// Picks one pad source per reading for menu presses. The sources read the same pad at slightly
+/// different times, so combining them can show a short press as press, release, press (the
+/// device lets go a reading before GameInput or the bus does): one press, two menu inputs. The
+/// source that went active first owns the menu until it has been idle for [`DEBOUNCE_MS`];
+/// meanwhile the others are ignored. GameInput and device buttons still down when a key is let go
+/// (a runtime's keyboard stand-in pad lagging the key) count only once they are released.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Arbiter {
+    owner: Option<Source>,
+    idle_since: Option<u64>,
+    keyboard_was_busy: bool,
+    /// Stand-in buttons held over from a key, ignored until released.
+    stale: u16,
+}
+
+impl Arbiter {
+    /// Starts over with `s` (a menu opens): nothing owns the menu, and every stand-in button
+    /// already down counts as held over.
+    pub(crate) fn sync(&mut self, s: &Sources) {
+        *self = Arbiter { keyboard_was_busy: s.keyboard_busy, ..Default::default() };
+        self.stale = if s.keyboard_busy { 0 } else { standin_buttons(s) };
+    }
+
+    /// The pad the menu acts on this reading.
+    pub(crate) fn pick(&mut self, s: &Sources, now: u64) -> PadState {
+        let standin = standin_buttons(s);
+        self.stale = match (s.keyboard_busy, self.keyboard_was_busy) {
+            (true, _) => 0,
+            (false, true) => standin,
+            (false, false) => self.stale & standin,
+        };
+        self.keyboard_was_busy = s.keyboard_busy;
+        let stale = self.stale;
+        let read = |src: Source| -> Option<PadState> {
+            let p = match src {
+                Source::Device if !s.keyboard_busy => s.device,
+                Source::GameInput if !s.keyboard_busy => s.gameinput,
+                Source::XinputBus => Some(s.xinput_bus),
+                _ => None,
+            };
+            p.map(|mut p| {
+                if src != Source::XinputBus {
+                    p.buttons &= !stale;
+                }
+                p
+            })
+        };
+        let connected = s.xinput_bus.connected || s.gameinput.is_some_and(|p| p.connected) || s.device.is_some_and(|p| p.connected);
+        let idle = PadState { connected, ..Default::default() };
+        if let Some(o) = self.owner {
+            if let Some(p) = read(o).filter(active) {
+                self.idle_since = None;
+                return p;
+            }
+            let since = *self.idle_since.get_or_insert(now);
+            if now.saturating_sub(since) < DEBOUNCE_MS {
+                return idle;
+            }
+            self.owner = None;
+            self.idle_since = None;
+        }
+        for src in [Source::Device, Source::GameInput, Source::XinputBus] {
+            if let Some(p) = read(src).filter(active) {
+                self.owner = Some(src);
+                return p;
+            }
+        }
+        idle
+    }
+}
+
+/// What GameInput and the game's devices hold (where a keyboard stand-in pad shows up).
+fn standin_buttons(s: &Sources) -> u16 {
+    [s.gameinput, s.device].into_iter().flatten().fold(0, |b, p| b | p.buttons)
+}
+
+/// The menu inputs a key and a pad button can both mean, one bit each (a search character has
+/// no pad button). Backspace (erase, or back on an empty search) and B are the same: LARP turns
+/// Backspace into B.
+fn canon(i: Input) -> Option<u8> {
+    Some(match i {
+        Input::Up => 0,
+        Input::Down => 1,
+        Input::Left => 2,
+        Input::Right => 3,
+        Input::PageUp => 4,
+        Input::PageDown => 5,
+        Input::Select => 6,
+        Input::Back | Input::Erase => 7,
+        Input::Char(_) => return None,
+    })
+}
+
+/// The menu inputs (as [`canon`] bits) the keys held in `table` mean.
+pub(crate) fn keys_held(table: &KeyTable) -> u8 {
+    use viper_rt::keys::{Key, KeyState};
+    Key::ALL.iter().filter(|&&k| table.is_down(k)).filter_map(|&k| Input::from_key(k, false).and_then(canon)).fold(0, |m, c| m | 1 << c)
+}
+
+/// The menu inputs (as [`canon`] bits) the buttons held on `pad` mean.
+pub(crate) fn pad_held(pad: &PadState) -> u8 {
+    PadButton::ALL.iter().filter(|&&b| pad.is_down(b)).filter_map(|&b| Input::from_pad(b).and_then(canon)).fold(0, |m, c| m | 1 << c)
+}
+
+/// One menu input per physical press, whatever reads it: the keyboard, the pad, or a runtime that
+/// turns one into the other (LARP: Enter, Backspace and the arrows into A, B and the D-pad;
+/// Steam Input: pad buttons into keys). A press counts only if no source held that input in the
+/// previous reading and none let go of it within [`DEBOUNCE_MS`]; while it is held, only the
+/// source whose press counted repeats it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PressGate {
+    key_prev: u8,
+    pad_prev: u8,
+    /// Which source's press of each input counted (`true`: a key).
+    by_key: u8,
+    last_held: [Option<u64>; 8],
+}
+
+impl PressGate {
+    /// Starts over with the inputs held now (a menu opens): they don't count as presses.
+    pub(crate) fn sync(&mut self, key_held: u8, pad_held: u8, now: u64) {
+        *self = PressGate { key_prev: key_held, pad_prev: pad_held, by_key: key_held, ..Default::default() };
+        self.mark(key_held | pad_held, now);
+    }
+
+    fn mark(&mut self, held: u8, now: u64) {
+        for (c, t) in self.last_held.iter_mut().enumerate() {
+            if held & 1 << c != 0 {
+                *t = Some(now);
+            }
+        }
+    }
+
+    /// The presses that count among `keys` (from key presses) and `pads` (from pad presses), in
+    /// that order; `key_held` / `pad_held`: what each source holds now ([`keys_held`],
+    /// [`pad_held`]).
+    pub(crate) fn filter(&mut self, keys: Vec<Input>, pads: Vec<Input>, key_held: u8, pad_held: u8, now: u64) -> Vec<Input> {
+        let mut out = Vec::new();
+        let mut counted = 0u8;
+        for (from_key, input) in keys.into_iter().map(|i| (true, i)).chain(pads.into_iter().map(|i| (false, i))) {
+            let Some(c) = canon(input) else {
+                out.push(input);
+                continue;
+            };
+            let bit = 1u8 << c;
+            if counted & bit != 0 {
+                continue; // the same press from the other source this reading
+            }
+            let own_prev = if from_key { self.key_prev } else { self.pad_prev } & bit != 0;
+            let any_prev = (self.key_prev | self.pad_prev) & bit != 0;
+            let ok = if any_prev {
+                // Held through: a repeat from the source whose press counted, never a second
+                // source's edge.
+                own_prev && ((self.by_key & bit != 0) == from_key)
+            } else {
+                self.last_held[c as usize].is_none_or(|t| now.saturating_sub(t) >= DEBOUNCE_MS)
+            };
+            if ok {
+                if !any_prev {
+                    self.by_key = if from_key { self.by_key | bit } else { self.by_key & !bit };
+                }
+                counted |= bit;
+                out.push(input);
+            }
+        }
+        self.key_prev = key_held;
+        self.pad_prev = pad_held;
+        self.mark(key_held | pad_held, now);
+        out
     }
 }
 
@@ -180,8 +390,10 @@ pub(crate) struct Entry {
 
 /// This framework's controller-menu level, listed on the bus as [`bus::KIND_PAD_HOST`]. Level 1:
 /// reads the game's own pad devices (a native DualSense under LARP), takes the chord and the picker
-/// over from older mods, and relays the pad to their menus. Older mods list no level (0).
-pub(crate) const PAD_LEVEL: u32 = 1;
+/// over from older mods, and relays the pad to their menus. Level 2: the chord is a hold (a tap
+/// stays the game's focus mode) and one press is one menu input across every source; it takes the
+/// chord over from level-1 mods, which open on a tap. Older mods list no level (0).
+pub(crate) const PAD_LEVEL: u32 = 2;
 
 /// Every running mod menu on the bus (`exports`), in bus order.
 pub(crate) fn menus_of(exports: &[bus::ExportInfo]) -> Vec<Entry> {
@@ -304,13 +516,127 @@ mod tests {
     }
 
     #[test]
-    fn chord_fires_once_per_hold() {
+    fn chord_needs_a_hold_and_fires_once_per_hold() {
         let mut c = Chord::default();
-        assert!(!c.pressed(false));
-        assert!(c.pressed(true));
-        assert!(!c.pressed(true), "held: once");
-        assert!(!c.pressed(false));
-        assert!(c.pressed(true), "pressed again");
+        // A tap (focus mode): never fires.
+        for t in [0u64, 90, 180, 270] {
+            assert!(!c.update(true, t, 600));
+        }
+        assert!(!c.update(false, 360, 600));
+        assert!(!c.update(false, 450, 600), "released for over the debounce: the hold ends");
+        // A hold fires once, at 600 ms.
+        assert!(!c.update(true, 1000, 600));
+        assert!(!c.update(true, 1590, 600));
+        assert!(c.update(true, 1600, 600));
+        assert!(!c.update(true, 3000, 600), "held: once");
+        // One dropped reading doesn't end the hold (nor re-arm it).
+        assert!(!c.update(false, 3090, 600));
+        assert!(!c.update(true, 3180, 600));
+        assert!(!c.update(false, 3270, 600));
+        assert!(!c.update(false, 3400, 600));
+        // A new hold that restarts after a short gap must still last the full time.
+        assert!(!c.update(true, 4000, 600));
+        assert!(c.update(true, 4600, 600));
+        // 0: at once, like before holds.
+        let mut c = Chord::default();
+        assert!(c.update(true, 10, 0));
+        assert!(!c.update(true, 20, 0));
+    }
+
+    fn btn(b: u16) -> PadState {
+        PadState { buttons: b, connected: true, ..Default::default() }
+    }
+
+    #[test]
+    fn a_press_read_late_by_another_source_counts_once() {
+        // Device sees A for one reading; GameInput shows it a reading later.
+        let mut arb = Arbiter::default();
+        let mut presses = pad::PadPresses::new();
+        let mut gate = PressGate::default();
+        let mut n = 0;
+        let readings = [(btn(pad::BTN_A), btn(0)), (btn(0), btn(pad::BTN_A)), (btn(0), btn(0)), (btn(0), btn(0)), (btn(0), btn(0))];
+        for (i, (dev, gi)) in readings.into_iter().enumerate() {
+            let now = 1000 + i as u64 * 90;
+            let s = Sources { device: Some(dev), gameinput: Some(gi), ..Default::default() };
+            let p = arb.pick(&s, now);
+            let pads: Vec<Input> = presses.poll(&p, now).into_iter().filter_map(Input::from_pad).collect();
+            n += gate.filter(Vec::new(), pads, 0, pad_held(&p), now).len();
+        }
+        assert_eq!(n, 1);
+        // Once idle past the debounce, any source can press again.
+        let s = Sources { gameinput: Some(btn(pad::BTN_A)), device: Some(btn(0)), ..Default::default() };
+        let p = arb.pick(&s, 2000);
+        assert_eq!(p.buttons, pad::BTN_A);
+    }
+
+    #[test]
+    fn one_source_per_reading() {
+        let mut arb = Arbiter::default();
+        let s = Sources { device: Some(btn(pad::BTN_B)), gameinput: Some(btn(pad::BTN_A)), xinput_bus: btn(pad::BTN_DPAD_UP), ..Default::default() };
+        assert_eq!(arb.pick(&s, 0).buttons, pad::BTN_B, "the game's device first");
+        // The device stays the owner while it is active, whatever the others do.
+        let s = Sources { device: Some(btn(pad::BTN_B)), gameinput: Some(btn(0)), xinput_bus: btn(pad::BTN_A), ..Default::default() };
+        assert_eq!(arb.pick(&s, 90).buttons, pad::BTN_B);
+        // Headless / XInput only.
+        let mut arb = Arbiter::default();
+        let s = Sources { xinput_bus: btn(pad::BTN_A), ..Default::default() };
+        assert_eq!(arb.pick(&s, 0).buttons, pad::BTN_A);
+    }
+
+    #[test]
+    fn a_stand_in_pad_lagging_the_key_counts_once() {
+        // LARP: Backspace down (the stand-in pad shows B), Backspace up while the device still
+        // shows B for two more readings.
+        let mut arb = Arbiter::default();
+        let mut presses = pad::PadPresses::new();
+        let mut keys = viper_rt::keys::KeyPresses::new();
+        let mut gate = PressGate::default();
+        let mut got = Vec::new();
+        let frames: [(&[u8], u16); 6] = [(&[0x08], pad::BTN_B), (&[0x08], pad::BTN_B), (&[], pad::BTN_B), (&[], pad::BTN_B), (&[], 0), (&[], 0)];
+        for (i, (vks, dev)) in frames.into_iter().enumerate() {
+            let now = 500 + i as u64 * 90;
+            let t = table(vks);
+            let s = Sources { device: Some(btn(dev)), keyboard_busy: !vks.is_empty(), ..Default::default() };
+            let p = arb.pick(&s, now);
+            let k: Vec<Input> = keys.poll(&t, now).into_iter().filter_map(|k| Input::from_key(k, false)).collect();
+            let pd: Vec<Input> = presses.poll(&p, now).into_iter().filter_map(Input::from_pad).collect();
+            got.extend(gate.filter(k, pd, keys_held(&t), pad_held(&p), now));
+        }
+        assert_eq!(got, vec![Input::Erase], "Backspace once, its B never");
+    }
+
+    #[test]
+    fn the_gate_counts_one_press_per_physical_edge() {
+        let up = 1u8 << 0;
+        let a = 1u8 << 6;
+        let mut g = PressGate::default();
+        // Key and pad edge in the same reading (a remapper): once.
+        assert_eq!(g.filter(vec![Input::Select], vec![Input::Select], a, a, 0), vec![Input::Select]);
+        // Pad edge while the key is still held (stand-in pad appearing late): dropped.
+        assert!(g.filter(Vec::new(), vec![Input::Select], a, a, 90).is_empty());
+        // Released, then pressed again within the debounce: one press (a bounce).
+        assert!(g.filter(Vec::new(), Vec::new(), 0, 0, 180).is_empty());
+        assert!(g.filter(Vec::new(), vec![Input::Select], 0, a, 200).is_empty());
+        // Released long enough: a new press.
+        assert!(g.filter(Vec::new(), Vec::new(), 0, 0, 340).is_empty());
+        assert_eq!(g.filter(vec![], vec![Input::Select], 0, a, 480), vec![Input::Select]);
+        // Held D-pad: the pad's own repeats count; a key edge for the same input doesn't.
+        assert_eq!(g.filter(vec![], vec![Input::Up], 0, up | a, 1000), vec![Input::Up]);
+        assert_eq!(g.filter(vec![], vec![Input::Up], 0, up, 1350), vec![Input::Up], "repeat");
+        assert!(g.filter(vec![Input::Up], vec![], up, up, 1440).is_empty());
+        // Typing is never held back.
+        assert_eq!(g.filter(vec![Input::Char('a'), Input::Char('a')], vec![], 0, 0, 2000), vec![Input::Char('a'), Input::Char('a')]);
+        // Backspace and B are one input.
+        let back = 1u8 << 7;
+        assert_eq!(g.filter(vec![Input::Erase], vec![Input::Back], back, back, 3000), vec![Input::Erase]);
+    }
+
+    #[test]
+    fn opening_with_a_button_held_doesnt_press_it() {
+        let a = 1u8 << 6;
+        let mut g = PressGate::default();
+        g.sync(0, a, 0);
+        assert!(g.filter(vec![Input::Select], vec![], a, a, 90).is_empty());
     }
 
     fn table(vks: &[u8]) -> KeyTable {

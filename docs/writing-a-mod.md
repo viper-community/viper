@@ -137,8 +137,13 @@ m.action("panic_button", Chord::new(Key::K).ctrl().shift(), |g| { ... });
   modifier's first press still reaches the game before the chord exists, so prefer plain keys
   that Keyboard & Mouse doesn't bind.
 * **Every menu works with a controller, with no code in the mod.** Holding both sticks in
-  (L3 + R3) opens the menus: one mod menu opens at once; with several, a "VIper Mods" list shows
-  them and the chosen mod opens its own. The same chord closes an open menu. In a menu the D-pad or
+  (L3 + R3) for 600 ms (`viper.pad_menu_hold_ms`) opens the menus; a short L3 + R3 stays the
+  game's (focus mode) and nothing is blocked while the hold is pending. One mod menu opens at once;
+  with several, a "VIper Mods" list shows them and the chosen mod opens its own. The same hold
+  closes an open menu, and the game's controls stay blocked until both sticks are let go. One
+  physical press is one menu input: menu presses take one pad source at a time, and the same input
+  from the keyboard and the pad (a runtime turning keys into pad buttons, LARP's Enter / Backspace /
+  arrows, or the other way round) within 120 ms counts once. In a menu the D-pad or
   left stick moves, A / Cross selects, B / Circle goes back (and closes on the first page), and
   LB / RB (L1 / R1) page. The pad is read below the game's controls (the game's own pad devices,
   GameInput, XInput and the bus), so it works with any runtime's pad, a native DualSense under LARP
@@ -710,6 +715,7 @@ log_file = true          # viper.log next to the game
 model_wait_ms = 5000
 enabled = true           # false: run no actions
 pad_menu = true          # false: L3 + R3 doesn't open the mod menus
+pad_menu_hold_ms = 600   # how long L3 + R3 must be held (0: at once; a tap is the game's focus mode)
 
 [speech]                 # NPC speech text from every mod (see "NPC speech" above)
 mode = "auto"            # auto, bubble or subtitle; also enabled, size, secs, distance, ambient

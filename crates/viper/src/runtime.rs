@@ -145,8 +145,11 @@ struct Runtime {
     images: ImageRuntime,
     /// The mod's name on the bus (the controller menu picker lists it).
     bus_name: String,
-    /// The controller open/close chord (L3 + R3).
+    /// The controller open/close chord (L3 + R3 held).
     chord: crate::pad_menu::Chord,
+    /// After the chord fired: block the game's controls until this time, pushed on while either
+    /// stick is still in (0: not blocking).
+    chord_block_until: u64,
     /// The "VIper Mods" picker's place in [`Runtime::menus`], once made.
     picker: Option<usize>,
     /// Whether this mod hosts the chord and the picker ([`crate::pad_menu::host_of`]), and when
@@ -570,6 +573,7 @@ fn init(register: fn(&mut Mod), name: &str, version: &str, home: Option<u32>) ->
         images: ImageRuntime::default(),
         bus_name: name.into(),
         chord: Default::default(),
+        chord_block_until: 0,
         picker: None,
         pad_host: false,
         pad_host_at: 0,
@@ -645,19 +649,23 @@ impl Runtime {
                 // prompt is active, don't let a plain printable letter/digit menu key (like `M`)
                 // close the menu so the player can still type that letter into the search box.
                 let shift = table.is_down(Key::Shift);
-                mr.queued.extend(
-                    mr.presses
-                        .poll(&table, now)
-                        .into_iter()
-                        .filter_map(|k| Input::from_key(k, shift)),
+                let key_inputs: Vec<Input> =
+                    mr.presses.poll(&table, now).into_iter().filter_map(|k| Input::from_key(k, shift)).collect();
+                let sources = crate::pad_menu::Sources::read(&table, now);
+                let pad_state = mr.arbiter.pick(&sources, now);
+                let pad_inputs: Vec<Input> = mr.pad_presses.poll(&pad_state, now).into_iter().filter_map(Input::from_pad).collect();
+                let seen = key_inputs.len() + pad_inputs.len();
+                let counted = mr.gate.filter(
+                    key_inputs,
+                    pad_inputs,
+                    crate::pad_menu::keys_held(&table),
+                    crate::pad_menu::pad_held(&pad_state),
+                    now,
                 );
-                let pad_state = crate::pad_menu::menu_pad(&table, now);
-                mr.queued.extend(
-                    mr.pad_presses
-                        .poll(&pad_state, now)
-                        .into_iter()
-                        .filter_map(Input::from_pad),
-                );
+                if counted.len() < seen {
+                    crate::log!("menu: {} press(es) read twice counted once", seen - counted.len());
+                }
+                mr.queued.extend(counted);
                 let typing_text = mr.prompt.is_some() || mr.menu.view().is_some_and(|v| v.search.is_some());
                 let allow_menu_toggle = if !typing_text {
                     true
@@ -945,10 +953,9 @@ impl Runtime {
             Ok(page) => {
                 mr.menu.open(page);
                 let table = keys::read_game_keyboard();
-                mr.presses.sync(&table);
                 let sources = crate::pad_menu::Sources::read(&table, now);
                 crate::log!("menu opened; {}", sources.describe(viper_rt::pad::gameinput_status()));
-                mr.pad_presses.sync(&sources.pad());
+                mr.sync_input(&table, &sources, now);
                 mr.queued.clear();
                 mr.block_until = now.saturating_add(MENU_CLOSE_BLOCK_GRACE_MS);
                 if !self.state.borrow().menu_allow_game_input {
@@ -992,9 +999,29 @@ impl Runtime {
             bus::publish_raw_pad_buttons(0, now);
         }
         let chord = crate::pad_menu::CHORD;
-        let held = sources.pad().buttons & chord == chord;
-        if !self.chord.pressed(held) {
+        let sticks = sources.pad().buttons & chord;
+        // After the hold opened or closed a menu, the game's controls stay blocked until both
+        // sticks are out (focus mode / look behind would toggle on their release otherwise).
+        if self.chord_block_until != 0 {
+            if sticks != 0 {
+                self.chord_block_until = now.saturating_add(MENU_CLOSE_BLOCK_GRACE_MS);
+            }
+            if now < self.chord_block_until {
+                if !self.state.borrow().menu_allow_game_input {
+                    block_menu_game_controls();
+                }
+            } else {
+                self.chord_block_until = 0;
+            }
+        }
+        // A hold, not a press: a short L3 + R3 is the game's, and nothing is blocked meanwhile.
+        if !self.chord.update(sticks == chord, now, self.settings.pad_menu_hold_ms) {
             return;
+        }
+        crate::log!("pad menu: L3 + R3 held {} ms", self.settings.pad_menu_hold_ms);
+        if !self.state.borrow().menu_allow_game_input {
+            self.chord_block_until = now.saturating_add(MENU_CLOSE_BLOCK_GRACE_MS);
+            block_menu_game_controls();
         }
         if let Some(k) = self.menus.iter().position(|mr| mr.menu.is_open()) {
             if self.menus[k].prompt.is_none() {
@@ -1056,8 +1083,7 @@ impl Runtime {
         let (p, page) = crate::prompt::Prompt::open(req);
         mr.menu.open(page);
         let table = keys::read_game_keyboard();
-        mr.presses.sync(&table);
-        mr.pad_presses.sync(&crate::pad_menu::menu_pad(&table, now));
+        mr.sync_input(&table, &crate::pad_menu::Sources::read(&table, now), now);
         mr.queued.clear();
         mr.prompt = Some(p);
         self.state.borrow_mut().prompt_open = true;
@@ -1081,6 +1107,9 @@ impl Runtime {
         }
         if menu.is_open() {
             for input in core::mem::take(queued) {
+                if !matches!(input, Input::Char(_)) {
+                    crate::log!("menu: {input:?}");
+                }
                 match (menu.input(input), prompt.as_mut()) {
                     (Some(event), Some(p)) => {
                         if let Some(a) = p.event(menu, event) {
@@ -1118,6 +1147,7 @@ impl Runtime {
             handler.tick(&Game::new(&self.state, now), menu);
         }
         if core::mem::replace(&mut mr.was_open, open) && !open {
+            crate::log!("menu: closed");
             handler.closed(&Game::new(&self.state, now));
         }
         if menu.is_open() {
@@ -1217,6 +1247,10 @@ struct MenuRuntime {
     menu: Menu,
     presses: KeyPresses,
     pad_presses: PadPresses,
+    /// One pad source at a time, and one menu input per physical press across the keyboard and
+    /// the pad ([`crate::pad_menu::Arbiter`], [`crate::pad_menu::PressGate`]).
+    arbiter: crate::pad_menu::Arbiter,
+    gate: crate::pad_menu::PressGate,
     /// Menu inputs seen while open (keyboard + controller), applied on the home thread.
     queued: Vec<Input>,
     movie: Option<ui::Movie>,
@@ -1255,6 +1289,8 @@ impl MenuRuntime {
             menu: Menu::new(),
             presses: KeyPresses::new(),
             pad_presses: PadPresses::new(),
+            arbiter: Default::default(),
+            gate: Default::default(),
             queued: Vec::new(),
             movie: None,
             prompt: None,
@@ -1267,6 +1303,16 @@ impl MenuRuntime {
     }
 
     /// Brings the movie up to date with the menu.
+    /// Starts input over as the menu opens: what is held now (the key or buttons that opened
+    /// it) doesn't count as a press in the menu.
+    fn sync_input(&mut self, table: &keys::KeyTable, sources: &crate::pad_menu::Sources, now: u64) {
+        self.presses.sync(table);
+        self.arbiter.sync(sources);
+        let pad = self.arbiter.pick(sources, now);
+        self.pad_presses.sync(&sources.pad());
+        self.gate.sync(crate::pad_menu::keys_held(table), crate::pad_menu::pad_held(&pad) | crate::pad_menu::pad_held(&sources.pad()), now);
+    }
+
     fn render(&mut self) {
         let view = self.menu.view();
         if view == self.shown || self.failed {

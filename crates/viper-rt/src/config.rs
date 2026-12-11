@@ -360,6 +360,9 @@ pub struct Settings {
     pub profile_actions: bool,
     /// Holding both sticks in (L3 + R3) opens the mod menus with a controller.
     pub pad_menu: bool,
+    /// How long both sticks must stay in before the chord opens or closes a menu (ms; 0 = at once).
+    /// A short L3 + R3 press stays the game's (focus mode).
+    pub pad_menu_hold_ms: u64,
 }
 
 impl Default for Settings {
@@ -372,6 +375,7 @@ impl Default for Settings {
             profile_ms: 0,
             profile_actions: false,
             pad_menu: true,
+            pad_menu_hold_ms: 600,
         }
     }
 }
@@ -390,6 +394,7 @@ impl Settings {
                 "profile_ms" => parse_u64(v).map(|ms| s.profile_ms = ms).is_some(),
                 "profile_actions" => parse_bool(v).map(|b| s.profile_actions = b).is_some(),
                 "pad_menu" => parse_bool(v).map(|b| s.pad_menu = b).is_some(),
+                "pad_menu_hold_ms" => parse_u64(v).filter(|&ms| ms <= 5000).map(|ms| s.pad_menu_hold_ms = ms).is_some(),
                 // Read by the launcher (viper.exe), not in the game: another VIctory build to run with.
                 "runtime" => true,
                 _ => {
@@ -591,8 +596,14 @@ mod tests {
                 profile_ms: 0,
                 profile_actions: false,
                 pad_menu: true,
+                pad_menu_hold_ms: 600,
             }
         );
+        let (c, _) = Config::parse("[viper]\npad_menu_hold_ms = 900\n");
+        assert_eq!(Settings::from_config(&c).0.pad_menu_hold_ms, 900);
+        let (c, _) = Config::parse("[viper]\npad_menu_hold_ms = 60000\n");
+        let (s2, bad2) = Settings::from_config(&c);
+        assert_eq!((s2.pad_menu_hold_ms, bad2.len()), (600, 1), "over 5 s is refused");
         assert_eq!(bad.len(), 2, "{bad:?}");
         let (c, _) = Config::parse("model_wait_ms = 999999");
         let (s, bad) = Settings::from_config(&c);
