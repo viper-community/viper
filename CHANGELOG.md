@@ -12,6 +12,13 @@ it are the full details, shown under "Full changelog".
 - **Controller menu chord**: `pad_menu_chord` under `[viper]` in `viper.toml` sets the buttons held to open and close the mod menus: two or more of A, B, X, Y, LB, RB, L3, R3, View, Menu and the D-pad (`"View+DPadDown"` by default, `"L3+R3"` for the old chord, `"LB+RB+DPadUp"`, `"View+Menu"`, ...; PlayStation names work too). Once all of them are down the game's controls are blocked until they are let go, so the held buttons do nothing in the game; with L3 + R3 a short press still reaches the game (focus mode). Held together, chord buttons never move the cursor in a menu.
 - Every mod built on this version uses the chord of the mod hosting the menus, so one `viper.toml` decides for all of them. Mods built on older versions open only on L3 + R3 and need a rebuild to follow the setting.
 
+## v0.2.26-beta.3 - 2026-12-11
+> The launcher speaks 29 languages: pick one in Settings (Auto follows Windows), and VIper's own in-game text and every translated mod's menus follow it. A Game language picker runs the game itself in any of its 13 languages, Japanese included.
+
+- **Launcher in 29 languages**: Settings → Language (Auto uses the Windows display language). Every page, dialog, toast and the launcher's own messages are translated, with fonts for Japanese, Korean, Chinese, Thai, Hindi, Arabic and Hebrew.
+- **One language for VIper and mods**: the choice is written to `language` under `[viper]`, so VIper's in-game text, the Default Mod, Waypoint and every mod that ships translations use it too.
+- **Game language picker**: runs the game itself (text, subtitles, fonts) in any of its 13 languages, Japanese included (`game_language` under `[viper]`).
+
 ## v0.2.26-beta.2 - 2026-12-11
 > Shared saves never put an older save over a newer one again. When viper-mods.com is blocked, the launcher uses its mirrors, Leila builds start like their own launcher starts them, and you can roll a mod back or get its beta versions. The mod details window scrolls, and mod tiles show clear status pills.
 
