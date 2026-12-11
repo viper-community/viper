@@ -43,6 +43,166 @@ const UI_URL: &str = "viper://localhost/";
 #[allow(dead_code)]
 const NAVIGATE_TO_STRING_LIMIT: usize = 2 * 1024 * 1024;
 
+/// The launcher page reported its first render (the React app's `ready` message after mounting).
+static UI_READY: AtomicBool = AtomicBool::new(false);
+/// When the window started loading the page, and the last page-load event (for the reason a page
+/// didn't render).
+static UI_LOAD: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+/// Whether the window shows the WebView (false: the plain Win32 controls).
+static HAS_WEBVIEW: AtomicBool = AtomicBool::new(false);
+/// How long the page may take to report its first render before the window switches to the plain
+/// Win32 controls (a blank window can't be used, or updated).
+pub const UI_READY_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn note_page_load(event: String) {
+    if let Ok(mut l) = UI_LOAD.lock() {
+        let start = l.as_ref().map_or_else(Instant::now, |(t, _)| *t);
+        *l = Some((start, event));
+    }
+}
+
+/// Why the page hasn't reported that it rendered.
+fn page_not_rendered_reason() -> String {
+    match UI_LOAD.lock().ok().and_then(|l| l.clone()) {
+        None => "the page never started loading".into(),
+        Some((t, last)) => format!("no ready message {} ms after loading began (last page event: {last})", t.elapsed().as_millis()),
+    }
+}
+
+/// The WebView2 runtime's version, for the log.
+fn webview2_version() -> String {
+    wry::webview_version().unwrap_or_else(|e| format!("unknown ({e})"))
+}
+
+/// The launcher page in a WebView2 child of `parent`, loaded the one way it is ever loaded
+/// ([`UI_URL`] through the `viper` protocol), so `--self-test-ui` checks exactly what players get.
+fn build_launcher_webview(
+    parent: HWND,
+    w: i32,
+    h: i32,
+    context: Option<&mut wry::WebContext>,
+    ipc: impl Fn(String) + 'static,
+) -> Result<WebView, String> {
+    let builder = match context {
+        Some(c) => WebViewBuilder::with_web_context(c),
+        None => WebViewBuilder::new(),
+    };
+    note_page_load("WebView2 starting".into());
+    builder
+        // The page comes from a custom protocol (viper://localhost/ -> http://viper.localhost/ on
+        // Windows), not inline: that goes through WebView2's NavigateToString, which refuses more
+        // than 2 MB and leaves a blank window (0.2.26-beta.3's 2.2 MB bundle).
+        .with_custom_protocol("viper".into(), |_id, _req| ui_page_response())
+        .with_url(UI_URL)
+        .with_background_color((10, 12, 19, 255))
+        .with_devtools(false)
+        .with_bounds(WryRect {
+            position: PhysicalPosition::new(0, 0).into(),
+            size: PhysicalSize::new(w as u32, h as u32).into(),
+        })
+        .with_on_page_load_handler(|event, url| {
+            let what = match event {
+                wry::PageLoadEvent::Started => "started",
+                wry::PageLoadEvent::Finished => "finished",
+            };
+            note_page_load(format!("load {what}: {url}"));
+        })
+        .with_ipc_handler(move |req| ipc(req.into_body()))
+        .build_as_child(&ParentHwnd(parent))
+        .map_err(|e| format!("WebView2 could not start: {e}"))
+}
+
+/// Whether an IPC body is the page's `ready` message (sent once after its first render).
+fn is_ready_message(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .is_some_and(|v| v.get("type").and_then(|t| t.as_str()) == Some("ready"))
+}
+
+/// `viper.exe --self-test-ui`: opens the real launcher page in a WebView2 window off-screen, the way
+/// the launcher does, and waits for the page's ready message. Ok with a line to print, or why the
+/// page didn't render. Uses its own WebView2 profile in a temporary folder and never touches the
+/// player's game or settings (the page's other messages are ignored).
+pub fn self_test_ui(timeout: Duration) -> Result<String, String> {
+    init_com_sta();
+    let data = std::env::temp_dir().join(format!("viper-self-test-ui-{}", std::process::id()));
+    let mut context = wry::WebContext::new(Some(data.clone()));
+    let result = (|| -> Result<String, String> {
+        // SAFETY: a plain hidden-from-view window owned by this thread.
+        let hwnd = unsafe {
+            let instance = GetModuleHandleW(null());
+            let class = wide("VIperSelfTestUi");
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                style: 0,
+                lpfnWndProc: Some(DefWindowProcW),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: instance,
+                hIcon: null_mut(),
+                hCursor: null_mut(),
+                hbrBackground: null_mut(),
+                lpszMenuName: null(),
+                lpszClassName: class.as_ptr(),
+                hIconSm: null_mut(),
+            };
+            RegisterClassExW(&wc);
+            let title = wide("VIper self-test");
+            // Off-screen and never activated, but shown, so WebView2 composes and runs the page.
+            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class.as_ptr(), title.as_ptr(), WS_POPUP, -32000, -32000, 1060, 700, null_mut(), null_mut(), instance, null());
+            if hwnd.is_null() {
+                return Err("could not create the test window".into());
+            }
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            hwnd
+        };
+        let ready = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = ready.clone();
+        let started = Instant::now();
+        let webview = build_launcher_webview(hwnd, 1060, 700, Some(&mut context), move |body| {
+            if is_ready_message(&body) {
+                seen.set(true);
+            }
+        });
+        let webview = match webview {
+            Ok(w) => w,
+            Err(e) => {
+                unsafe { DestroyWindow(hwnd) };
+                return Err(format!("{e} (WebView2 runtime {})", webview2_version()));
+            }
+        };
+        // Pump messages until the page says it rendered, or the time is up.
+        while !ready.get() && started.elapsed() < timeout {
+            unsafe {
+                let mut msg: MSG = std::mem::zeroed();
+                while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let rendered = ready.get();
+        let reason = page_not_rendered_reason();
+        drop(webview);
+        unsafe { DestroyWindow(hwnd) };
+        if rendered {
+            Ok(format!(
+                "viper self-test-ui ok {} (page rendered in {} ms, {} byte page, WebView2 {})",
+                env!("CARGO_PKG_VERSION"),
+                started.elapsed().as_millis(),
+                UI_HTML.len(),
+                webview2_version()
+            ))
+        } else {
+            Err(format!("the launcher page did not render within {} s: {reason} (WebView2 {})", timeout.as_secs(), webview2_version()))
+        }
+    })();
+    drop(context);
+    let _ = std::fs::remove_dir_all(&data);
+    result
+}
+
 /// The launcher page, served for every request on the `viper` protocol (the bundle is a single file).
 fn ui_page_response() -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
     wry::http::Response::builder()
@@ -83,6 +243,8 @@ impl State {
 }
 
 enum Msg {
+    /// A short notice for the player (a toast; the status line in the plain window).
+    Notice(String),
     Step(usize),
     Skip(usize),
     Status(String),
@@ -187,6 +349,8 @@ pub enum Choice {
 /// Posted to the window with a boxed [`Msg`] in `lParam`.
 const WM_VIPER: u32 = WM_APP + 1;
 const TIMER_GAME_WINDOW: usize = 1;
+/// The launcher page's first-render deadline ([`UI_READY_TIMEOUT`]).
+const TIMER_UI_READY: usize = 2;
 const ID_CLOSE: usize = 100;
 const ID_LOG: usize = 101;
 const ID_PLAY: usize = 102;
@@ -195,6 +359,8 @@ const ID_MODS_FOLDER: usize = 104;
 const ID_CREDIT: usize = 105;
 const ID_SWITCH: usize = 106;
 const ID_BETA: usize = 107;
+/// "Update to vX" in the plain window: installs the offered launcher update (click-to-apply).
+const ID_UPDATE: usize = 108;
 /// Allowed external links opened from the launcher.
 const AX_URL: &str = "https://github.com/LooperSalty/AnyXboxX";
 const VICTORY_NVIDIA_URL: &str = "https://github.com/trustno1-coder/VIctory-NVIDIA";
@@ -666,6 +832,8 @@ struct Win32Fallback {
     switch: HWND,
     /// "Runtime: ..." under the buttons: the runtime this launcher starts.
     credit: HWND,
+    /// "Update to vX" (click-to-apply), shown while a newer launcher is offered.
+    update: HWND,
 }
 
 struct Shared {
@@ -2056,6 +2224,11 @@ impl Progress {
         self.post(Msg::Switch(offer));
     }
 
+    /// Shows a short notice to the player.
+    pub fn notice(&self, text: &str) {
+        self.post(Msg::Notice(text.to_string()));
+    }
+
     /// Shows an available update in the launcher UI ("Update & Play" + smaller "Play").
     pub fn set_update_available(&self, offer: Option<Offer>) {
         self.post(Msg::UpdateAvailable(offer));
@@ -2231,33 +2404,24 @@ fn window_thread(title: &str, steps: Vec<(String, State)>, log: PathBuf, ready: 
 
         // Try hosting the React UI in WebView2; fall back to plain Win32 controls if unavailable.
         let hwnd_raw = hwnd as isize;
-        // The page comes from a custom protocol (viper://localhost/ -> http://viper.localhost/ on
-        // Windows), not from with_html: that goes through WebView2's NavigateToString, which refuses
-        // more than 2 MB and leaves a blank window (0.2.26-beta.3's 2.2 MB bundle).
-        let webview = WebViewBuilder::new()
-            .with_custom_protocol("viper".into(), |_id, _req| ui_page_response())
-            .with_url(UI_URL)
-            .with_background_color((10, 12, 19, 255))
-            .with_devtools(false)
-            .with_bounds(WryRect {
-                position: PhysicalPosition::new(0, 0).into(),
-                size: PhysicalSize::new(w as u32, h_client as u32).into(),
-            })
-            .with_ipc_handler(move |req| {
-                post_msg(hwnd_raw as HWND, Msg::Ipc(req.into_body()));
-            })
-            .build_as_child(&ParentHwnd(hwnd))
-            .ok();
-
-        let fallback = if let Some(wv) = webview {
-            WEBVIEW.with(|slot| *slot.borrow_mut() = Some(wv));
-            None
-        } else {
-            // Classic Win32 fallback when WebView2 runtime isn't installed.
-            Some(build_win32_fallback(hwnd, instance, steps.len() as i32, px))
+        UI_READY.store(false, Ordering::Relaxed);
+        let webview = build_launcher_webview(hwnd, w, h_client, None, move |body| {
+            post_msg(hwnd_raw as HWND, Msg::Ipc(body));
+        });
+        let fallback = match webview {
+            Ok(wv) => {
+                WEBVIEW.with(|slot| *slot.borrow_mut() = Some(wv));
+                // The page must say it rendered, or the window switches to the plain controls.
+                SetTimer(hwnd, TIMER_UI_READY, UI_READY_TIMEOUT.as_millis() as u32, None);
+                None
+            }
+            Err(e) => {
+                eprintln!("VIper: {e} (WebView2 runtime {}); showing the plain window", webview2_version());
+                Some(build_win32_fallback(hwnd, instance, steps.len() as i32, px))
+            }
         };
 
-        let has_webview = fallback.is_none();
+        HAS_WEBVIEW.store(fallback.is_none(), Ordering::Relaxed);
         let fresh = Shared::blank(steps, fallback, log, closed);
         PAINT_FAILED.store(false, Ordering::Relaxed);
         if let Err(m) = STATE.set(Mutex::new(fresh)) {
@@ -2277,7 +2441,7 @@ fn window_thread(title: &str, steps: Vec<(String, State)>, log: PathBuf, ready: 
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             // Never feed WebView2 messages through IsDialogMessageW: walking cross-process
             // Chromium child HWNDs for WS_TABSTOP can hang the UI thread.
-            if has_webview || IsDialogMessageW(hwnd, &msg) == 0 {
+            if HAS_WEBVIEW.load(Ordering::Relaxed) || IsDialogMessageW(hwnd, &msg) == 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -2286,6 +2450,36 @@ fn window_thread(title: &str, steps: Vec<(String, State)>, log: PathBuf, ready: 
             let _ = tx.send(());
         }
     }
+}
+
+/// The page didn't report its first render in time: say so in launcher.log, send the logs (Beta
+/// Testers), and switch the window to the plain Win32 controls, which work (and can update) without
+/// the page.
+fn page_did_not_render(hwnd: HWND) {
+    let reason = page_not_rendered_reason();
+    eprintln!("launcher page did not render: {reason} (WebView2 {}); switching to the plain window", webview2_version());
+    let (program_dir, game_dir, steps) = {
+        let s = state();
+        (s.program_dir.clone(), s.game_dir.clone(), s.steps.len() as i32)
+    };
+    if let Some(dir) = program_dir.filter(|d| viper_patch::update::is_beta_tester(d)) {
+        let game = game_dir.unwrap_or_else(|| dir.clone());
+        std::thread::spawn(move || {
+            if let Some(id) = crate::beta_logs::upload_session_logs(&dir, &game, "launcher page (did not render)", -2) {
+                println!("launcher page failure sent with the beta logs: {id}");
+            }
+        });
+    }
+    // Drop the WebView (its window goes with it) and build the plain controls in its place.
+    WEBVIEW.with(|slot| drop(slot.borrow_mut().take()));
+    HAS_WEBVIEW.store(false, Ordering::Relaxed);
+    let dpi = WINDOW_DPI.load(Ordering::Relaxed).max(96);
+    let px = move |v: i32| v * dpi / 96;
+    // SAFETY: our own window, on its thread.
+    let fb = unsafe { build_win32_fallback(hwnd, GetModuleHandleW(null()), steps, px) };
+    state().fallback = Some(fb);
+    redraw_state();
+    unsafe { windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd, null(), 1) };
 }
 
 unsafe fn build_win32_fallback(
@@ -2304,7 +2498,8 @@ unsafe fn build_win32_fallback(
     let beta_top = buttons_top + px(40);
     let switch_top = beta_top + px(28);
     let credit_top = switch_top + px(28);
-    let h_client = credit_top + px(30);
+    let update_top = credit_top + px(28);
+    let h_client = update_top + px(38);
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     let mut r = RECT { left: 0, top: 0, right: w, bottom: h_client };
     AdjustWindowRectEx(&mut r, style, 0, 0);
@@ -2377,7 +2572,10 @@ unsafe fn build_win32_fallback(
         ID_CREDIT,
         normal,
     );
-    for b in [open_log, close, play, no_mods, mods_folder, beta, switch] {
+    // "Update to vX": shown when a newer launcher is offered, so this plain window can always
+    // update itself (a launcher whose page can't render must never strand anyone).
+    let update = child(button_class.as_ptr(), &tr!("native.fallback.update", version = ""), BS_PUSHBUTTON as u32, px(24), update_top, inner, px(30), ID_UPDATE, normal);
+    for b in [open_log, close, play, no_mods, mods_folder, beta, switch, update] {
         ShowWindow(b, SW_HIDE);
     }
     PAINT_BG.store(bg as isize, Ordering::Relaxed);
@@ -2394,6 +2592,7 @@ unsafe fn build_win32_fallback(
         beta,
         switch,
         credit,
+        update,
     }
 }
 
@@ -2632,6 +2831,16 @@ fn redraw_win32_fallback(s: &Shared) {
         ShowWindow(fb.switch, if switch { SW_SHOW } else { SW_HIDE });
         let play = wide(&if s.update_available.is_some() { tr!("native.fallback.updateAndPlay") } else { tr!("native.fallback.play") });
         SetWindowTextW(fb.play, play.as_ptr());
+        match (&s.update_available, s.choosing.is_some()) {
+            (Some(u), true) => {
+                let text = wide(&tr!("native.fallback.update", version = u.version));
+                SetWindowTextW(fb.update, text.as_ptr());
+                ShowWindow(fb.update, SW_SHOW);
+            }
+            _ => {
+                ShowWindow(fb.update, SW_HIDE);
+            }
+        }
     }
 }
 
@@ -2943,6 +3152,11 @@ fn handle_ipc(hwnd: HWND, body: &str) {
     };
     match action {
         IpcAction::Ready => {
+            if !UI_READY.swap(true, Ordering::Relaxed) {
+                let ms = UI_LOAD.lock().ok().and_then(|l| l.as_ref().map(|(t, _)| t.elapsed().as_millis())).unwrap_or(0);
+                println!("launcher page rendered in {ms} ms (WebView2 {})", webview2_version());
+                unsafe { KillTimer(hwnd, TIMER_UI_READY) };
+            }
             redraw_state();
         }
         IpcAction::Play
@@ -4241,6 +4455,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 Msg::UpdateAvailable(offer) => {
                     s.update_available = offer;
                 }
+                Msg::Notice(text) => {
+                    if s.fallback.is_some() {
+                        s.status_text = text.clone();
+                    }
+                    s.toast = Some(text);
+                }
                 Msg::Runtimes(selected, saved, dir, recommendation) => {
                     s.default_victory_version = crate::emulator::installed_version(&dir);
                     s.runtime_versions = detect_runtime_versions(&saved);
@@ -4492,6 +4712,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             }
             0
         }
+        WM_TIMER if w == TIMER_UI_READY => {
+            unsafe { KillTimer(hwnd, TIMER_UI_READY) };
+            if !UI_READY.load(Ordering::Relaxed) {
+                page_did_not_render(hwnd);
+            }
+            0
+        }
         WM_TIMER if w == TIMER_GAME_WINDOW => {
             let (since, pid) = {
                 let s = state();
@@ -4525,6 +4752,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         }
         WM_COMMAND => {
             match w & 0xFFFF {
+                ID_UPDATE => {
+                    {
+                        let mut s = state();
+                        if s.update_available.is_some() {
+                            if let Some(tx) = s.choosing.take() {
+                                let _ = tx.send(Choice::UpdateOnly);
+                            }
+                        }
+                    }
+                    redraw_state();
+                }
                 id @ (ID_PLAY | ID_NO_MODS) => {
                     {
                         let mut s = state();

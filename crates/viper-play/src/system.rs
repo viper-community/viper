@@ -513,3 +513,36 @@ mod frame_generation_tests {
         assert!(!frame_generation_crash("paging file too small (1455)", &env(&[("LARP_MFG_UNLOCKER", "1")])));
     }
 }
+
+/// Whether a game started by VIper (or by another launcher) is running: the game itself or a
+/// runtime that hosts it. Used to never swap the launcher under a running game.
+pub fn game_running() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    const GAME: &[&str] = &["game_scarlett_master", "victory", "revictory", "viper-darner", "darner", "larp", "foxhound", "vodka", "leila"];
+    let me = std::process::id();
+    // SAFETY: a process snapshot, walked with a correctly sized entry and closed.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut found = false;
+        let mut ok = Process32FirstW(snap, &mut e) != 0;
+        while ok {
+            let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+            let name = String::from_utf16_lossy(&e.szExeFile[..len]).to_ascii_lowercase();
+            if e.th32ProcessID != me && GAME.iter().any(|g| name.starts_with(g)) {
+                found = true;
+                break;
+            }
+            ok = Process32NextW(snap, &mut e) != 0;
+        }
+        CloseHandle(snap);
+        found
+    }
+}

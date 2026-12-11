@@ -109,6 +109,8 @@ fn license() -> String {
 
 /// Set by VIctory when the game restarts itself through this program.
 const RELAUNCH_ENV: &str = "VICTORY_RELAUNCHED_FROM";
+/// `viper.exe --self-test-ui [seconds]`: the launcher page renders (see `ui::self_test_ui`).
+const SELF_TEST_UI_ARG: &str = "--self-test-ui";
 
 /// Internal: set when the player clicked "Update & Play" so the updated launcher proceeds straight
 /// into launching the game after restarting itself.
@@ -189,6 +191,33 @@ fn main() {
                 eprintln!("self-test failed: {e}");
                 exit(1)
             }
+        }
+    }
+    // The publish gate: opens the real launcher page in WebView2 off-screen and waits for it to say
+    // it rendered (scripts/windows-gate.sh). Before the single-instance check, so a running
+    // launcher can't make it exit silently; it never touches the player's game or settings.
+    if std::env::args().nth(1).as_deref() == Some(SELF_TEST_UI_ARG) {
+        #[cfg(windows)]
+        {
+            let timeout = std::env::args()
+                .nth(2)
+                .and_then(|s| s.parse::<u64>().ok())
+                .map_or(ui::UI_READY_TIMEOUT, std::time::Duration::from_secs);
+            match ui::self_test_ui(timeout) {
+                Ok(line) => {
+                    println!("{line}");
+                    exit(0)
+                }
+                Err(e) => {
+                    eprintln!("self-test-ui failed: {e}");
+                    exit(1)
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            eprintln!("self-test-ui: the launcher page needs Windows (WebView2)");
+            exit(3)
         }
     }
     let first = args.first().and_then(|a| a.to_str()).unwrap_or("");
@@ -439,13 +468,105 @@ impl Report for Lines {
     }
 }
 
+/// Set for the launcher a known-bad version started after moving to a good one: the version left.
+const FROM_BAD_ENV: &str = "VIPER_UPDATED_FROM_BAD";
+
+/// A known-bad check that was put off because a game was running: done again before Play.
+static BAD_CHECK_DEFERRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What the known-bad check did.
+#[cfg_attr(not(windows), allow(dead_code))] // the notice is shown by the Windows window only
+enum BadStart {
+    /// Carry on, with this notice for the player, if any.
+    Continue(Option<String>),
+    /// Moved to a good version and started it: exit with this code.
+    Relaunched(i32),
+}
+
+/// If this launcher's version is in the signed known-bad list (`bad` in update-v1.toml), moves to
+/// the newest good release for this copy's channel without a click: download, signature, self-test
+/// of the new program, swap, restart. Runs before any window, so a broken page or WebView2 can't
+/// stop it. Never with a game running (then before Play), never a downgrade, never offline. The only
+/// update that isn't click-to-apply.
+fn leave_known_bad_version(args: &[OsString]) -> BadStart {
+    use viper_patch::update::{check_bad, BadStatus, Options, NO_UPDATE_ENV};
+    let current = env!("CARGO_PKG_VERSION");
+    if std::env::var_os(RELAUNCH_ENV).is_some() || std::env::var_os(NO_UPDATE_ENV).is_some() {
+        return BadStart::Continue(None);
+    }
+    let dir = viper_patch::cli::program_dir();
+    if viper_patch::update::offline_mode(&dir) {
+        return BadStart::Continue(None);
+    }
+    // Bounded: a slow network never holds the launcher back (checked again before Play).
+    let (tx, rx) = std::sync::mpsc::channel();
+    let check_dir = dir.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(check_bad(&check_dir, &Options::default()));
+    });
+    let status = match rx.recv_timeout(std::time::Duration::from_secs(6)) {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            eprintln!("VIper: known-bad check skipped: {e}");
+            return BadStart::Continue(None);
+        }
+        Err(_) => {
+            eprintln!("VIper: known-bad check took too long; checking again before Play");
+            BAD_CHECK_DEFERRED.store(true, std::sync::atomic::Ordering::Relaxed);
+            return BadStart::Continue(None);
+        }
+    };
+    match status {
+        BadStatus::NotBad => BadStart::Continue(None),
+        BadStatus::NoFix => {
+            eprintln!("VIper: {current} is a known-bad version, and no fixed version is published yet");
+            BadStart::Continue(Some(tr!("native.update.badNoFix", version = current)))
+        }
+        BadStatus::Fix(offer) => {
+            #[cfg(windows)]
+            if system::game_running() {
+                eprintln!("VIper: {current} is a known-bad version; moving to {} once the game is closed", offer.version);
+                BAD_CHECK_DEFERRED.store(true, std::sync::atomic::Ordering::Relaxed);
+                return BadStart::Continue(None);
+            }
+            eprintln!("VIper: {current} is a known-bad version; moving to {}", offer.version);
+            // The new launcher says what happened (inherited by the program `update` starts).
+            std::env::set_var(FROM_BAD_ENV, current);
+            match update(args, false, false, false) {
+                Ok(Some(code)) => BadStart::Relaunched(code),
+                Ok(None) => {
+                    std::env::remove_var(FROM_BAD_ENV);
+                    BadStart::Continue(Some(tr!("native.update.badNoFix", version = current)))
+                }
+                Err(e) => {
+                    std::env::remove_var(FROM_BAD_ENV);
+                    eprintln!("VIper: could not leave known-bad {current}: {e}");
+                    BadStart::Continue(Some(tr!("native.update.badNoFix", version = current)))
+                }
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 fn launcher(args: &[OsString]) -> i32 {
     let log = ui::log_to_file();
     let since = std::time::SystemTime::now();
+    let notice = if let Some(from) = std::env::var_os(FROM_BAD_ENV) {
+        std::env::remove_var(FROM_BAD_ENV);
+        Some(tr!("native.update.fromBad", from = from.to_string_lossy(), to = env!("CARGO_PKG_VERSION")))
+    } else {
+        match leave_known_bad_version(args) {
+            BadStart::Relaunched(code) => return code,
+            BadStart::Continue(n) => n,
+        }
+    };
     let step_names: Vec<String> = STEP_KEYS.iter().map(|k| tr!(k)).collect();
     let step_names: Vec<&str> = step_names.iter().map(String::as_str).collect();
     let window = ui::Progress::open("VIper", &step_names, &log);
+    if let Some(n) = notice {
+        window.notice(&n);
+    }
     let (code, text) = match run(args, &window) {
         // The window closed itself when the game's window came up; the game has ended now.
         Ok(0) => return 0,
@@ -635,6 +756,12 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
             Choice::QuickPlay => quick_play = true,
             Choice::Switch => return switch_version(args),
             Choice::Play => {}
+        }
+        // A known-bad check put off at start (a game was running, or the network was slow).
+        if BAD_CHECK_DEFERRED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            if let BadStart::Relaunched(code) = leave_known_bad_version(args) {
+                return Ok(code);
+            }
         }
         if !was_beta && viper_patch::update::is_beta_tester(&program_dir) {
             r.step(STEP_UPDATE);
