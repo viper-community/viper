@@ -54,27 +54,29 @@ pub const CODEBERG_RELEASES_URL: &str = "https://codeberg.org/viper-community/vi
 /// Redundant mirror of the releases (GitHub).
 pub const GITHUB_RELEASES_URL: &str = "https://github.com/viper-community/viper/releases/latest/download";
 
-/// Where release `tag`'s binary `name` is downloaded from: `viper-mods.com` only.
-fn mirror_urls(tag: &str, name: &str) -> [String; 1] {
-    [format!("https://viper-mods.com/releases/{tag}/{name}")]
+/// Downloads `url` and checks it; if that fails (for any reason: a mirror that lacks the file or
+/// can't be reached is just skipped, and every copy is checked the same), tries the same file of
+/// release `v{version}` on viper-mods.com and the GitHub, GitLab and Codeberg releases
+/// ([`crate::mirror::release_file_urls`]).
+fn get_checked_mirrored(url: &str, version: &str, size: u64, sha256: &str) -> Result<Vec<u8>, String> {
+    let name = url.rsplit('/').next().unwrap_or(url);
+    let name = name.split(['?', '#']).next().unwrap_or(name);
+    let mirrors = crate::mirror::release_file_urls(&format!("v{version}"), name);
+    crate::mirror::first_of(url, &mirrors, |_| true, |u| fetch::get_checked(u, size, sha256))
 }
 
-/// Downloads `url` and checks it; if that fails, tries the same file of release `v{version}` on
-/// the mirrors.
-fn get_checked_mirrored(url: &str, version: &str, size: u64, sha256: &str) -> Result<Vec<u8>, String> {
-    let first = match fetch::get_checked(url, size, sha256) {
-        Ok(d) => return Ok(d),
-        Err(e) => e,
-    };
-    let name = url.rsplit('/').next().unwrap_or(url);
-    for m in mirror_urls(&format!("v{version}"), name) {
-        if m != url {
-            if let Ok(d) = fetch::get_checked(&m, size, sha256) {
-                return Ok(d);
-            }
+/// The addresses of the signed store index: [`source`] first, and when that is the default
+/// (GitLab), the copies on viper-mods.com, GitHub and Codeberg (see
+/// `scripts/publish-store-index.sh`).
+pub fn store_index_urls() -> Vec<String> {
+    let src = source();
+    let mut urls = vec![format!("{src}/{}", store::INDEX_FILE)];
+    if src == RELEASES_URL {
+        for base in [SITE_RELEASES_URL, GITHUB_RELEASES_URL, CODEBERG_RELEASES_URL] {
+            urls.push(format!("{base}/{}", store::INDEX_FILE));
         }
     }
-    Err(first)
+    urls
 }
 /// The newest release's manifest.
 pub const MANIFEST_FILE: &str = "update-v1.toml";
@@ -818,7 +820,7 @@ fn fetch_best_manifest(
 
     let mut best: Option<signed::UpdateManifest> = None;
     let mut any_ok = false;
-    let mut first_err: Option<String> = None;
+    let mut errs: Vec<String> = Vec::new();
     for res in results {
         match res {
             Ok(Some(m)) => {
@@ -833,17 +835,20 @@ fn fetch_best_manifest(
             Ok(None) => {
                 any_ok = true;
             }
-            Err(e) => {
-                if first_err.is_none() {
-                    first_err = Some(e);
-                }
-            }
+            Err(e) => errs.push(e),
         }
     }
     if best.is_some() || any_ok {
         Ok(best)
+    } else if errs.is_empty() {
+        Err("could not fetch update manifest".into())
     } else {
-        Err(first_err.unwrap_or_else(|| "could not fetch update manifest".into()))
+        let first = errs.remove(0);
+        Err(if crate::mirror::is_blocked(&first) {
+            crate::mirror::blocked_message(manifest_url, &first, &errs)
+        } else {
+            first
+        })
     }
 }
 
@@ -1628,6 +1633,18 @@ mod tests {
         };
         assert_eq!(run(&d, &opts, true).unwrap(), Outcome::Skipped);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_store_index_has_mirrors() {
+        if std::env::var_os(SOURCE_ENV).is_some() {
+            return;
+        }
+        let urls = store_index_urls();
+        assert_eq!(urls[0], format!("{RELEASES_URL}/store-v1.toml"));
+        assert_eq!(urls.len(), 4);
+        assert!(urls[1].starts_with("https://viper-mods.com/"));
+        assert!(urls.iter().all(|u| u.ends_with("/store-v1.toml")));
     }
 
     #[test]

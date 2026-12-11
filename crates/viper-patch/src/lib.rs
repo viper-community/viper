@@ -24,6 +24,7 @@ pub mod cli;
 pub mod easy;
 pub mod fetch;
 pub mod find;
+pub mod mirror;
 pub mod mods;
 pub mod native;
 pub mod owner;

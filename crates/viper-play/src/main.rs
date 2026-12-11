@@ -567,7 +567,7 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
         } else if !auto_play {
             r.step(STEP_UPDATE);
             r.status("Looking for a newer VIper...");
-            if let Some(code) = update(args, true, false)? {
+            if let Some(code) = update(args, true, false, false)? {
                 return Ok(code);
             }
         } else {
@@ -598,14 +598,14 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
             Choice::UpdateAndPlay => {
                 r.step(STEP_UPDATE);
                 r.status("Downloading and installing VIper update...");
-                if let Some(code) = update(args, false, true)? {
+                if let Some(code) = update(args, false, true, false)? {
                     return Ok(code);
                 }
             }
             Choice::UpdateOnly => {
                 r.step(STEP_UPDATE);
                 r.status("Downloading and installing VIper update...");
-                if let Some(code) = update(args, false, false)? {
+                if let Some(code) = update(args, false, false, true)? {
                     return Ok(code);
                 }
                 return Ok(0);
@@ -618,7 +618,7 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
         if !was_beta && viper_patch::update::is_beta_tester(&program_dir) {
             r.step(STEP_UPDATE);
             r.status("Checking for beta updates...");
-            if let Some(code) = update(args, true, false)? {
+            if let Some(code) = update(args, true, false, false)? {
                 return Ok(code);
             }
         }
@@ -1474,8 +1474,10 @@ fn runtime_setting(game_dir: &std::path::Path) -> Option<PathBuf> {
 
 /// Installs a newer signed release (and store mod updates) into the folder of this program.
 /// When this program itself was replaced, runs the new one with the same arguments and returns
-/// its exit code. A failed check is reported and the installed version runs.
-fn update(args: &[OsString], ask: bool, auto_play: bool) -> Result<Option<i32>, String> {
+/// its exit code. A failed check is reported and the installed version runs, unless `must` (the
+/// player pressed Update alone): then the failure is the result, so the launcher shows it instead
+/// of closing as if the update had worked.
+fn update(args: &[OsString], ask: bool, auto_play: bool, must: bool) -> Result<Option<i32>, String> {
     use viper_patch::update::{check_and_apply, check_and_apply_forced, Decision, Options, Outcome};
     // Capture the original exe path BEFORE `check_and_apply` renames it to `viper.previous.exe`.
     let exe = std::env::current_exe().map_err(|e| format!("cannot find this program: {e}"))?;
@@ -1510,6 +1512,7 @@ fn update(args: &[OsString], ask: bool, auto_play: bool) -> Result<Option<i32>, 
             Ok(None)
         }
         Ok(Outcome::UpToDate | Outcome::Disabled | Outcome::Skipped) => Ok(None),
+        Err(e) if must => Err(format!("VIper could not be updated: {e}")),
         Err(e) => {
             eprintln!("VIper: no update installed: {e}");
             Ok(None)

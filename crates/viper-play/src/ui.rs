@@ -1080,7 +1080,7 @@ fn install_mod_assets(mods_dir: &Path, m: &UiStoreMod) -> Result<Vec<String>, St
         let dest = safe_mods_subpath(mods_dir, &a.path).ok_or_else(|| format!("invalid asset path `{}`", a.path))?;
         let have = file_sha256_hex(&dest).is_some_and(|h| h.eq_ignore_ascii_case(&a.sha256));
         if !have {
-            let data = viper_patch::fetch::get_checked(&a.url, a.size, &a.sha256)?;
+            let data = get_mod_file(&a.url, &a.path, a.size, &a.sha256)?;
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| viper_patch::fetch::format_io_error("cannot create", parent, &e))?;
@@ -1155,16 +1155,62 @@ fn install_store_mod(
     }
 }
 
+/// Downloads a mod file (DLL or asset, `name`) that must be `size` bytes with SHA-256 `sha256`:
+/// from `url`, or from its mirrors when `url`'s host can't be reached (see `viper_patch::mirror`).
+fn get_mod_file(url: &str, name: &str, size: u64, sha256: &str) -> Result<Vec<u8>, String> {
+    let mirrors = viper_patch::mirror::mod_file_mirrors(name, sha256);
+    viper_patch::mirror::first_of(url, &mirrors, viper_patch::mirror::falls_back, |u| {
+        viper_patch::fetch::get_checked(u, size, sha256)
+    })
+}
+
+/// The marketplace catalog (`mods.json`). When viper-mods.com can't be reached (some internet
+/// providers reset the TLS handshake with it), the mods come from the signed store index on its
+/// mirrors instead ([`catalog_from_index`]).
 fn fetch_cloudflare_catalog() -> Result<Vec<UiStoreMod>, String> {
     #[derive(Deserialize)]
     struct CfCatalog {
         #[serde(default)]
         mods: Vec<UiStoreMod>,
     }
-    let bytes = viper_patch::fetch::get(MARKETPLACE_JSON_URL, 1 << 20)?;
+    let bytes = match viper_patch::fetch::get(MARKETPLACE_JSON_URL, 1 << 20) {
+        Ok(b) => b,
+        Err(e) if viper_patch::mirror::falls_back(&e) => {
+            return match viper_patch::store::fetch_published_index_unrecorded() {
+                Ok(index) => {
+                    eprintln!("VIper: {}; showing the store from the signed index on the mirrors", viper_patch::mirror::explain(MARKETPLACE_JSON_URL, e));
+                    Ok(catalog_from_index(&index))
+                }
+                Err(index_err) => Err(format!(
+                    "{}; the signed store index on the mirrors failed too: {index_err}",
+                    viper_patch::mirror::explain(MARKETPLACE_JSON_URL, e)
+                )),
+            };
+        }
+        Err(e) => return Err(e),
+    };
     let catalog: CfCatalog =
         serde_json::from_slice(&bytes).map_err(|e| format!("marketplace catalog: {e}"))?;
     Ok(catalog.mods)
+}
+
+/// The catalog as the signed store index gives it (no thumbnails, tags, assets or download
+/// counts, which only `mods.json` has). Mods built for another VIper ABI are marked incompatible.
+fn catalog_from_index(index: &viper_patch::signed::StoreIndex) -> Vec<UiStoreMod> {
+    index
+        .mods
+        .iter()
+        .filter(|m| !index.revoked.iter().any(|r| r.sha256.eq_ignore_ascii_case(&m.sha256)))
+        .filter_map(|m| {
+            let v = serde_json::json!({
+                "id": m.id, "name": m.name, "version": m.version, "author": {"name": m.author},
+                "description": m.description, "file": m.file, "size": m.size, "url": m.url,
+                "sha256": m.sha256, "source": m.source, "license": m.license,
+                "compatible": viper_patch::store::runs_here(m),
+            });
+            serde_json::from_value::<UiStoreMod>(v).ok()
+        })
+        .collect()
 }
 
 fn install_mod_ui(mods_dir: &Path, file: &str, ui_url: Option<&str>) {
@@ -1214,7 +1260,7 @@ fn install_from_cloudflare(game_dir: &Path, id: &str, cached: Option<UiStoreMod>
         Ok(())
     };
     validate_mod(&m)?;
-    let data = match viper_patch::fetch::get_checked(&m.url, m.size, &m.sha256) {
+    let data = match get_mod_file(&m.url, &m.file, m.size, &m.sha256) {
         Ok(d) => d,
         Err(first_err) if from_cache => {
             // The mod may have been updated in-place on the marketplace after the launcher cached
@@ -1227,7 +1273,7 @@ fn install_from_cloudflare(game_dir: &Path, id: &str, cached: Option<UiStoreMod>
                 if fresh.url != m.url || fresh.size != m.size || !fresh.sha256.eq_ignore_ascii_case(&m.sha256) {
                     validate_mod(&fresh)?;
                     m = fresh;
-                    viper_patch::fetch::get_checked(&m.url, m.size, &m.sha256)?
+                    get_mod_file(&m.url, &m.file, m.size, &m.sha256)?
                 } else {
                     return Err(first_err);
                 }
@@ -4426,6 +4472,42 @@ fn restore_victory_settings() -> bool {
 
 #[cfg(test)]
 mod supersede_tests {
+
+    /// With viper-mods.com blocked, the Marketplace lists the signed index's mods (from its
+    /// mirrors): revoked builds left out, mods for another ABI marked incompatible.
+    #[test]
+    fn the_signed_index_stands_in_for_the_catalog() {
+        let m = |id: &str, abi: u32, sha: char| viper_patch::signed::StoreMod {
+            id: id.into(),
+            name: id.to_uppercase(),
+            version: "1.0.0".into(),
+            author: "a".into(),
+            description: "d".into(),
+            file: format!("viper_{id}.dll"),
+            url: format!("https://viper-mods.com/mods/viper_{id}.dll"),
+            sha256: sha.to_string().repeat(64),
+            size: 3,
+            abi,
+            source: String::new(),
+            license: String::new(),
+        };
+        let here = viper_patch::store::runs_here(&m("x", 0, '1'));
+        let abi_here = if here { 0 } else { 2 };
+        let index = viper_patch::signed::StoreIndex {
+            kind: "viper-store".into(),
+            format: 1,
+            expires: 0,
+            serial: 1,
+            mods: vec![m("ok", abi_here, '1'), m("old", abi_here + 99, '2'), m("bad", abi_here, '3')],
+            revoked: vec![viper_patch::signed::Revoked { sha256: "3".repeat(64), reason: "r".into() }],
+            replaced: Vec::new(),
+        };
+        let list = catalog_from_index(&index);
+        assert_eq!(list.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["ok", "old"]);
+        assert!(list[0].compatible && !list[1].compatible);
+        assert_eq!(list[0].author.name, "a");
+        assert_eq!(list[0].sha256, "1".repeat(64));
+    }
 
     /// The custom-runtime × button sends `{"type":"remove_runtime","id":...}`; it must reach
     /// `IpcAction::RemoveRuntime`, whose handler removes the saved runtime (persisted in

@@ -39,9 +39,6 @@ use crate::signed::{self, sha256_hex, Replaced, StoreIndex, StoreMod, MAX_DOC};
 /// Where the index is published.
 pub const INDEX_FILE: &str = "store-v1.toml";
 
-fn index_url() -> String {
-    format!("{}/{INDEX_FILE}", crate::update::source())
-}
 /// Where revoked mods are moved, inside the mods folder.
 pub const DISABLED_DIR: &str = ".disabled";
 /// Largest mod accepted.
@@ -111,6 +108,26 @@ impl State {
 pub fn fetch_index(url: &str, state: &mut State, _log: fn(&str)) -> Result<StoreIndex, String> {
     let (doc, sig) = crate::fetch::get_signed(url, MAX_DOC, 1024)?;
     accept_index(&doc, &sig, &signed::store_keys(), signed::now(), state)
+}
+
+/// [`fetch_index`] from the published index ([`crate::update::store_index_urls`]): the first
+/// address, then its mirrors when that one can't be reached ([`crate::mirror::first_of`]). Each
+/// copy is checked (signature, expiry, serial) as the first one would be.
+pub fn fetch_published_index(state: &mut State, log: fn(&str)) -> Result<StoreIndex, String> {
+    let urls = crate::update::store_index_urls();
+    crate::mirror::first_of(&urls[0], &urls[1..], crate::mirror::falls_back, |u| fetch_index(u, state, log))
+}
+
+/// Whether `m` was built for this VIper's link ABI.
+pub fn runs_here(m: &StoreMod) -> bool {
+    m.abi == ABI_VERSION
+}
+
+/// The published index, checked but without a mods folder's serial to compare (for showing the
+/// store when the marketplace catalog can't be fetched; installing still goes through
+/// [`install`], which compares it).
+pub fn fetch_published_index_unrecorded() -> Result<StoreIndex, String> {
+    fetch_published_index(&mut State::default(), |_| {})
 }
 
 /// Checks a downloaded index against `keys`, the time and the serial already seen.
@@ -205,7 +222,7 @@ pub fn apply_replaced(dir: &Path, index: &StoreIndex, state: &mut State, also_ou
 pub fn check_replaced(dir: &Path, also_ours: &[(String, String)], log: fn(&str)) -> Result<Vec<Replaced>, String> {
     let mut state = State::load(dir)?;
     state.prune(dir);
-    let index = fetch_index(&index_url(), &mut state, log)?;
+    let index = fetch_published_index(&mut state, log)?;
     disable_revoked(dir, &index, &mut state, log)?;
     apply_replaced(dir, &index, &mut state, also_ours, log);
     state.save(dir)?;
@@ -217,7 +234,7 @@ pub fn check_replaced(dir: &Path, also_ours: &[(String, String)], log: fn(&str))
 pub fn migrate(dir: &Path, id: &str, also_ours: &[(String, String)], log: fn(&str)) -> Result<String, String> {
     let mut state = State::load(dir)?;
     state.prune(dir);
-    let index = fetch_index(&index_url(), &mut state, log)?;
+    let index = fetch_published_index(&mut state, log)?;
     let r = index
         .replaced
         .iter()
@@ -422,7 +439,7 @@ pub fn list(dir: &Path) -> Result<Vec<Listing>, String> {
     let mut state = State::load(dir)?;
     state.prune(dir);
     let log: fn(&str) = |l| println!("{l}");
-    let index = fetch_index(&index_url(), &mut state, log)?;
+    let index = fetch_published_index(&mut state, log)?;
     disable_revoked(dir, &index, &mut state, log)?;
     state.save(dir)?;
     Ok(index
@@ -448,14 +465,17 @@ fn download(m: &StoreMod, _log: fn(&str)) -> Result<Vec<u8>, String> {
     if m.size > MAX_MOD {
         return Err(format!("{}: {} bytes is more than a mod may be", m.id, m.size));
     }
-    crate::fetch::get_checked(&m.url, m.size, &m.sha256)
+    let mirrors = crate::mirror::mod_file_mirrors(&m.file, &m.sha256);
+    crate::mirror::first_of(&m.url, &mirrors, crate::mirror::falls_back, |u| {
+        crate::fetch::get_checked(u, m.size, &m.sha256)
+    })
 }
 
 /// Installs (or updates) mod `id` from the index into `mods/`. Returns the installed version.
 pub fn install(dir: &Path, id: &str, log: fn(&str)) -> Result<String, String> {
     let mut state = State::load(dir)?;
     state.prune(dir);
-    let index = fetch_index(&index_url(), &mut state, log)?;
+    let index = fetch_published_index(&mut state, log)?;
     disable_revoked(dir, &index, &mut state, log)?;
     let m = index
         .mods
@@ -575,7 +595,7 @@ pub fn upgrade_all(dir: &Path, log: fn(&str)) -> Result<Vec<String>, String> {
         return Ok(Vec::new());
     }
     // Read even with no store mods installed: revocations apply to every DLL in the folder.
-    let index = match fetch_index(&index_url(), &mut state, log) {
+    let index = match fetch_published_index(&mut state, log) {
         Ok(i) => i,
         // No index published yet: nothing to update or revoke.
         Err(e) if crate::fetch::is_not_found(&e) => return Ok(Vec::new()),
