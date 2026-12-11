@@ -145,10 +145,25 @@ struct Runtime {
     images: ImageRuntime,
     /// The mod's name on the bus (the controller menu picker lists it).
     bus_name: String,
-    /// The controller open/close chord (L3 + R3).
+    /// The controller open/close chord (L3 + R3 held).
     chord: crate::pad_menu::Chord,
+    /// After the chord fired: block the game's controls until this time, pushed on while either
+    /// stick is still in (0: not blocking).
+    chord_block_until: u64,
     /// The "VIper Mods" picker's place in [`Runtime::menus`], once made.
     picker: Option<usize>,
+    /// Whether this mod hosts the chord and the picker ([`crate::pad_menu::host_of`]), and when
+    /// that was last worked out.
+    pad_host: bool,
+    pad_host_at: u64,
+    /// Whether the host is relaying the pad to the bus (a menu is up).
+    relaying: bool,
+    /// Whether the host is blocking the game's controls for another mod's menu (until its keys and
+    /// buttons are let go).
+    carry_block: bool,
+    /// NPC speech: every mod's lines, drawn when this mod is the speech host.
+    speech: crate::speech::Host,
+    speech_cfg: viper_rt::config::SpeechSettings,
 }
 
 enum Phase {
@@ -400,6 +415,8 @@ fn init(register: fn(&mut Mod), name: &str, version: &str, home: Option<u32>) ->
     }
     let (settings, bad) = Settings::from_config(&cfg);
     problems.extend(bad);
+    let (speech_cfg, bad) = viper_rt::config::SpeechSettings::from_config(&cfg);
+    problems.extend(bad);
     // One of several mods: each logs to its own file, `mods\<name>.log`.
     let (index, count) = link::slot();
     if settings.log_file {
@@ -508,7 +525,10 @@ fn init(register: fn(&mut Mod), name: &str, version: &str, home: Option<u32>) ->
     // The first menu, for the controller menu picker of whichever mod hosts it.
     if let Some(&(index, _)) = menus.first() {
         listed.push((bus::KIND_MENU, m.actions[index].name.clone(), crate::pad_menu::title_of(name)));
+        listed.push((bus::KIND_PAD_HOST, bus::PAD_HOST_NAME.into(), alloc::format!("{}", crate::pad_menu::PAD_LEVEL)));
     }
+    // Every mod can draw every mod's speech lines; the bus elects one.
+    listed.push((bus::KIND_SPEECH_HOST, bus::SPEECH_HOST_NAME.into(), alloc::format!("{}", crate::speech::HOST_LEVEL)));
     // SAFETY: BUSY is held (we are inside `dispatch`).
     unsafe { *EXPORTS.0.get() = exports };
     match bus::Bus::open() {
@@ -553,7 +573,14 @@ fn init(register: fn(&mut Mod), name: &str, version: &str, home: Option<u32>) ->
         images: ImageRuntime::default(),
         bus_name: name.into(),
         chord: Default::default(),
+        chord_block_until: 0,
         picker: None,
+        pad_host: false,
+        pad_host_at: 0,
+        relaying: false,
+        carry_block: false,
+        speech: crate::speech::Host::default(),
+        speech_cfg,
     }))
 }
 
@@ -577,6 +604,7 @@ impl Runtime {
             mr.render();
         }
         self.images.render(String::new());
+        self.speech.shutdown(&game);
         crate::button_prompt::unload(&self.state);
         if let Some(b) = &self.state.borrow().events.bus {
             b.set_exports(&[]);
@@ -612,6 +640,7 @@ impl Runtime {
             }
         }
         let mut menu_block_until = 0u64;
+        let mut held_pad: Option<viper_rt::pad::PadState> = None;
         let open = self.menus.iter().position(|mr| mr.menu.is_open());
         for (k, mr) in self.menus.iter_mut().enumerate() {
             if open == Some(k) {
@@ -620,19 +649,23 @@ impl Runtime {
                 // prompt is active, don't let a plain printable letter/digit menu key (like `M`)
                 // close the menu so the player can still type that letter into the search box.
                 let shift = table.is_down(Key::Shift);
-                mr.queued.extend(
-                    mr.presses
-                        .poll(&table, now)
-                        .into_iter()
-                        .filter_map(|k| Input::from_key(k, shift)),
+                let key_inputs: Vec<Input> =
+                    mr.presses.poll(&table, now).into_iter().filter_map(|k| Input::from_key(k, shift)).collect();
+                let sources = crate::pad_menu::Sources::read(&table, now);
+                let pad_state = mr.arbiter.pick(&sources, now);
+                let pad_inputs: Vec<Input> = mr.pad_presses.poll(&pad_state, now).into_iter().filter_map(Input::from_pad).collect();
+                let seen = key_inputs.len() + pad_inputs.len();
+                let counted = mr.gate.filter(
+                    key_inputs,
+                    pad_inputs,
+                    crate::pad_menu::keys_held(&table),
+                    crate::pad_menu::pad_held(&pad_state),
+                    now,
                 );
-                let pad_state = crate::pad_menu::menu_pad(&table, now);
-                mr.queued.extend(
-                    mr.pad_presses
-                        .poll(&pad_state, now)
-                        .into_iter()
-                        .filter_map(Input::from_pad),
-                );
+                if counted.len() < seen {
+                    crate::log!("menu: {} press(es) read twice counted once", seen - counted.len());
+                }
+                mr.queued.extend(counted);
                 let typing_text = mr.prompt.is_some() || mr.menu.view().is_some_and(|v| v.search.is_some());
                 let allow_menu_toggle = if !typing_text {
                     true
@@ -653,6 +686,15 @@ impl Runtime {
                 // Never retain or process queued menu inputs while the menu is closed.
                 mr.queued.clear();
                 if open.is_none() && now < mr.block_until {
+                    // A key or button that worked the menu is still held (Backspace / Esc / B
+                    // that closed it): the game would take it as a fresh press (a punch, the
+                    // pause menu) the moment its controls come back, so hold them until it's let go.
+                    let bound: Vec<u8> =
+                        self.hotkeys.bindings_or_none(mr.index).iter().filter_map(|c| c.vks().first().copied()).collect();
+                    let pad_state = held_pad.get_or_insert_with(|| crate::pad_menu::menu_pad(&table, now));
+                    if crate::pad_menu::menu_input_held(&table, &bound, pad_state) {
+                        mr.block_until = now.saturating_add(MENU_CLOSE_BLOCK_GRACE_MS);
+                    }
                     menu_block_until = menu_block_until.max(mr.block_until);
                 }
             }
@@ -663,6 +705,24 @@ impl Runtime {
         if menu_block_until > now && !self.state.borrow().menu_allow_game_input {
             bus::set_menu_blocking_until(menu_block_until);
             block_menu_game_controls();
+        } else if self.pad_host && !self.state.borrow().menu_allow_game_input {
+            // Another mod's menu is up (or just closed). Mods from older VIper revisions disable a
+            // list of control names, many of which this game doesn't have (the phone, most melee),
+            // and let the game's controls back 350 ms after their menu closes even while the B /
+            // Esc that closed it is still held (a punch). The host blocks every control action for
+            // them, and keeps blocking until the menu's keys and buttons are let go.
+            let blocking = bus::any_menu_blocking(now);
+            let held = self.carry_block
+                && crate::pad_menu::menu_input_held(&table, &[], held_pad.get_or_insert_with(|| crate::pad_menu::menu_pad(&table, now)));
+            if blocking || held {
+                if !blocking {
+                    bus::set_menu_blocking_until(now.saturating_add(MENU_CLOSE_BLOCK_GRACE_MS));
+                }
+                self.carry_block = true;
+                block_menu_game_controls();
+            } else {
+                self.carry_block = false;
+            }
         }
         // Chord mask: the keys of a chord that fired stay marked on the bus until each is released,
         // so input mods (Keyboard & Mouse) ignore them meanwhile.
@@ -704,9 +764,8 @@ impl Runtime {
         }
         let timers_from = self.profiling().then(crate::profile::now_us);
         crate::schedule::run_due(&self.state, now);
-        if !self.handlers.is_empty() {
-            self.deliver(now);
-        }
+        // Always: speech lines from every mod come in as events.
+        self.deliver(now);
         if let Some(t) = timers_from {
             self.state.borrow_mut().profiler.add("timers", crate::profile::now_us().saturating_sub(t));
         }
@@ -735,6 +794,7 @@ impl Runtime {
         crate::button_prompt::upkeep(&self.state, now);
         let spec = crate::textures::image_spec(&self.state.borrow());
         self.images.render(spec);
+        self.speech_tick(now);
         let report = self.state.borrow_mut().profiler.due(now);
         if report {
             Game::new(&self.state, now).log_profile();
@@ -745,8 +805,8 @@ impl Runtime {
     fn deliver(&mut self, now: u64) {
         let profiling = self.profiling();
         let game = Game::new(&self.state, now);
-        let Runtime { handlers, watcher, .. } = self;
-        if !handlers.on.is_empty() {
+        let Runtime { handlers, watcher, speech, speech_cfg, .. } = self;
+        {
             let (mut raw, lost) = {
                 let mut s = game.state.borrow_mut();
                 let local = core::mem::take(&mut s.events.local);
@@ -765,6 +825,14 @@ impl Runtime {
             }
             for r in raw.drain(..) {
                 let Some(args) = Args::decode(&r.payload) else { continue };
+                if r.name == bus::SPEECH_EVENT {
+                    if let Some(w) = crate::speech::Wire::decode(&args, &r.sender) {
+                        speech.take(w, &r.sender, now, speech_cfg);
+                    }
+                }
+                if handlers.on.is_empty() {
+                    continue;
+                }
                 let ev = ModEvent { name: r.name, sender: r.sender, args };
                 for (name, f) in handlers.on.iter_mut().filter(|(n, _)| n == "*" || *n == ev.name) {
                     let from = profiling.then(crate::profile::now_us);
@@ -776,13 +844,6 @@ impl Runtime {
                         game.state.borrow_mut().profiler.add(&label, crate::profile::now_us().saturating_sub(t));
                     }
                 }
-            }
-        } else {
-            // Nobody listens: just keep up with the bus.
-            let mut s = game.state.borrow_mut();
-            s.events.local.clear();
-            if let Some(next) = s.events.bus.as_ref().map(|b| b.next_seq()) {
-                s.events.seen = next;
             }
         }
         let (game_paused, entities_paused) = {
@@ -834,6 +895,27 @@ impl Runtime {
         }
     }
 
+    /// Works out (once a second) whether this mod draws everyone's speech, then draws it.
+    fn speech_tick(&mut self, now: u64) {
+        if self.speech.host_at == 0 || now.saturating_sub(self.speech.host_at) >= SPEECH_HOST_CHECK_MS {
+            self.speech.host_at = now.max(1);
+            let was = self.speech.is_host;
+            self.speech.is_host = match &self.state.borrow().events.bus {
+                Some(b) => crate::speech::host_of(&b.exports(now)).as_deref() == Some(self.bus_name.as_str()),
+                None => true,
+            };
+            if self.speech.is_host != was {
+                crate::log!("speech: {}", if self.speech.is_host { "this mod draws every mod's speech lines" } else { "another mod draws speech lines" });
+            }
+        }
+        let game = Game::new(&self.state, now);
+        let from = self.profiling().then(crate::profile::now_us);
+        self.speech.step(&game, now, &self.speech_cfg);
+        if let Some(t) = from {
+            game.state.borrow_mut().profiler.add("speech", crate::profile::now_us().saturating_sub(t));
+        }
+    }
+
     fn profiling(&self) -> bool {
         self.state.borrow().profiler.actions
     }
@@ -871,8 +953,9 @@ impl Runtime {
             Ok(page) => {
                 mr.menu.open(page);
                 let table = keys::read_game_keyboard();
-                mr.presses.sync(&table);
-                mr.pad_presses.sync(&crate::pad_menu::menu_pad(&table, now));
+                let sources = crate::pad_menu::Sources::read(&table, now);
+                crate::log!("menu opened; {}", sources.describe(viper_rt::pad::gameinput_status()));
+                mr.sync_input(&table, &sources, now);
                 mr.queued.clear();
                 mr.block_until = now.saturating_add(MENU_CLOSE_BLOCK_GRACE_MS);
                 if !self.state.borrow().menu_allow_game_input {
@@ -889,10 +972,56 @@ impl Runtime {
         if !self.settings.pad_menu {
             return;
         }
+        // Who hosts the chord, once a second: mods start, stop and reload. The host keeps its menu
+        // first on the bus, where older mods look for the host.
+        if self.menus.first().is_some_and(|mr| mr.index != usize::MAX)
+            && (self.pad_host_at == 0 || now.saturating_sub(self.pad_host_at) >= PAD_HOST_CHECK_MS)
+        {
+            self.pad_host_at = now.max(1);
+            if let Some(b) = &self.state.borrow().events.bus {
+                let host = crate::pad_menu::host_of(&b.exports(now));
+                let was = self.pad_host;
+                self.pad_host = host.as_deref() == Some(self.bus_name.as_str());
+                if self.pad_host && b.promote_export(bus::KIND_MENU) {
+                    crate::log!("pad menu: this mod hosts L3 + R3 (its menu moved first on the bus for older mods)");
+                } else if self.pad_host != was {
+                    crate::log!("pad menu: L3 + R3 hosted by {}", host.as_deref().unwrap_or("no mod"));
+                }
+            }
+        }
+        let sources = crate::pad_menu::Sources::read(table, now);
+        // While any menu is up, the host relays the pad to the bus for older mods' menus (they read
+        // the bus, not the game's own pad devices); a last empty reading when it stops.
+        if self.pad_host && bus::any_menu_blocking(now) {
+            bus::publish_raw_pad_buttons(crate::pad_menu::relay_buttons(&sources), now);
+            self.relaying = true;
+        } else if core::mem::take(&mut self.relaying) {
+            bus::publish_raw_pad_buttons(0, now);
+        }
         let chord = crate::pad_menu::CHORD;
-        let held = crate::pad_menu::menu_pad(table, now).buttons & chord == chord;
-        if !self.chord.pressed(held) {
+        let sticks = sources.pad().buttons & chord;
+        // After the hold opened or closed a menu, the game's controls stay blocked until both
+        // sticks are out (focus mode / look behind would toggle on their release otherwise).
+        if self.chord_block_until != 0 {
+            if sticks != 0 {
+                self.chord_block_until = now.saturating_add(MENU_CLOSE_BLOCK_GRACE_MS);
+            }
+            if now < self.chord_block_until {
+                if !self.state.borrow().menu_allow_game_input {
+                    block_menu_game_controls();
+                }
+            } else {
+                self.chord_block_until = 0;
+            }
+        }
+        // A hold, not a press: a short L3 + R3 is the game's, and nothing is blocked meanwhile.
+        if !self.chord.update(sticks == chord, now, self.settings.pad_menu_hold_ms) {
             return;
+        }
+        crate::log!("pad menu: L3 + R3 held {} ms", self.settings.pad_menu_hold_ms);
+        if !self.state.borrow().menu_allow_game_input {
+            self.chord_block_until = now.saturating_add(MENU_CLOSE_BLOCK_GRACE_MS);
+            block_menu_game_controls();
         }
         if let Some(k) = self.menus.iter().position(|mr| mr.menu.is_open()) {
             if self.menus[k].prompt.is_none() {
@@ -905,11 +1034,13 @@ impl Runtime {
             return; // another mod's menu is up: that mod closes it
         }
         let own = self.menus.first().is_some_and(|mr| mr.index != usize::MAX);
-        let list = self.state.borrow().events.bus.as_ref().map(|b| crate::pad_menu::entries(b, now)).unwrap_or_default();
-        match list.first() {
+        let exports = self.state.borrow().events.bus.as_ref().map(|b| b.exports(now)).unwrap_or_default();
+        let list = crate::pad_menu::menus_of(&exports);
+        let host = crate::pad_menu::host_of(&exports);
+        match host {
             None if own => self.toggle_menu(0, now),
             None => {}
-            Some(host) if host.module != self.bus_name => {} // the host mod shows the picker
+            Some(host) if host != self.bus_name => {} // the host mod shows the picker
             Some(_) if list.len() == 1 => {
                 crate::log!("pad menu: opened with L3 + R3");
                 self.toggle_menu(0, now);
@@ -952,8 +1083,7 @@ impl Runtime {
         let (p, page) = crate::prompt::Prompt::open(req);
         mr.menu.open(page);
         let table = keys::read_game_keyboard();
-        mr.presses.sync(&table);
-        mr.pad_presses.sync(&crate::pad_menu::menu_pad(&table, now));
+        mr.sync_input(&table, &crate::pad_menu::Sources::read(&table, now), now);
         mr.queued.clear();
         mr.prompt = Some(p);
         self.state.borrow_mut().prompt_open = true;
@@ -977,6 +1107,9 @@ impl Runtime {
         }
         if menu.is_open() {
             for input in core::mem::take(queued) {
+                if !matches!(input, Input::Char(_)) {
+                    crate::log!("menu: {input:?}");
+                }
                 match (menu.input(input), prompt.as_mut()) {
                     (Some(event), Some(p)) => {
                         if let Some(a) = p.event(menu, event) {
@@ -1014,6 +1147,7 @@ impl Runtime {
             handler.tick(&Game::new(&self.state, now), menu);
         }
         if core::mem::replace(&mut mr.was_open, open) && !open {
+            crate::log!("menu: closed");
             handler.closed(&Game::new(&self.state, now));
         }
         if menu.is_open() {
@@ -1113,6 +1247,10 @@ struct MenuRuntime {
     menu: Menu,
     presses: KeyPresses,
     pad_presses: PadPresses,
+    /// One pad source at a time, and one menu input per physical press across the keyboard and
+    /// the pad ([`crate::pad_menu::Arbiter`], [`crate::pad_menu::PressGate`]).
+    arbiter: crate::pad_menu::Arbiter,
+    gate: crate::pad_menu::PressGate,
     /// Menu inputs seen while open (keyboard + controller), applied on the home thread.
     queued: Vec<Input>,
     movie: Option<ui::Movie>,
@@ -1151,6 +1289,8 @@ impl MenuRuntime {
             menu: Menu::new(),
             presses: KeyPresses::new(),
             pad_presses: PadPresses::new(),
+            arbiter: Default::default(),
+            gate: Default::default(),
             queued: Vec::new(),
             movie: None,
             prompt: None,
@@ -1163,6 +1303,16 @@ impl MenuRuntime {
     }
 
     /// Brings the movie up to date with the menu.
+    /// Starts input over as the menu opens: what is held now (the key or buttons that opened
+    /// it) doesn't count as a press in the menu.
+    fn sync_input(&mut self, table: &keys::KeyTable, sources: &crate::pad_menu::Sources, now: u64) {
+        self.presses.sync(table);
+        self.arbiter.sync(sources);
+        let pad = self.arbiter.pick(sources, now);
+        self.pad_presses.sync(&sources.pad());
+        self.gate.sync(crate::pad_menu::keys_held(table), crate::pad_menu::pad_held(&pad) | crate::pad_menu::pad_held(&sources.pad()), now);
+    }
+
     fn render(&mut self) {
         let view = self.menu.view();
         if view == self.shown || self.failed {
@@ -1245,6 +1395,16 @@ impl MenuRuntime {
 /// How long (ms) to keep blocking conflicting game controls after the menu closes, so pressing
 /// Esc to close the menu doesn't also trigger the game's pause/map screen while Esc is released.
 const MENU_CLOSE_BLOCK_GRACE_MS: u64 = 350;
+
+/// How often a mod works out whether it draws every mod's speech lines.
+const SPEECH_HOST_CHECK_MS: u64 = 1000;
+
+/// How often a mod works out whether it hosts the controller menu chord.
+const PAD_HOST_CHECK_MS: u64 = 1000;
+
+/// How long each menu tick keeps every control action disabled for (the game holds this deadline
+/// itself, between VIper's hook calls).
+const MENU_BLOCK_ALL_MS: u32 = 120;
 
 /// Controls disabled each tick while the menu is open (and briefly after closing) when
 /// `menu_blocks_game_input` is enabled, so neither keyboard nor controller inputs leak through
@@ -1402,6 +1562,11 @@ const MENU_BLOCKED_CONTROLS: &[crate::controls::Control] = &[
 ];
 
 fn block_menu_game_controls() {
+    // Every control action the player's pad has, whatever drives it (its face buttons, D-pad,
+    // shoulders, triggers and sticks, keys, mouse): the phone on D-pad up, melee on B / Circle and
+    // all the rest, with a deadline the game keeps between hook calls.
+    viper_rt::engine::controls::disable_all_for(MENU_BLOCK_ALL_MS);
+    // And by name, with the actions bound to the same input (also where the above is missing).
     for &ctrl in MENU_BLOCKED_CONTROLS {
         crate::controls::disable_with_related_raw(ctrl);
     }

@@ -79,6 +79,7 @@ pub mod replace;
 mod runtime;
 pub mod scaleform;
 pub mod schedule;
+pub mod speech;
 pub mod scene3d;
 pub mod scripts;
 pub mod stats;

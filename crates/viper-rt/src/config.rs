@@ -34,6 +34,8 @@ pub const SECTION_VIPER: &str = "viper";
 pub const SECTION_KEYS: &str = "keys";
 /// Free-form settings for the mod.
 pub const SECTION_MOD: &str = "mod";
+/// NPC speech text, for every mod's lines ([`SpeechSettings`]).
+pub const SECTION_SPEECH: &str = "speech";
 
 /// Parsed settings: fully qualified, lower-cased keys (`section.key`) in file order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -217,7 +219,7 @@ impl Config {
         let mut out: Vec<&str> = Vec::new();
         for (k, _) in &self.entries {
             let s = k.split('.').next().unwrap_or("");
-            if ![SECTION_VIPER, SECTION_KEYS, SECTION_MOD].contains(&s) && !out.contains(&s) {
+            if ![SECTION_VIPER, SECTION_KEYS, SECTION_MOD, SECTION_SPEECH].contains(&s) && !out.contains(&s) {
                 out.push(s);
             }
         }
@@ -358,6 +360,9 @@ pub struct Settings {
     pub profile_actions: bool,
     /// Holding both sticks in (L3 + R3) opens the mod menus with a controller.
     pub pad_menu: bool,
+    /// How long both sticks must stay in before the chord opens or closes a menu (ms; 0 = at once).
+    /// A short L3 + R3 press stays the game's (focus mode).
+    pub pad_menu_hold_ms: u64,
 }
 
 impl Default for Settings {
@@ -370,6 +375,7 @@ impl Default for Settings {
             profile_ms: 0,
             profile_actions: false,
             pad_menu: true,
+            pad_menu_hold_ms: 600,
         }
     }
 }
@@ -388,6 +394,7 @@ impl Settings {
                 "profile_ms" => parse_u64(v).map(|ms| s.profile_ms = ms).is_some(),
                 "profile_actions" => parse_bool(v).map(|b| s.profile_actions = b).is_some(),
                 "pad_menu" => parse_bool(v).map(|b| s.pad_menu = b).is_some(),
+                "pad_menu_hold_ms" => parse_u64(v).filter(|&ms| ms <= 5000).map(|ms| s.pad_menu_hold_ms = ms).is_some(),
                 // Read by the launcher (viper.exe), not in the game: another VIctory build to run with.
                 "runtime" => true,
                 _ => {
@@ -400,7 +407,84 @@ impl Settings {
             }
         }
         for sec in cfg.unknown_sections() {
-            bad.push(alloc::format!("unknown section `[{sec}]` (known: [viper], [keys], [mod])"));
+            bad.push(alloc::format!("unknown section `[{sec}]` (known: [viper], [keys], [mod], [speech])"));
+        }
+        (s, bad)
+    }
+}
+
+/// How NPC speech lines are shown ([`SpeechSettings::mode`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpeechMode {
+    /// Above the speaker's head while they are in sight; lines from speakers out of sight go to
+    /// the subtitle line. Mods may ask for one or the other.
+    Auto,
+    /// Always above the head (lines from speakers out of sight aren't shown).
+    Bubble,
+    /// Always on the subtitle line at the bottom of the screen.
+    Subtitle,
+}
+
+/// The player's settings for NPC speech text, `[speech]` in `viper.toml`:
+///
+/// ```toml
+/// [speech]
+/// enabled = true      # false: no speech text from any mod
+/// mode = "auto"       # auto, bubble or subtitle
+/// size = 1.0          # text size, 0.5 to 2
+/// secs = 0            # 0: each line's own time; more: every line stays up at least this long
+/// distance = 25       # metres: bubbles further away fade out
+/// ambient = true      # false: no ambient chatter (lines mods mark as ambient)
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpeechSettings {
+    pub enabled: bool,
+    pub mode: SpeechMode,
+    pub size: f32,
+    pub secs: f32,
+    pub distance: f32,
+    pub ambient: bool,
+}
+
+impl Default for SpeechSettings {
+    fn default() -> Self {
+        Self { enabled: true, mode: SpeechMode::Auto, size: 1.0, secs: 0.0, distance: 25.0, ambient: true }
+    }
+}
+
+fn parse_f32_in(v: &str, lo: f32, hi: f32) -> Option<f32> {
+    let f: f32 = v.trim().parse().ok()?;
+    (f.is_finite() && f >= lo && f <= hi).then_some(f)
+}
+
+impl SpeechSettings {
+    /// Reads `[speech]`. Returns the settings and complaints about values that were ignored.
+    pub fn from_config(cfg: &Config) -> (Self, Vec<String>) {
+        let mut s = Self::default();
+        let mut bad = Vec::new();
+        for (k, v) in cfg.section(SECTION_SPEECH) {
+            let ok = match k {
+                "enabled" => parse_bool(v).map(|b| s.enabled = b).is_some(),
+                "mode" => match v.trim().to_ascii_lowercase().as_str() {
+                    "auto" => Some(SpeechMode::Auto),
+                    "bubble" | "bubbles" => Some(SpeechMode::Bubble),
+                    "subtitle" | "subtitles" => Some(SpeechMode::Subtitle),
+                    _ => None,
+                }
+                .map(|m| s.mode = m)
+                .is_some(),
+                "size" => parse_f32_in(v, 0.5, 2.0).map(|f| s.size = f).is_some(),
+                "secs" => parse_f32_in(v, 0.0, 30.0).map(|f| s.secs = f).is_some(),
+                "distance" => parse_f32_in(v, 2.0, 100.0).map(|f| s.distance = f).is_some(),
+                "ambient" => parse_bool(v).map(|b| s.ambient = b).is_some(),
+                _ => {
+                    bad.push(alloc::format!("unknown setting `speech.{k}`"));
+                    continue;
+                }
+            };
+            if !ok {
+                bad.push(alloc::format!("bad value for `speech.{k}`: {v}"));
+            }
         }
         (s, bad)
     }
@@ -409,6 +493,20 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speech_settings() {
+        let (c, _) = Config::parse("[speech]\nenabled = off\nmode = Subtitle\nsize = 1.5\nsecs = 4\ndistance = 300\nvolume = 2\n");
+        let (s, bad) = SpeechSettings::from_config(&c);
+        assert!(!s.enabled);
+        assert_eq!(s.mode, SpeechMode::Subtitle);
+        assert_eq!(s.size, 1.5);
+        assert_eq!(s.secs, 4.0);
+        assert_eq!(s.distance, SpeechSettings::default().distance, "out of range: kept");
+        assert_eq!(bad.len(), 2, "{bad:?}");
+        let (_, bad) = Settings::from_config(&c);
+        assert!(bad.is_empty(), "[speech] is a known section: {bad:?}");
+    }
 
     #[test]
     fn sections_quotes_comments() {
@@ -497,8 +595,15 @@ mod tests {
                 update: true,
                 profile_ms: 0,
                 profile_actions: false,
+                pad_menu: true,
+                pad_menu_hold_ms: 600,
             }
         );
+        let (c, _) = Config::parse("[viper]\npad_menu_hold_ms = 900\n");
+        assert_eq!(Settings::from_config(&c).0.pad_menu_hold_ms, 900);
+        let (c, _) = Config::parse("[viper]\npad_menu_hold_ms = 60000\n");
+        let (s2, bad2) = Settings::from_config(&c);
+        assert_eq!((s2.pad_menu_hold_ms, bad2.len()), (600, 1), "over 5 s is refused");
         assert_eq!(bad.len(), 2, "{bad:?}");
         let (c, _) = Config::parse("model_wait_ms = 999999");
         let (s, bad) = Settings::from_config(&c);

@@ -137,12 +137,27 @@ m.action("panic_button", Chord::new(Key::K).ctrl().shift(), |g| { ... });
   modifier's first press still reaches the game before the chord exists, so prefer plain keys
   that Keyboard & Mouse doesn't bind.
 * **Every menu works with a controller, with no code in the mod.** Holding both sticks in
-  (L3 + R3) opens the menus: one mod menu opens at once; with several, a "VIper Mods" list shows
-  them and the chosen mod opens its own. The same chord closes an open menu. In a menu the D-pad or
+  (L3 + R3) for 600 ms (`viper.pad_menu_hold_ms`) opens the menus; a short L3 + R3 stays the
+  game's (focus mode) and nothing is blocked while the hold is pending. One mod menu opens at once;
+  with several, a "VIper Mods" list shows them and the chosen mod opens its own. The same hold
+  closes an open menu, and the game's controls stay blocked until both sticks are let go. One
+  physical press is one menu input: menu presses take one pad source at a time, and the same input
+  from the keyboard and the pad (a runtime turning keys into pad buttons, LARP's Enter / Backspace /
+  arrows, or the other way round) within 120 ms counts once. In a menu the D-pad or
   left stick moves, A / Cross selects, B / Circle goes back (and closes on the first page), and
-  LB / RB (L1 / R1) page. The pad is read through GameInput (Xbox pads and a DualSense the runtime
-  presents as a pad) and XInput, below the game's controls, so the pad's game actions stay blocked
-  while the menu is open. Design menus for it: changing a value is selecting its row (cycle through
+  LB / RB (L1 / R1) page. The pad is read below the game's controls (the game's own pad devices,
+  GameInput, XInput and the bus), so it works with any runtime's pad, a native DualSense under LARP
+  included, and every one of the game's control actions (about 700: the phone on D-pad up, melee on
+  B / Circle, all of them, whatever drives them) stays disabled while the menu is open, through the
+  game's own "disable all controls for a while" with a deadline it keeps between VIper's calls.
+  Mods built on different VIper versions share the chord: the newest one hosts it and the picker
+  (it lists its level on the bus and moves its menu ahead of older mods', where they look for the
+  host), lists older mods' menus (mods from before controller menus aren't listed), relays the pad
+  to their menus, and blocks the game's controls for them too. Keys and buttons that
+  worked the menu (arrows, Enter, Esc, Backspace, the menu's hotkey, D-pad, A, B) keep the game's
+  controls blocked until they are let go, so backing out never reaches the game as a punch or the
+  pause menu. Each menu open logs a `pad sources:` line (what each source reads) to the mod's log.
+  Design menus for it: changing a value is selecting its row (cycle through
   values on Select, as left / right only reach pages the mod draws itself). The chord reaches
   mods built on this version or later; `viper.pad_menu = false` turns it off.
 * **Menu text fits itself.** A page title (40 px bold) that doesn't fit shrinks to 28 px and a row
@@ -269,6 +284,72 @@ Blip types and styles are entries of the game's blip table, named `BLIP_STYLE_..
 `BlipType::named("BLIP_STYLE_STORE")`, or the constants on `BlipType` (`WAYPOINT`, `LOCATION`,
 `OBJECTIVE`, `CAR`, `RADIUS`; styles `FRIENDLY`, `ENEMY`, `NEUTRAL`, `FLASH`, `RED`, `GREEN`, `BLUE`,
 `YELLOW`, `PINK`). `g.blip_types()` lists every one the game has. See `mods/examples/marker`.
+
+### NPC speech: bubbles and subtitles
+
+`viper::speech` makes a ped say a line of text. VIper draws it, times it and takes it down: a bubble
+over the ped's head that follows them while they are in sight, or a subtitle line with the
+speaker's name at the bottom of the screen. Every mod's lines go over the bus to one mod (the one
+built on the newest VIper; the first in load order on a tie), which queues them together and
+draws them all, so two mods talking through the same ped take turns instead of drawing over each
+other.
+
+```rust
+use viper::speech::{self, Priority, SayOpts, Style};
+
+m.on_start(|g| {
+    // How this mod's speakers look: name tag colour, size, icon (and a default name).
+    speech::define_style(g, "crew", Style::new(0xE8A33D).icon('★'));
+    Ok(())
+});
+
+m.action("talk", Key::F9, |g| {
+    let ped = g.closest_ped(10.0)?;
+    speech::say(g, &ped, "Keep your head down.", SayOpts::new().name("Marco").style("crew"))?;
+    Ok(())
+});
+```
+
+| Call | What it does |
+|---|---|
+| `speech::say(g, &ped, text, opts)` | The ped says `text` once its earlier lines are done |
+| `speech::say_ambient(g, &ped, text)`, `say_ambient_styled(g, &ped, text, style)` | Chatter: only from a ped quiet for 25 s, never queued, never interrupts; players can turn it off |
+| `speech::clear(g, &ped)` | Takes the ped's line down and drops its waiting ones (every mod's) |
+| `speech::clear_mine(g)` | Takes down every line this mod said |
+| `speech::define_style(g, key, Style::new(0xRRGGBB).name(..).size(..).icon(..))` | A look for a gang, faction or character, picked per line with `.style(key)` |
+| `ped.head_position()` | Where the ped's head bone is (what bubbles hang from) |
+
+`SayOpts::new()` builders: `.secs(4.0)` (default: from the text's length, 2 to 9 s), `.name("Marco")`,
+`.color(0xFF8800)`, `.icon('★')` (one of `speech::ICONS`), `.style("crew")`, `.mode(Mode::Subtitle)`
+or `Mode::Bubble` (followed when the player's mode is `auto`), `.priority(Priority::High)`.
+
+How lines behave:
+
+* **One at a time per ped.** The next line waits for the current one to end, plus a short gap. A
+  line of higher priority (`Ambient` < `Low` < `Normal` < `High`) cuts the current one short. A ped
+  keeps at most four lines waiting. The same text from the same ped within 6 s is dropped, so
+  calling `say` every frame shows the line once.
+* **Bubble or subtitle.** A bubble shows while the ped is on screen, within the player's distance
+  and not behind a wall (the camera's line of sight is checked); it fades in and out, shrinks a
+  little with distance, and fades away when the ped leaves the view. A line whose speaker is out of
+  sight when it starts goes to the subtitle line instead (ambient lines are then not shown).
+* **Hidden** during cutscenes, while a VIper menu or text prompt is up, and while the game is paused
+  (pause menu, map, loading); lines keep their time meanwhile. The phone doesn't hide them yet.
+* **Text**: Latin letters with accents, dashes, curly quotes, "…" and `speech::ICONS`; anything else
+  shows as `?`. Bubbles wrap to four lines, subtitles to two, then end in "…".
+* A mod may send 12 lines a second; more fail with `Error::Busy`.
+
+Players set it up in `viper.toml`:
+
+```toml
+[speech]
+enabled = true      # false: no speech text from any mod
+mode = "auto"       # auto, bubble or subtitle
+size = 1.0          # text size, 0.5 to 2
+secs = 0            # 0: each line's own time; more: every line stays up at least this long
+distance = 25       # metres: bubbles further away fade out
+ambient = true      # false: no ambient chatter
+```
 
 
 ### Scaleform movies
@@ -615,7 +696,12 @@ apply to the weapon in hand. See `mods/examples/loadouts`.
 `pressed`, `released`, `just_pressed`, `just_released`, `value` (-1.0 to 1.0 for sticks),
 `raw_value`. Name one with `control!("INPUT_JUMP")` or use the constants (`controls::AIM`, ...).
 `controls::disable` blocks a control for the game's current input update only; the game clears it
-at the next one, so it can't be held from a mod.
+at the next one, so it can't be held from a mod. `controls::disable_all_for(g, ms)` disables every
+control action (pad, keyboard and mouse) and the game keeps them disabled for `ms`.
+`controls::all(g)` lists every control action the game has, by name hash: with `pressed` it shows
+what a button drives. Many GTA V names don't exist in this game (`INPUT_PHONE_UP`, every
+`INPUT_CELLPHONE_*`, `INPUT_MELEE_ATTACK_ALTERNATE`, `INPUT_PAUSE_MENU`, ...); disabling an unknown
+name does nothing, so check a name against `all` before relying on it.
 
 ## Settings
 
@@ -629,6 +715,10 @@ log_file = true          # viper.log next to the game
 model_wait_ms = 5000
 enabled = true           # false: run no actions
 pad_menu = true          # false: L3 + R3 doesn't open the mod menus
+pad_menu_hold_ms = 600   # how long L3 + R3 must be held (0: at once; a tap is the game's focus mode)
+
+[speech]                 # NPC speech text from every mod (see "NPC speech" above)
+mode = "auto"            # auto, bubble or subtitle; also enabled, size, secs, distance, ambient
 
 [keys]                   # one line per action: a key, chord, comma-separated list ("F4, M"), or "none"
 menu = "F4, M"
