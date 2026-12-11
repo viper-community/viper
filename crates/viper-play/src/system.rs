@@ -340,10 +340,18 @@ pub fn explain_stop(code: i32, since: SystemTime, log: &Path) -> String {
     env.extend(viper_patch::update::parse_custom_env_vars(&viper_patch::update::custom_env_vars(
         &viper_patch::cli::program_dir(),
     )));
+    // The runtime's own output (LARP / Vodka write theirs into the launcher's log): frame generation
+    // its settings.ini turned on, and the GPU failing, show up only there.
+    let runtime_log = read_head_and_tail(log, 8 << 20);
+    let runtime_fg = crate::crash_hints::runtime_frame_generation(&runtime_log).filter(|_| {
+        crate::crash_hints::gpu_fault(&lower) || crate::crash_hints::gpu_fault(&runtime_log.to_ascii_lowercase())
+    });
     let mut msg = if frame_generation_crash(&lower, &env) {
         "The crash happened in frame generation. Turn frame generation off (and remove the MFG Unlocker / \
          RTXMFG files from the game folder if you added them) and try again."
             .to_string()
+    } else if let Some(fg) = &runtime_fg {
+        crate::crash_hints::runtime_frame_generation_hint(fg)
     } else if lower.contains("device removed") || lower.contains("host gpu failure") {
         "The game stopped: the graphics card refused one of the game's commands (\"device removed\").\n\
          Make sure your graphics driver is up to date and that VIper is the newest version. If it keeps \
@@ -380,11 +388,28 @@ pub fn frame_generation_crash(crash_lower: &str, env: &[(String, String)]) -> bo
         let on = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
         on && (k.ends_with("_MFG_UNLOCKER") || k == "DARNER_FSR_FRAMEGEN")
     });
-    let gpu_fault = crash_lower.contains("device removed")
-        || crash_lower.contains("host gpu failure")
-        || crash_lower.contains("0x887a0005")
-        || crash_lower.contains("0x887a0006");
-    forced && gpu_fault
+    forced && crate::crash_hints::gpu_fault(crash_lower)
+}
+
+/// The text of `path`: all of it when it is at most `2 * half` bytes, else its first and last `half`
+/// bytes (the runtime says what it turned on at the start, and how it failed at the end).
+fn read_head_and_tail(path: &Path, half: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut bytes = Vec::new();
+    if len <= 2 * half {
+        let _ = file.read_to_end(&mut bytes);
+    } else {
+        let _ = file.by_ref().take(half).read_to_end(&mut bytes);
+        bytes.push(b'\n');
+        if file.seek(SeekFrom::End(-(half as i64))).is_ok() {
+            let _ = file.read_to_end(&mut bytes);
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// The newest `crashes.log` VIctory / ReVIctory / FoxHound wrote since `since`, with its last few KB.

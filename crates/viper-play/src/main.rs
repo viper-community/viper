@@ -47,6 +47,8 @@ mod keybinds;
 mod runtime;
 mod runtime_detect;
 mod saves;
+#[cfg_attr(not(windows), allow(dead_code))] // used by `system`, which is Windows-only
+mod crash_hints;
 #[cfg(windows)]
 mod system;
 #[cfg(windows)]
