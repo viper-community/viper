@@ -63,6 +63,7 @@ mod hud;
 mod ids;
 pub mod interior;
 pub mod items;
+pub mod language;
 pub mod menu;
 pub mod native_mesh;
 pub mod native_vehicle;

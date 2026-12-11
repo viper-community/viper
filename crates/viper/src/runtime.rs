@@ -168,6 +168,8 @@ struct Runtime {
     /// NPC speech: every mod's lines, drawn when this mod is the speech host.
     speech: crate::speech::Host,
     speech_cfg: viper_rt::config::SpeechSettings,
+    /// `viper.game_language`, applied once the player's settings are in.
+    language: crate::language::Apply,
 }
 
 enum Phase {
@@ -418,6 +420,7 @@ fn init(register: fn(&mut Mod), name: &str, version: &str, home: Option<u32>) ->
         cfg.merge(c);
     }
     let (settings, bad) = Settings::from_config(&cfg);
+    let settings_language = settings.game_language.clone();
     problems.extend(bad);
     crate::pad_menu::set_active_chord(settings.pad_menu_chord);
     let (pad_chord, pad_hold) = (settings.pad_menu_chord, settings.pad_menu_hold_ms);
@@ -594,6 +597,7 @@ fn init(register: fn(&mut Mod), name: &str, version: &str, home: Option<u32>) ->
         carry_block: false,
         speech: crate::speech::Host::default(),
         speech_cfg,
+        language: crate::language::Apply::new(settings_language),
     }))
 }
 
@@ -767,6 +771,7 @@ impl Runtime {
         };
 
         self.state.borrow_mut().service(now);
+        self.language.tick(now);
         if !self.on_start.is_empty() && viper_rt::engine::local_ped() != 0 {
             let game = Game::new(&self.state, now);
             for mut f in core::mem::take(&mut self.on_start) {

@@ -366,6 +366,10 @@ pub struct Settings {
     /// The buttons that open and close the mod menus (`BTN_*` mask, two or more), written like
     /// `pad_menu_chord = "View+DPadDown"` (the default) or `"L3+R3"` ([`crate::pad::parse_chord`]).
     pub pad_menu_chord: u16,
+    /// `game_language`: the language the game itself runs in (its text, subtitles and fonts), by
+    /// name, English name, code or locale (`"japanese"`, `"ja"`, `"ja-JP"`); `None` (absent,
+    /// empty or `"auto"`) leaves the game's own choice.
+    pub game_language: Option<String>,
 }
 
 impl Default for Settings {
@@ -380,6 +384,7 @@ impl Default for Settings {
             pad_menu: true,
             pad_menu_hold_ms: 600,
             pad_menu_chord: crate::pad::DEFAULT_MENU_CHORD,
+            game_language: None,
         }
     }
 }
@@ -409,6 +414,11 @@ impl Settings {
                         continue;
                     }
                 },
+                "game_language" => {
+                    let l = v.trim();
+                    s.game_language = (!l.is_empty() && !l.eq_ignore_ascii_case("auto")).then(|| String::from(l));
+                    true
+                }
                 // Read by the launcher (viper.exe), not in the game: another VIctory build to run with.
                 "runtime" => true,
                 _ => {
@@ -612,6 +622,7 @@ mod tests {
                 pad_menu: true,
                 pad_menu_hold_ms: 600,
                 pad_menu_chord: crate::pad::DEFAULT_MENU_CHORD,
+                game_language: None,
             }
         );
         let (c, _) = Config::parse("[viper]\npad_menu_chord = \"L3+R3\"\n");
@@ -628,6 +639,10 @@ mod tests {
         let (s2, bad2) = Settings::from_config(&c);
         assert_eq!((s2.pad_menu_hold_ms, bad2.len()), (600, 1), "over 5 s is refused");
         assert_eq!(bad.len(), 2, "{bad:?}");
+        let (c, _) = Config::parse("[viper]\ngame_language = \" ja-JP \"\n");
+        assert_eq!(Settings::from_config(&c).0.game_language.as_deref(), Some("ja-JP"));
+        let (c, _) = Config::parse("[viper]\ngame_language = \"auto\"\n");
+        assert_eq!(Settings::from_config(&c).0.game_language, None);
         let (c, _) = Config::parse("model_wait_ms = 999999");
         let (s, bad) = Settings::from_config(&c);
         assert_eq!(s.model_wait_ms, Settings::default().model_wait_ms);

@@ -734,6 +734,7 @@ pad_menu_hold_ms = 600   # how long the chord must be held (0: at once)
 
 [speech]                 # NPC speech text from every mod (see "NPC speech" above)
 mode = "auto"            # auto, bubble or subtitle; also enabled, size, secs, distance, ambient
+game_language = "japanese"  # optional: the game's own language (text, subtitles, fonts); see below
 
 [keys]                   # one line per action: a key, chord, comma-separated list ("F4, M"), or "none"
 menu = "F4, M"
@@ -753,6 +754,21 @@ fn register(m: &mut Mod) {
     ...
 }
 ```
+
+### The game's language
+
+The game carries 13 languages: English, French, German, Italian, Spanish, Mexican Spanish,
+Brazilian Portuguese, Polish, Russian, Korean, Simplified Chinese, Traditional Chinese and
+**Japanese**. Japanese text and its font library (Noto Sans JP) ship with the supported build, but
+the game marks Japanese for another edition and never offers it. `game_language` under `[viper]`
+switches the game to any of them, Japanese included: by name (`"japanese"`), English name
+(`"Japanese"`), code (`"ja"`) or locale (`"ja-JP"`). VIper applies it once the player's own settings
+are loaded (on the title screens, before the world), through the game's own settings manager, so the
+game reloads its text and fonts itself. It is not saved in the game's settings: remove the line (or
+set `"auto"`) to get the game's own choice back on the next start.
+
+Mods can read the table and switch at run time with `viper::language` (`list`, `find`, `current`,
+`request`).
 
 Key names: `A`–`Z`, `0`–`9`, `Minus`, `Period`, `Comma`, `F1`–`F12`, `Numpad0`–`Numpad9`, `NumpadAdd`, `NumpadSubtract`,
 `NumpadMultiply`, `NumpadDivide`, `NumpadDecimal`, `Space`, `Enter`, `Tab`, `Backspace`, `Escape`,
