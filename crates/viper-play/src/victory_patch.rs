@@ -47,9 +47,22 @@ pub fn blake3_hex_file(path: &Path) -> Result<String, String> {
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-/// Returns `true` if `bytes` contains the 64-byte ASCII `RETAIL_BUILD` hash at least once.
+/// The four 16-char pieces of a 64-char hash, as written and character-reversed. Runtimes keep
+/// [`RETAIL_BUILD`] whole, by its 16-char prefix (LARP's vehicle controls and watchdog), or split:
+/// VODKA stores it as reversed 32-char halves, so the whole hash never appears there and patching
+/// only the prefix left it half-patched.
+fn hash_pieces(hash: &[u8]) -> Vec<Vec<u8>> {
+    let mut pieces: Vec<Vec<u8>> = hash.chunks(16).map(|c| c.to_vec()).collect();
+    let reversed: Vec<Vec<u8>> = pieces.iter().map(|p| p.iter().rev().copied().collect()).collect();
+    pieces.extend(reversed);
+    pieces
+}
+
+/// Returns `true` if `bytes` carries [`RETAIL_BUILD`]: whole, or any of its 16-char pieces (as
+/// written or reversed).
 pub fn contains_retail_hash(bytes: &[u8]) -> bool {
     find_next(bytes, 0, RETAIL_BUILD.as_bytes()).is_some()
+        || hash_pieces(RETAIL_BUILD.as_bytes()).iter().any(|p| find_next(bytes, 0, p).is_some())
 }
 
 /// Returns `true` if `bytes` natively honors `DARNER_ALLOW_MODDED=1` or `VICTORY_ALLOW_MODDED=1`
@@ -61,9 +74,9 @@ pub fn supports_allow_modded_env(bytes: &[u8]) -> bool {
         || find_next(bytes, 0, b"LARP_ALLOW_MODDED").is_some()
 }
 
-/// Replaces every non-overlapping occurrence of [`RETAIL_BUILD`] (64-byte full hex) and any
-/// remaining standalone 16-byte prefix (`&RETAIL_BUILD[..16]`, used by LARP for vehicle controls
-/// and watchdog build-matching) in `bytes` with `new_hash_hex` / `&new_hash_hex[..16]`,
+/// Replaces every non-overlapping occurrence of [`RETAIL_BUILD`] (64-byte full hex) with
+/// `new_hash_hex`, then every remaining 16-char piece of it (as written or reversed: LARP's
+/// standalone prefix, VODKA's reversed halves) with the matching piece of `new_hash_hex`,
 /// returning the total number of replacements made.
 pub fn patch_bytes(bytes: &mut [u8], new_hash_hex: &str) -> Result<usize, String> {
     let needle = RETAIL_BUILD.as_bytes();
@@ -88,14 +101,15 @@ pub fn patch_bytes(bytes: &mut [u8], new_hash_hex: &str) -> Result<usize, String
         count += 1;
         pos = found + needle.len();
     }
-    // Also patch standalone 16-byte hash prefixes (e.g. LARP's vehicle controls & watchdog tables).
-    let short_needle = &needle[..16];
-    let short_replacement = &replacement[..16];
-    let mut short_pos = 0;
-    while let Some(found) = find_next(bytes, short_pos, short_needle) {
-        bytes[found..found + short_needle.len()].copy_from_slice(short_replacement);
-        count += 1;
-        short_pos = found + short_needle.len();
+    // Then every 16-char piece left over, as written or reversed, each by its own replacement
+    // piece: LARP's standalone prefix, and VODKA's reversed 32-char halves (all four pieces).
+    for (piece, with) in hash_pieces(needle).iter().zip(hash_pieces(replacement)) {
+        let mut at = 0;
+        while let Some(found) = find_next(bytes, at, piece) {
+            bytes[found..found + piece.len()].copy_from_slice(&with);
+            count += 1;
+            at = found + piece.len();
+        }
     }
     Ok(count)
 }
@@ -126,9 +140,13 @@ fn fallback_cache_dir(program_dir: &Path) -> PathBuf {
         .unwrap_or_else(|| program_dir.join("runtimes"))
 }
 
+/// Bumped whenever [`patch_bytes`] patches more than before, so copies patched by an older VIper
+/// are made again instead of reused (`-p2`: all four hash pieces, for VODKA).
+const PATCH_GENERATION: &str = "-p2";
+
 fn cache_dir_name(rt_hash_hex: &str, game_hash_hex: &str) -> String {
     format!(
-        "{CACHE_DIR_PREFIX}{}-{}",
+        "{CACHE_DIR_PREFIX}{}-{}{PATCH_GENERATION}",
         &rt_hash_hex[..16],
         &game_hash_hex[..16]
     )
@@ -505,6 +523,46 @@ mod tests {
                 .count(),
             4
         );
+    }
+
+    #[test]
+    fn patch_bytes_replaces_all_four_pieces_of_split_hashes() {
+        // VODKA stores the hash as reversed 32-char halves: the whole hash never appears, and
+        // patching only the 16-char prefix left it half-patched.
+        let old = RETAIL_BUILD.as_bytes();
+        let new_hash = blake3::hash(b"modded-game-exe").to_hex().to_string();
+        let new = new_hash.as_bytes();
+        let rev = |s: &[u8]| s.iter().rev().copied().collect::<Vec<u8>>();
+        // Swapped halves, then each half with its characters reversed.
+        let mut buf = b"a=".to_vec();
+        buf.extend_from_slice(&old[32..]);
+        buf.extend_from_slice(&old[..32]);
+        buf.extend_from_slice(b";b=");
+        buf.extend_from_slice(&rev(&old[..32]));
+        buf.extend_from_slice(&rev(&old[32..]));
+        buf.extend_from_slice(b";");
+        assert!(find_next(&buf, 0, old).is_none(), "no whole hash in the fixture");
+        assert!(contains_retail_hash(&buf), "the pieces are found");
+        let len = buf.len();
+        let count = patch_bytes(&mut buf, &new_hash).unwrap();
+        assert_eq!(count, 8, "every 16-char piece, as written and reversed");
+        assert_eq!(buf.len(), len);
+        let mut want = b"a=".to_vec();
+        want.extend_from_slice(&new[32..]);
+        want.extend_from_slice(&new[..32]);
+        want.extend_from_slice(b";b=");
+        want.extend_from_slice(&rev(&new[..32]));
+        want.extend_from_slice(&rev(&new[32..]));
+        want.extend_from_slice(b";");
+        assert_eq!(buf, want);
+        assert!(!contains_retail_hash(&buf), "no piece of the retail hash is left");
+    }
+
+    #[test]
+    fn cache_dirs_carry_the_patch_generation() {
+        // Copies patched by an older VIper (prefix only) are not reused.
+        let name = cache_dir_name(&"a".repeat(64), &"b".repeat(64));
+        assert_eq!(name, format!(".viper-rt-{}-{}-p2", "a".repeat(16), "b".repeat(16)));
     }
 
     #[test]

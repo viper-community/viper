@@ -6,7 +6,7 @@ executable, so the patched executable runs under anything that runs the original
 
 ```
  your game_scarlett_master.exe ─┐
-                                ├─► viper-patch ─► game_modded.exe (original + a .viper section)
+                                ├─► viper-patch ─► game_modded.exe (original + .viper sections)
  mods/*.dll (viper SDK) ────────┘
 ```
 
@@ -139,8 +139,12 @@ unavailable.
    base), then the signature bytes at every game address the runtime uses, and the vtable slots it
    calls through (`viper_layout::Build::verify`). A mismatch names the site and the bytes found.
 2. Resolves each borrowed import to the game's IAT slot.
-3. Maps the mod DLL into a new `.viper` section after the image and applies its relocations for the
-   game's preferred base.
+3. Maps the mod DLL into new `.viper` sections after the image and applies its relocations for the
+   game's preferred base. `.viper` is consecutive sections of that name: code (the mods' executable
+   sections, the trampoline and the early stub; RWX) and data (headers, the mods' other sections and
+   the tables; RW, not executable), each starting on a page, so runtimes that scan the image's
+   executable bytes (VODKA) never decode tables as instructions. Without header room for the extra
+   section headers, or for a mod whose sections aren't page-aligned, it stays one RWX section.
 4. Fills the link block.
 5. Rebuilds the base relocation table (the game's entries, the mod's, and the link block's
    pointers) and the exception table (the game's entries, then the mod's, rebased) inside `.viper`

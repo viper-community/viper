@@ -5,8 +5,12 @@
 //!    address the runtime uses, and the vtable slots it calls through ([`viper_layout::Build`]).
 //!    Any mismatch is a refusal, never a guess.
 //! 2. Finds the game's own import slot for every OS/CRT function the runtime borrows.
-//! 3. Maps the mod DLL (no imports, no TLS, no entry point) into a new `.viper` section after the
-//!    image and applies its relocations for the game's preferred base.
+//! 3. Maps the mod DLL (no imports, no TLS, no entry point) into new `.viper` sections after the
+//!    image and applies its relocations for the game's preferred base. `.viper` is several
+//!    consecutive sections of that name: the mods' executable sections and the trampoline / early
+//!    stub are code (RWX), everything else is data (RW), so tools that scan the image's executable
+//!    bytes never read the tables as code. When the header has no room for that many section
+//!    headers, or a mod's sections aren't page-aligned, it stays one RWX section.
 //! 4. Fills the mod's link block: game base, where the hooked code continues, import slots, config.
 //! 5. Rebuilds the base relocation table (the game's, the mod's and the link block's pointers) and
 //!    the exception table (the game's plus the mod's, rebased) inside `.viper`, so ASLR and stack
@@ -46,8 +50,26 @@ use viper_layout::{
 use viper_rt::config::{Config, Settings, SECTION_KEYS};
 use viper_rt::keys::parse_bindings;
 
-/// Read, write, execute; initialized data; code.
+/// Read, write, execute; initialized data; code: the `.viper` parts that hold code (the mods'
+/// executable sections, the trampoline and the early stub), or the whole `.viper` section when it
+/// can't be split.
 const SECTION_FLAGS: u32 = 0xE000_0060;
+/// Read, write; initialized data: the `.viper` parts that hold data (mod headers, the mods'
+/// non-executable sections, the game table, the exception and relocation tables). Kept out of the
+/// executable range so tools that scan every executable byte of the image (VODKA grows its
+/// recording-thread arrays that way) don't decode tables as instructions.
+const DATA_FLAGS: u32 = 0xC000_0040;
+/// IMAGE_SCN_MEM_EXECUTE.
+const SCN_EXECUTE: u32 = 0x2000_0000;
+
+/// One part of the `.viper` range: consecutive sections, all named `.viper`, together hold what the
+/// patcher adds. Code parts are executable, data parts are not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SectionPart {
+    pub rva: u32,
+    pub size: u32,
+    pub executable: bool,
+}
 
 /// One mod to link: its DLL, a name for messages, and the settings to embed for it.
 #[derive(Debug, Clone)]
@@ -69,8 +91,12 @@ pub struct LinkedMod {
 /// What [`patch`] did.
 #[derive(Debug, Clone, Default)]
 pub struct Report {
+    /// Where the `.viper` range starts, and its total size (all parts).
     pub section_rva: u32,
     pub section_size: u32,
+    /// The `.viper` parts, in order. One part (code, the whole range) when the range could not be
+    /// split: no header room for more section headers, or a mod whose sections aren't page-aligned.
+    pub sections: Vec<SectionPart>,
     /// Size of the first mod's image.
     pub mod_size: u32,
     /// Every mod, in chain order: the hook reaches the first, each continues into the next, the
@@ -474,13 +500,25 @@ fn patch_mods_resolved(
     }
     let entries: Vec<u32> = loaded.iter().zip(&offsets).map(|(m, &o)| s_rva + o as u32 + m.hook_rva).collect();
 
+    // `.viper` is written as consecutive parts: code (RWX) and data (RW). That needs every part
+    // boundary on a page: the mods' own sections (each mod sits at a page boundary already), the
+    // trampoline and the tables. A mod whose sections are aligned finer than the game's pages
+    // can't be split, and neither can a game whose pages aren't a multiple of its file alignment;
+    // then everything stays in one RWX section, as before.
+    let page = pe.section_alignment as usize;
+    let can_split = page != 0
+        && pe.file_alignment != 0
+        && pe.section_alignment % pe.file_alignment == 0
+        && loaded.iter().all(|m| m.pe.section_alignment != 0 && m.pe.section_alignment as usize % page == 0);
+    let part_align = if can_split { page } else { 16 };
+
     // The hook. A branch: its original target becomes the resume address. A prologue: the
     // relocated instructions go into a trampoline right after the mod images, which becomes the
     // resume address.
     let site = input_dispatch.rva;
     let site_off = pe.offset(site)?;
     let entry = entries[0];
-    let tramp_off = end.next_multiple_of(16);
+    let tramp_off = end.next_multiple_of(part_align);
     let (resume, trampoline) = match input_dispatch.kind {
         HookKind::Branch => {
             let rel = i32::from_le_bytes(exe[site_off + 1..site_off + 5].try_into().unwrap());
@@ -526,12 +564,12 @@ fn patch_mods_resolved(
         None
     };
 
-    // Shared GameTable right after the early stub (or trampoline).
+    // Shared GameTable right after the early stub (or trampoline), on its own page when split.
     let after_early = match &early {
         Some((_, _, _, unwind_off)) => unwind_off + EARLY_STUB_UNWIND.len(),
         None => tramp_end,
     };
-    let game_table_off = after_early.next_multiple_of(8);
+    let game_table_off = after_early.next_multiple_of(if can_split { page } else { 8 });
     let game_table_rva = s_rva + game_table_off as u32;
     let game_table_bytes = resolve::game_table_to_bytes(table);
 
@@ -659,9 +697,27 @@ fn patch_mods_resolved(
     sec.extend_from_slice(&ours);
     let reloc_size = g_reloc_size + ours.len() as u32;
 
-    // The new section header must fit in the header space, which must be unused there.
+    // The parts: executable where a mod's own section is executable, and the trampoline + early
+    // stub; data everywhere else (mod headers, non-executable mod sections, padding, the tables).
+    let mut code_ranges: Vec<(usize, usize)> = Vec::new();
+    if can_split {
+        for (m, &o) in loaded.iter().zip(&offsets) {
+            let align = m.pe.section_alignment;
+            for s in m.pe.sections.iter().filter(|s| s.characteristics & SCN_EXECUTE != 0) {
+                let start = o + s.virtual_address as usize;
+                let len = align_up(s.virtual_size.max(s.raw_size), align) as usize;
+                code_ranges.push((start, (start + len).min(o + m.image.len())));
+            }
+        }
+        if trampoline.is_some() || early.is_some() {
+            code_ranges.push((tramp_off, after_early.next_multiple_of(page)));
+        }
+    }
+    let mut parts = if can_split { split_parts(&code_ranges, sec.len()) } else { vec![(0, sec.len(), true)] };
+    if !parts.iter().any(|&(_, _, exec)| exec) {
+        parts = vec![(0, sec.len(), true)];
+    }
     let n = pe.sections.len();
-    let hdr = pe.section_table + 40 * n;
     let first_raw = pe
         .sections
         .iter()
@@ -669,10 +725,21 @@ fn patch_mods_resolved(
         .filter(|&r| r != 0)
         .min()
         .unwrap_or(pe.size_of_headers);
-    if hdr + 40 > pe.size_of_headers.min(first_raw) as usize {
+    let room = |count: usize| {
+        let hdr = pe.section_table + 40 * n;
+        hdr + 40 * count <= pe.size_of_headers.min(first_raw) as usize && exe[hdr..hdr + 40 * count].iter().all(|&b| b == 0)
+    };
+    // Every boundary must sit on a page, or the split isn't a valid image: then one part.
+    let aligned = parts.iter().all(|&(start, _, _)| start % page.max(1) == 0);
+    if parts.len() > 1 && (!can_split || !aligned || !room(parts.len())) {
+        parts = vec![(0, sec.len(), true)];
+    }
+    // The section headers must fit in the header space, which must be unused there.
+    let hdr = pe.section_table + 40 * n;
+    if hdr + 40 * parts.len() > pe.size_of_headers.min(first_raw) as usize {
         return fail("no room for another section header");
     }
-    if exe[hdr..hdr + 40].iter().any(|&b| b != 0) {
+    if exe[hdr..hdr + 40 * parts.len()].iter().any(|&b| b != 0) {
         return fail("the space after the section table is not empty");
     }
 
@@ -683,19 +750,34 @@ fn patch_mods_resolved(
     out.extend_from_slice(&sec);
     out.resize((raw_ptr + raw_size) as usize, 0);
 
-    let h = &mut out[hdr..hdr + 40];
-    h[..8].copy_from_slice(&SECTION_NAME);
-    put_u32(h, 8, sec.len() as u32);
-    put_u32(h, 12, s_rva);
-    put_u32(h, 16, raw_size);
-    put_u32(h, 20, raw_ptr);
-    put_u32(h, 36, SECTION_FLAGS);
-    put_u16(&mut out, pe.nt + 6, (n + 1) as u16);
+    let mut code_raw = 0u32;
+    let mut sections = Vec::with_capacity(parts.len());
+    for (k, &(start, part_end, exec)) in parts.iter().enumerate() {
+        let size = (part_end - start) as u32;
+        // Raw data runs on continuously: only the last part is padded to the file alignment.
+        let part_raw = if k + 1 == parts.len() { raw_size - start as u32 } else { size };
+        let h = &mut out[hdr + 40 * k..hdr + 40 * (k + 1)];
+        h[..8].copy_from_slice(&SECTION_NAME);
+        put_u32(h, 8, size);
+        put_u32(h, 12, s_rva + start as u32);
+        put_u32(h, 16, part_raw);
+        put_u32(h, 20, raw_ptr + start as u32);
+        put_u32(h, 36, if exec { SECTION_FLAGS } else { DATA_FLAGS });
+        if exec {
+            code_raw += part_raw;
+        }
+        sections.push(SectionPart {
+            rva: s_rva + start as u32,
+            size,
+            executable: exec,
+        });
+    }
+    put_u16(&mut out, pe.nt + 6, (n + parts.len()) as u16);
     put_u32(&mut out, pe.opt + 56, s_rva + align_up(sec.len() as u32, pe.section_alignment));
-    for field in [4, 8] {
-        // SizeOfCode, SizeOfInitializedData
+    // SizeOfCode, SizeOfInitializedData
+    for (field, add) in [(4, code_raw), (8, raw_size)] {
         let v = u32_at(&out, pe.opt + field)?;
-        put_u32(&mut out, pe.opt + field, v.wrapping_add(raw_size));
+        put_u32(&mut out, pe.opt + field, v.wrapping_add(add));
     }
     let d = pe.dir_entry(dir::EXCEPTION);
     put_u32(&mut out, d, s_rva + pdata_off);
@@ -726,6 +808,7 @@ fn patch_mods_resolved(
     let report = Report {
         section_rva: s_rva,
         section_size: sec.len() as u32,
+        sections,
         mod_size: loaded[0].pe.size_of_image,
         mods: loaded
             .iter()
@@ -756,6 +839,43 @@ fn patch_mods_resolved(
     };
     verify(&out, &report)?;
     Ok((out, report))
+}
+
+/// Splits `[0, total)` into consecutive `(start, end, executable)` parts: the merged `code` ranges
+/// are executable, the gaps between them are not. Adjacent parts always differ.
+fn split_parts(code: &[(usize, usize)], total: usize) -> Vec<(usize, usize, bool)> {
+    let mut code: Vec<(usize, usize)> = code.iter().map(|&(s, e)| (s.min(total), e.min(total))).filter(|(s, e)| s < e).collect();
+    code.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (s, e) in code {
+        match merged.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => merged.push((s, e)),
+        }
+    }
+    let mut parts = Vec::new();
+    let mut at = 0;
+    for (s, e) in merged {
+        if s > at {
+            parts.push((at, s, false));
+        }
+        parts.push((s, e, true));
+        at = e;
+    }
+    if at < total {
+        parts.push((at, total, false));
+    }
+    if parts.is_empty() {
+        parts.push((0, total, true));
+    }
+    parts
+}
+
+/// The `.viper` parts of a parsed image, in address order (one or more sections named `.viper`).
+fn viper_parts(pe: &Pe) -> Vec<&pe::Section> {
+    let mut parts: Vec<&pe::Section> = pe.sections.iter().filter(|s| s.name == SECTION_NAME).collect();
+    parts.sort_by_key(|s| s.virtual_address);
+    parts
 }
 
 /// The early stub's code around its calls: `push rcx; push rdx; push r8; push r9; sub rsp, 0x68`,
@@ -804,13 +924,40 @@ fn early_stub(stub_rva: u32, calls: &[u32], resume: u32) -> Result<Vec<u8>> {
 /// Re-reads a patched image and checks what [`patch`] promised.
 pub fn verify(out: &[u8], r: &Report) -> Result<()> {
     let pe = Pe::parse(out).map_err(|e| Error(format!("output does not parse: {e}")))?;
-    let s = pe
-        .sections
-        .iter()
-        .find(|s| s.name == SECTION_NAME)
-        .ok_or_else(|| Error("output has no .viper section".into()))?;
-    if s.virtual_address != r.section_rva || pe.size_of_image < s.virtual_address + s.virtual_size {
+    let parts = viper_parts(&pe);
+    let first = *parts.first().ok_or_else(|| Error("output has no .viper section".into()))?;
+    let last = *parts.last().unwrap();
+    if first.virtual_address != r.section_rva || pe.size_of_image < last.virtual_address + last.virtual_size {
         return fail("output: the .viper section is not where expected");
+    }
+    // The parts are consecutive, page-aligned, and the ones the report lists.
+    for w in parts.windows(2) {
+        if w[1].virtual_address != w[0].virtual_address + align_up(w[0].virtual_size, pe.section_alignment) {
+            return fail("output: the .viper parts are not consecutive");
+        }
+    }
+    let found: Vec<SectionPart> = parts
+        .iter()
+        .map(|s| SectionPart {
+            rva: s.virtual_address,
+            size: s.virtual_size,
+            executable: s.characteristics & SCN_EXECUTE != 0,
+        })
+        .collect();
+    if found != r.sections {
+        return fail("output: the .viper parts are not the ones written");
+    }
+    let in_viper = |rva: u32| parts.iter().any(|s| s.contains(rva));
+    let executable = |rva: u32| parts.iter().any(|s| s.contains(rva) && s.characteristics & SCN_EXECUTE != 0);
+    // Everything that runs is in a code part; the shared tables are not code when split.
+    let mut runs: Vec<u32> = r.mods.iter().map(|m| m.hook_entry).collect();
+    runs.extend(r.trampoline.map(|t| t.rva));
+    runs.extend(r.early.map(|e| e.stub));
+    if let Some(&bad) = runs.iter().find(|&&rva| !executable(rva)) {
+        return fail(format!("output: code at RVA {bad:#x} is not in an executable .viper part"));
+    }
+    if parts.len() > 1 && executable(r.game_table_rva) {
+        return fail("output: the game table is in an executable .viper part");
     }
     let site = pe.bytes(out, r.hook_site, 5)?;
     let rel = i32::from_le_bytes(site[1..5].try_into().unwrap());
@@ -841,7 +988,7 @@ pub fn verify(out: &[u8], r: &Report) -> Result<()> {
     if relocs.iter().any(|&(_, t)| t != pe::REL_ABSOLUTE && t != pe::REL_DIR64) {
         return fail("output: unexpected relocation type");
     }
-    let ours = relocs.iter().filter(|&&(rva, t)| t == pe::REL_DIR64 && s.contains(rva)).count();
+    let ours = relocs.iter().filter(|&&(rva, t)| t == pe::REL_DIR64 && in_viper(rva)).count();
     if ours != r.relocs_added {
         return fail(format!("output: {ours} relocations point into .viper, expected {}", r.relocs_added));
     }
@@ -890,6 +1037,8 @@ pub struct ModInfo {
 #[derive(Debug, Clone)]
 pub struct Info {
     pub section_rva: u32,
+    /// The `.viper` parts (code and data), in address order.
+    pub sections: Vec<SectionPart>,
     /// The first mod.
     pub mod_rva: u32,
     pub mod_size: u32,
@@ -907,14 +1056,21 @@ pub struct Info {
 /// Reads the link block back out of a patched executable.
 pub fn inspect(exe: &[u8]) -> Result<Info> {
     let pe = Pe::parse(exe)?;
-    let s = pe
-        .sections
-        .iter()
-        .find(|s| s.name == SECTION_NAME)
-        .ok_or_else(|| Error("not patched (no .viper section)".into()))?;
-    let data = exe
-        .get(s.raw_offset as usize..(s.raw_offset + s.raw_size) as usize)
-        .ok_or_else(|| Error(".viper runs past the end of the file".into()))?;
+    let parts = viper_parts(&pe);
+    let s = *parts.first().ok_or_else(|| Error("not patched (no .viper section)".into()))?;
+    // The parts as one range, laid out by RVA (a link block may sit in any part).
+    let last = *parts.last().unwrap();
+    let span = (last.virtual_address - s.virtual_address) as usize + last.raw_size.max(last.virtual_size) as usize;
+    let mut range = vec![0u8; span];
+    for p in &parts {
+        let raw = exe
+            .get(p.raw_offset as usize..(p.raw_offset + p.raw_size) as usize)
+            .ok_or_else(|| Error(".viper runs past the end of the file".into()))?;
+        let at = (p.virtual_address - s.virtual_address) as usize;
+        let n = raw.len().min(span - at);
+        range[at..at + n].copy_from_slice(&raw[..n]);
+    }
+    let data = &range[..];
     let magic = LINK_MAGIC.to_le_bytes();
     let mut blocks = Vec::new();
     let mut i = 0;
@@ -952,6 +1108,14 @@ pub fn inspect(exe: &[u8]) -> Result<Info> {
         .collect::<Result<Vec<_>>>()?;
     Ok(Info {
         section_rva: s.virtual_address,
+        sections: parts
+            .iter()
+            .map(|p| SectionPart {
+                rva: p.virtual_address,
+                size: p.virtual_size,
+                executable: p.characteristics & SCN_EXECUTE != 0,
+            })
+            .collect(),
         mod_rva: mods[0].rva,
         mod_size: mods[0].size,
         game_timestamp: u32_at(data, first + lo::GAME_TIMESTAMP)?,

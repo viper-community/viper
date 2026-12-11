@@ -13,6 +13,12 @@ it are the full details, shown under "Full changelog".
 - Every mod built on this version uses the chord of the mod hosting the menus, so one `viper.toml` decides for all of them. Mods built on older versions open only on L3 + R3 and need a rebuild to follow the setting.
 - **No more double presses in mod menus**: with several mods, a short press of an arrow key, Enter, the D-pad or A / Cross could count twice (moving two rows, or selecting and then closing). The mod hosting the menus copied the controller onto the shared bus for older mods, and the open menu read that copy too, a moment after the real press had ended. The host now copies it only while a mod from before controller menus is running, and mods on this version ignore the copy when they read the controller themselves. One updated mod with a menu is enough to stop it for every menu.
 
+## v0.2.26-beta.6 - 2026-12-12
+> VODKA no longer crashes with mods: VIper's code and data now sit in separate sections, so VODKA's start-up scan of the game's code doesn't misread mod data and finishes its setup (recording threads 8, DLSS frame generation works). Found and fixed by KucaMeow.
+
+- **VODKA with mods** (found and fixed by KucaMeow): VODKA crashed with "device removed" (0x887A0001) 20-50 s into every modded launch. VIper wrote the mods, the trampoline and its tables into one section marked executable; at start-up VODKA scans every executable byte of the game to grow its recording-thread arrays (5 to 8), decoded mod data and VIper's tables as instructions, gave up on that setup ("the title's arrays not moved") and the GPU failed once DLSS started. VIper now writes `.viper` as consecutive sections: the mods' code and the trampoline are executable, the mods' data and VIper's tables are not, each on its own page. A game header without room for the extra section headers keeps the old single section.
+- **VODKA's build check**: VODKA keeps the retail build hash as reversed halves, and VIper patched only its first 16 characters. All four 16-character pieces are now replaced, wherever and however they're stored; runtime copies patched by an older VIper are made again (`.viper-rt-…-p2`).
+
 ## v0.2.26-beta.5 - 2026-12-11
 > A launcher whose page doesn't show now says why in launcher.log and switches to the plain window, which has an Update button. A version marked known-bad moves itself to a newer good one at start. Every release now passes a Windows render and Defender check before it ships.
 

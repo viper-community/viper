@@ -395,7 +395,8 @@ fn patches_the_fake_game() {
     let s = pe.sections.iter().find(|s| s.name == SECTION_NAME).unwrap();
     assert_eq!(s.virtual_address, 0x4000);
     assert_eq!(r.section_rva, 0x4000);
-    assert_eq!(pe.size_of_image, 0x4000 + pe::align_up(s.virtual_size, 0x1000));
+    // The image ends with the last .viper part.
+    assert_eq!(pe.size_of_image, 0x4000 + pe::align_up(r.section_size, 0x1000));
 
     // The dispatch site now jumps to the hook entry; the old target is the resume address.
     assert_eq!(r.hook_resume, 0x1200);
@@ -816,4 +817,97 @@ fn hot_links_the_built_mods() {
     if !any {
         eprintln!("note: no built mods; skipping");
     }
+}
+
+/// IMAGE_SCN_MEM_EXECUTE.
+const EXECUTE: u32 = 0x2000_0000;
+
+/// The .viper sections of a patched image, in address order.
+fn viper_sections(pe: &Pe) -> Vec<&pe::Section> {
+    let mut v: Vec<_> = pe.sections.iter().filter(|s| s.name == SECTION_NAME).collect();
+    v.sort_by_key(|s| s.virtual_address);
+    v
+}
+
+#[test]
+fn viper_is_split_into_code_and_data_parts() {
+    use viper_patch::{patch_mods, ModInput};
+    let exe = fake_game();
+    let (a, b) = (fake_mod_with(false, true), fake_mod(false));
+    let inputs = [
+        ModInput { name: "a".into(), dll: &a, config: String::new() },
+        ModInput { name: "b".into(), dll: &b, config: String::new() },
+    ];
+    let mut build = fake_build(prologue_hook());
+    build.early_dispatch = early_site();
+    let (out, r) = patch_mods(&exe, &inputs, &build).unwrap();
+    let pe = Pe::parse(&out).unwrap();
+    let parts = viper_sections(&pe);
+    assert!(parts.len() > 2, "several .viper parts: {parts:?}");
+    assert_eq!(parts.len(), r.sections.len());
+
+    // Consecutive, page-aligned, with continuous raw data, and alternating code / data.
+    for w in parts.windows(2) {
+        assert_eq!(w[1].virtual_address, w[0].virtual_address + pe::align_up(w[0].virtual_size, 0x1000));
+        assert_eq!(w[1].raw_offset, w[0].raw_offset + w[0].raw_size);
+        assert_ne!(w[0].characteristics & EXECUTE, w[1].characteristics & EXECUTE);
+    }
+    for s in &parts {
+        assert_eq!(s.virtual_address % 0x1000, 0);
+        assert_eq!(s.raw_offset % 0x200, 0);
+    }
+    let exec = |rva: u32| parts.iter().any(|s| s.contains(rva) && s.characteristics & EXECUTE != 0);
+    let data = |rva: u32| parts.iter().any(|s| s.contains(rva) && s.characteristics & EXECUTE == 0);
+
+    // Each mod: its .text is code; its headers, .data (link block), .rdata and .reloc are data.
+    for m in &r.mods {
+        assert!(exec(m.hook_entry), "hook entry {:#x} is code", m.hook_entry);
+        assert!(exec(m.rva + 0x1000), "the mod's .text is code");
+        for off in [0u32, 0x2000, 0x4000, 0x5000] {
+            assert!(data(m.rva + off), "mod +{off:#x} is data");
+        }
+    }
+    // The trampoline and the early stub are code, on their own page; the tables are data.
+    let t = r.trampoline.unwrap();
+    assert!(exec(t.rva) && t.rva % 0x1000 == 0);
+    assert!(exec(r.early.unwrap().stub));
+    assert!(data(r.game_table_rva) && r.game_table_rva % 0x1000 == 0);
+    let (pdata, _) = pe.dir(&out, dir::EXCEPTION).unwrap();
+    let (reloc, _) = pe.dir(&out, dir::BASERELOC).unwrap();
+    assert!(data(pdata) && data(reloc));
+    // Only code parts count as code; the image still ends with the last part.
+    let last = parts.last().unwrap();
+    assert_eq!(pe.size_of_image, last.virtual_address + pe::align_up(last.virtual_size, 0x1000));
+
+    // inspect() reads the parts as one range: both link blocks, chained.
+    let info = inspect(&out).unwrap();
+    assert_eq!(info.sections, r.sections);
+    assert_eq!(info.section_rva, r.section_rva);
+    assert_eq!(info.mods.len(), 2);
+    assert_eq!(info.mods[0].hook_resume, r.mods[1].hook_entry);
+    assert_eq!(info.mods[1].hook_resume, r.hook_resume);
+    // An already patched copy is refused, whichever part the check meets first.
+    assert!(check_game(&out, &build).is_err());
+    // verify() checks the parts against the report.
+    let mut wrong = r.clone();
+    wrong.sections[0].executable = !wrong.sections[0].executable;
+    assert!(viper_patch::verify(&out, &wrong).is_err());
+}
+
+#[test]
+fn viper_stays_one_code_section_without_header_room() {
+    let mut exe = fake_game();
+    let pe = Pe::parse(&exe).unwrap();
+    // Room for exactly one more section header: the slot after it is in use.
+    let slot = pe.section_table + 40 * pe.sections.len();
+    exe[slot + 40] = 0xAB;
+    let (out, r) = patch(&exe, &fake_mod(false), "", &fake_build(prologue_hook())).unwrap();
+    let pe = Pe::parse(&out).unwrap();
+    let parts = viper_sections(&pe);
+    assert_eq!(parts.len(), 1, "one .viper section");
+    assert_eq!(r.sections.len(), 1);
+    assert!(r.sections[0].executable);
+    assert_eq!(parts[0].characteristics, 0xE000_0060);
+    assert_eq!(r.sections[0].size, r.section_size);
+    assert_eq!(inspect(&out).unwrap().mods.len(), 1);
 }

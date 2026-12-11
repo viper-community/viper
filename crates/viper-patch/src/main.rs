@@ -74,6 +74,14 @@ fn info(path: &PathBuf) {
                 "  .viper section  RVA {:#x}; mod image at {:#x}, {:#x} bytes",
                 i.section_rva, i.mod_rva, i.mod_size
             );
+            for p in &i.sections {
+                println!(
+                    "  .viper part     RVA {:#x}, {:#x} bytes, {}",
+                    p.rva,
+                    p.size,
+                    if p.executable { "code (RWX)" } else { "data (RW)" }
+                );
+            }
             println!(
                 "  hook resumes at RVA {:#x} (VIper hooks the game's cheat-input handler)",
                 i.hook_resume
@@ -232,8 +240,11 @@ fn run() {
             .map_or("built-in example trainer".into(), |p| p.display().to_string())
     );
     println!(
-        "  .viper section at RVA {:#x} ({:#x} bytes; mod image {:#x})",
-        r.section_rva, r.section_size, r.mod_size
+        "  .viper section at RVA {:#x} ({:#x} bytes in {} part(s); mod image {:#x})",
+        r.section_rva,
+        r.section_size,
+        r.sections.len(),
+        r.mod_size
     );
     println!(
         "  hook: {} (RVA {:#x}) -> hook entry {:#x}, resuming at {:#x}",
