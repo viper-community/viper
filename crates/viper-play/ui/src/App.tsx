@@ -1293,6 +1293,19 @@ export default function App() {
     setSelectedTag(null);
   };
   const [inspectStoreId, setInspectStoreId] = useState<string | null>(null);
+  // The mod details scroll inside the dialog: focus its body on open so the wheel, arrows,
+  // Page Up/Down and Space scroll it straight away, and Escape closes it.
+  const inspectBodyRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!inspectStoreId) return;
+    inspectBodyRef.current?.scrollTo({ top: 0 });
+    inspectBodyRef.current?.focus({ preventScroll: true });
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setInspectStoreId(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [inspectStoreId]);
   const [selectedMod, setSelectedMod] = useState<string | null>(null);
   const [rawMode, setRawMode] = useState(false);
   const [draftConfig, setDraftConfig] = useState("");
@@ -4073,7 +4086,13 @@ export default function App() {
               const modTags = normalizeModTags(m.tags);
               return (
                 <div className="modal-backdrop" onClick={() => setInspectStoreId(null)}>
-                  <div className="modal-card mod-inspect-modal" onClick={(e) => e.stopPropagation()}>
+                  <div
+                    className="modal-card mod-inspect-modal"
+                    role="dialog"
+                    aria-label={m.name}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <div className="mod-inspect-body" ref={inspectBodyRef} tabIndex={-1}>
                     <div className="mod-inspect-banner">
                       {m.thumbnailUrl ? (
                         <img src={m.thumbnailUrl} alt={m.name} />
@@ -4183,6 +4202,7 @@ export default function App() {
                         You need to select game exe first
                       </div>
                     )}
+                    </div>
                     <div className="modal-actions">
                       <button
                         type="button"

@@ -372,6 +372,7 @@ export function MyMods(p: Props) {
       {editing && (
         <div className="modal-backdrop" onClick={() => setEditId(null)}>
           <div className="modal-card mod-inspect-modal dev-edit-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="mod-inspect-body">
             <div className="mod-inspect-head">
               <div>
                 <h3>Edit {editing.name}</h3>
@@ -445,6 +446,7 @@ export function MyMods(p: Props) {
                   onChange={p.setThumbPath}
                 />
               </div>
+            </div>
             </div>
             <div className="modal-actions">
               <button

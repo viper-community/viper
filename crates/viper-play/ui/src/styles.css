@@ -1188,6 +1188,10 @@ body {
   background: #131828;
   border: 1px solid var(--border-hi);
   box-shadow: 0 22px 54px rgba(0, 0, 0, 0.55);
+  /* Never taller than the window: a long dialog scrolls instead of running off screen. */
+  max-height: calc(100vh - 40px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .modal-card h3 {
@@ -2249,15 +2253,57 @@ body {
   font-size: 11.5px;
 }
 
+/* Mod details (and the creator's edit dialog): capped to the window. The body scrolls (wheel,
+   scrollbar, arrows / Page Up/Down / Space once focused); the title row sticks to the top and the
+   action buttons stay pinned at the bottom, so Install / Update is always reachable. */
 .mod-inspect-modal {
   max-width: 500px;
+  max-height: calc(100vh - 40px);
+  padding: 0;
+  gap: 0;
   overflow: hidden;
 }
 
+.mod-inspect-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 0 22px 16px;
+  outline: none;
+}
+
+.mod-inspect-body > .mod-inspect-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  margin: 0 -22px;
+  padding: 14px 22px 10px;
+  background: #131828;
+  border-bottom: 1px solid transparent;
+}
+
+.mod-inspect-modal > .modal-actions {
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  padding: 12px 22px 16px;
+  border-top: 1px solid var(--border);
+  background: #131828;
+}
+
+.mod-inspect-body .guide-text {
+  overflow-wrap: anywhere;
+}
+
 .mod-inspect-banner {
+  flex-shrink: 0;
   width: calc(100% + 44px);
-  margin: -20px -22px 2px;
-  height: 190px;
+  margin: 0 -22px -14px;
+  /* A short window gets a shorter banner, so the text starts sooner. */
+  height: clamp(96px, 26vh, 190px);
   overflow: hidden;
   background: #0c0f1a;
   border-bottom: 1px solid var(--border);
