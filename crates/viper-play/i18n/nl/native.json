@@ -288,5 +288,7 @@
   },
   "native.update.promptTitle": "Er is een VIper-update beschikbaar",
   "native.update.promptUpdate": "Bijwerken",
-  "native.update.promptUpdateNow": "VIper nu bijwerken?"
+  "native.update.promptUpdateNow": "VIper nu bijwerken?",
+  "native.picker.selectGameFolder": "VIper: selecteer de gamemap",
+  "native.game.notFoundIn": "Geen ondersteunde game-exe gevonden in {path}. Kies de map met game_scarlett_master.exe, of de .exe zelf."
 }

@@ -288,5 +288,7 @@
   },
   "native.update.promptTitle": "VIper-päivitys on saatavilla",
   "native.update.promptUpdate": "Päivitä VIper",
-  "native.update.promptUpdateNow": "Päivitetäänkö VIper nyt?"
+  "native.update.promptUpdateNow": "Päivitetäänkö VIper nyt?",
+  "native.picker.selectGameFolder": "VIper: valitse pelikansio",
+  "native.game.notFoundIn": "Kohteesta {path} ei löytynyt tuettua pelin exe-tiedostoa. Valitse kansio, jossa on game_scarlett_master.exe, tai itse .exe-tiedosto."
 }

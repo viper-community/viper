@@ -282,5 +282,7 @@
   },
   "native.update.promptTitle": "VIper 업데이트가 있습니다",
   "native.update.promptUpdate": "VIper 업데이트",
-  "native.update.promptUpdateNow": "지금 VIper를 업데이트할까요?"
+  "native.update.promptUpdateNow": "지금 VIper를 업데이트할까요?",
+  "native.picker.selectGameFolder": "VIper: 게임 폴더 선택",
+  "native.game.notFoundIn": "{path}에서 지원되는 게임 exe를 찾지 못했습니다. game_scarlett_master.exe가 있는 폴더나 .exe 파일 자체를 선택하세요."
 }

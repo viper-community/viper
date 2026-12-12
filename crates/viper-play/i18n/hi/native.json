@@ -288,5 +288,7 @@
   },
   "native.update.promptTitle": "VIper अपडेट उपलब्ध है",
   "native.update.promptUpdate": "VIper अपडेट करें",
-  "native.update.promptUpdateNow": "VIper अभी अपडेट करें?"
+  "native.update.promptUpdateNow": "VIper अभी अपडेट करें?",
+  "native.picker.selectGameFolder": "VIper: गेम फ़ोल्डर चुनें",
+  "native.game.notFoundIn": "{path} में कोई समर्थित गेम exe नहीं मिला। game_scarlett_master.exe वाला फ़ोल्डर चुनें, या सीधे .exe चुनें।"
 }

@@ -288,5 +288,7 @@
   },
   "native.update.promptTitle": "Bir VIper güncellemesi mevcut",
   "native.update.promptUpdate": "VIper'ı Güncelle",
-  "native.update.promptUpdateNow": "VIper şimdi güncellensin mi?"
+  "native.update.promptUpdateNow": "VIper şimdi güncellensin mi?",
+  "native.picker.selectGameFolder": "VIper: oyun klasörünü seç",
+  "native.game.notFoundIn": "{path} içinde desteklenen bir oyun exe'si bulunamadı. game_scarlett_master.exe dosyasının olduğu klasörü veya .exe dosyasının kendisini seç."
 }

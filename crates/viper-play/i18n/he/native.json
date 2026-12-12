@@ -294,5 +294,7 @@
   },
   "native.update.promptTitle": "יש עדכון ל-VIper",
   "native.update.promptUpdate": "עדכון VIper",
-  "native.update.promptUpdateNow": "לעדכן את VIper עכשיו?"
+  "native.update.promptUpdateNow": "לעדכן את VIper עכשיו?",
+  "native.picker.selectGameFolder": "VIper: בחירת תיקיית המשחק",
+  "native.game.notFoundIn": "לא נמצא קובץ exe נתמך של המשחק ב-{path}. בחר את התיקייה שבה נמצא game_scarlett_master.exe, או את קובץ ה-‎.exe עצמו."
 }

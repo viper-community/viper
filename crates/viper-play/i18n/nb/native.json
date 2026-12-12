@@ -288,5 +288,7 @@
   },
   "native.update.promptTitle": "En VIper-oppdatering er tilgjengelig",
   "native.update.promptUpdate": "Oppdater VIper",
-  "native.update.promptUpdateNow": "Oppdatere VIper nå?"
+  "native.update.promptUpdateNow": "Oppdatere VIper nå?",
+  "native.picker.selectGameFolder": "VIper: velg spillmappen",
+  "native.game.notFoundIn": "Fant ingen støttet spill-exe i {path}. Velg mappen med game_scarlett_master.exe, eller selve .exe-filen."
 }

@@ -300,5 +300,7 @@
   },
   "native.update.promptTitle": "Доступне оновлення VIper",
   "native.update.promptUpdate": "Оновити VIper",
-  "native.update.promptUpdateNow": "Оновити VIper зараз?"
+  "native.update.promptUpdateNow": "Оновити VIper зараз?",
+  "native.picker.selectGameFolder": "VIper: виберіть теку гри",
+  "native.game.notFoundIn": "У {path} не знайдено підтримуваного exe гри. Виберіть теку з game_scarlett_master.exe або сам файл .exe."
 }

@@ -282,5 +282,7 @@
   },
   "native.update.promptTitle": "Có bản cập nhật VIper",
   "native.update.promptUpdate": "Cập nhật VIper",
-  "native.update.promptUpdateNow": "Cập nhật VIper ngay?"
+  "native.update.promptUpdateNow": "Cập nhật VIper ngay?",
+  "native.picker.selectGameFolder": "VIper: chọn thư mục game",
+  "native.game.notFoundIn": "Không tìm thấy exe game được hỗ trợ trong {path}. Hãy chọn thư mục có game_scarlett_master.exe, hoặc chính tệp .exe."
 }

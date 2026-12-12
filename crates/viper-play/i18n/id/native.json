@@ -282,5 +282,7 @@
   },
   "native.update.promptTitle": "Update VIper tersedia",
   "native.update.promptUpdate": "Update VIper",
-  "native.update.promptUpdateNow": "Update VIper sekarang?"
+  "native.update.promptUpdateNow": "Update VIper sekarang?",
+  "native.picker.selectGameFolder": "VIper: pilih folder game",
+  "native.game.notFoundIn": "Tidak ada exe game yang didukung di {path}. Pilih folder yang berisi game_scarlett_master.exe, atau file .exe-nya langsung."
 }

@@ -556,8 +556,9 @@ fn launcher(args: &[OsString]) -> i32 {
     let since = std::time::SystemTime::now();
     install_funnel::send("launcher_start", "", "");
     let code = launcher_window(args, &log, since);
-    // A game_crash / launcher_fatal still on its way goes out before the program ends.
-    install_funnel::flush(std::time::Duration::from_secs(4));
+    // launcher_exit (when no game was started this run) and a game_crash / launcher_fatal still on
+    // its way go out before the program ends.
+    install_funnel::exiting();
     code
 }
 
@@ -691,15 +692,16 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
     if game.is_none() {
         // Check locally first, then fall back to the last user-selected game .exe, without
         // popping up a file picker on launcher startup.
-        let found = find::find_local().or_else(|| {
+        let found = find::find_local().map(|p| (p, "auto")).or_else(|| {
             let saved = viper_patch::update::saved_game_exe(&program_dir)?;
             if saved.is_file() && find::validate_game(&saved).is_ok() {
-                Some(saved)
+                Some((saved, "saved"))
             } else {
                 None
             }
         });
-        if let Some(local) = found {
+        if let Some((local, how)) = found {
+            install_funnel::send("game_found", "", how);
             let local = std::path::absolute(&local).unwrap_or(local);
             let dir = local.parent().map(PathBuf::from).unwrap_or_default();
             r.set_game_dir(&dir);
@@ -709,6 +711,7 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
             game = Some(local);
         }
     } else if let Some(ref g) = game {
+        install_funnel::send("game_found", "", "auto");
         let abs = std::path::absolute(g).unwrap_or_else(|_| g.clone());
         let dir = abs.parent().map(PathBuf::from).unwrap_or_default();
         r.set_game_dir(&dir);
@@ -725,6 +728,7 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
             r.skip(STEP_UPDATE);
             r.check_update_async(&program_dir);
         } else if !auto_play {
+            install_funnel::set_step(install_funnel::Step::Update);
             r.step(STEP_UPDATE);
             r.status(&tr!("native.launch.lookingForUpdate"));
             if let Some(code) = update(args, true, false, false)? {
@@ -754,8 +758,12 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
             .and_then(|g| g.parent())
             .unwrap_or(&program_dir)
             .join("mods");
-        match r.choose(&text.join("\n"), &mods_dir_hint) {
+        install_funnel::set_step(install_funnel::Step::IdleReady);
+        let choice = r.choose(&text.join("\n"), &mods_dir_hint);
+        install_funnel::set_step(install_funnel::Step::Starting);
+        match choice {
             Choice::UpdateAndPlay => {
+                install_funnel::set_step(install_funnel::Step::Update);
                 r.step(STEP_UPDATE);
                 r.status(&tr!("native.update.installing"));
                 if let Some(code) = update(args, false, true, false)? {
@@ -763,6 +771,7 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
                 }
             }
             Choice::UpdateOnly => {
+                install_funnel::set_step(install_funnel::Step::Update);
                 r.step(STEP_UPDATE);
                 r.status(&tr!("native.update.installing"));
                 if let Some(code) = update(args, false, false, true)? {
@@ -782,6 +791,7 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
             }
         }
         if !was_beta && viper_patch::update::is_beta_tester(&program_dir) {
+            install_funnel::set_step(install_funnel::Step::Update);
             r.step(STEP_UPDATE);
             r.status(&tr!("native.launch.checkingBetaUpdates"));
             if let Some(code) = update(args, true, false, false)? {
@@ -795,6 +805,7 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
         None => {
             r.step(STEP_FIND);
             let mut prompt = tr!("native.launch.gameExeNotFound");
+            install_funnel::set_step(install_funnel::Step::NeedGameExe);
             loop {
                 let picked = r.wait_for_game(STEP_FIND, &prompt)?;
                 match find::validate_game(&picked) {
@@ -821,6 +832,7 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
         r.skip(STEP_MODS);
         game
     } else {
+        install_funnel::set_step(install_funnel::Step::Patch);
         r.step(STEP_MODS);
         // Give every enabled mod a menu key before its toml is embedded, so no mod falls back to a
         // compiled default that may clash with another mod's key.
@@ -856,6 +868,7 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
         Victory(PathBuf),
         Custom { name: String, command: String },
     }
+    install_funnel::set_step(install_funnel::Step::ChooseRuntime);
     let selected_id = viper_patch::update::selected_runtime_id(&program_dir);
     let chosen_runtime = if let Some(rt) = runtime {
         ChosenRuntime::Victory(rt)
@@ -913,6 +926,7 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
         ref pinned_tag,
     } = chosen_runtime
     {
+        install_funnel::set_step(install_funnel::Step::DownloadRuntime);
         r.step(STEP_EMU);
         let path = emulator::ensure_version_for(
             &program_dir,
@@ -987,6 +1001,7 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
     };
     let launch_victory = match victory_source {
         Some(rt) => {
+            install_funnel::set_step(install_funnel::Step::Patch);
             r.step(STEP_PATCH_VICTORY);
             r.status(&tr!("native.launch.patchingRuntime"));
             let resolved = victory_patch::resolve_runtime_exe(leila_engine.as_deref().unwrap_or(rt));
@@ -1048,6 +1063,8 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
     let gpu_exe = launch_victory.clone();
     #[cfg(windows)]
     let gpu_pref_set = gpu_exe.as_deref().is_some_and(system::ensure_high_performance_gpu);
+
+    install_funnel::set_step(install_funnel::Step::StartGame);
 
     r.step(STEP_START);
     let mut notes = Vec::new();

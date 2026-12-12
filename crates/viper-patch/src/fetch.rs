@@ -43,6 +43,21 @@ impl Abort {
     }
 }
 
+/// The download in progress (bytes so far, expected size or 0 when unknown), for downloads that may
+/// be large (a limit over 1 MiB). Cleared when it ends.
+static PROGRESS: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+static EXPECTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How far the download in progress got: (bytes so far, expected size or 0 when unknown).
+/// `None` when no large download is running.
+pub fn progress() -> Option<(u64, u64)> {
+    *PROGRESS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn set_progress(p: Option<(u64, u64)>) {
+    *PROGRESS.lock().unwrap_or_else(|e| e.into_inner()) = p;
+}
+
 /// What a download error says when it was abandoned through an [`Abort`].
 const ABANDONED: &str = "abandoned: too slow";
 
@@ -114,7 +129,27 @@ fn curl_to_memory(url: &str, extra: &[&str], max: u64, abort: Option<&Abort>) ->
     }
     let lock = || child.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::new();
-    let read = (&mut stdout).take(max + 1).read_to_end(&mut out);
+    let read = if max > 1 << 20 {
+        let expected = EXPECTED.swap(0, Ordering::SeqCst);
+        set_progress(Some((0, expected)));
+        let mut limited = (&mut stdout).take(max + 1);
+        let mut buf = vec![0u8; 256 * 1024];
+        let r = loop {
+            match limited.read(&mut buf) {
+                Ok(0) => break Ok(out.len()),
+                Ok(n) => {
+                    out.extend_from_slice(&buf[..n]);
+                    set_progress(Some((out.len() as u64, expected)));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => break Err(e),
+            }
+        };
+        set_progress(None);
+        r
+    } else {
+        (&mut stdout).take(max + 1).read_to_end(&mut out)
+    };
     if out.len() as u64 > max {
         let _ = lock().kill();
         let _ = lock().wait();
@@ -155,6 +190,7 @@ pub fn is_web_url(url: &str) -> bool {
 
 /// Downloads a file that must be exactly `size` bytes with SHA-256 `sha256`.
 pub fn get_checked(url: &str, size: u64, sha256: &str) -> Result<Vec<u8>, String> {
+    EXPECTED.store(size, Ordering::SeqCst);
     let data = get(url, size)?;
     if data.len() as u64 != size || !sha256_hex(&data).eq_ignore_ascii_case(sha256) {
         return Err(format!(

@@ -294,5 +294,7 @@
   },
   "native.update.promptTitle": "Este disponibilă o actualizare VIper",
   "native.update.promptUpdate": "Actualizează",
-  "native.update.promptUpdateNow": "Actualizezi VIper acum?"
+  "native.update.promptUpdateNow": "Actualizezi VIper acum?",
+  "native.picker.selectGameFolder": "VIper: alege folderul jocului",
+  "native.game.notFoundIn": "Nu s-a găsit niciun exe al jocului compatibil în {path}. Alege folderul cu game_scarlett_master.exe sau chiar fișierul .exe."
 }
