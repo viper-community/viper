@@ -47,6 +47,8 @@ mod d3d12;
 mod dev_account;
 mod emulator;
 mod foxhound_profile;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod install_funnel;
 mod keybinds;
 mod leila;
 mod runtime;
@@ -552,6 +554,16 @@ fn leave_known_bad_version(args: &[OsString]) -> BadStart {
 fn launcher(args: &[OsString]) -> i32 {
     let log = ui::log_to_file();
     let since = std::time::SystemTime::now();
+    install_funnel::send("launcher_start", "", "");
+    let code = launcher_window(args, &log, since);
+    // A game_crash / launcher_fatal still on its way goes out before the program ends.
+    install_funnel::flush(std::time::Duration::from_secs(4));
+    code
+}
+
+#[cfg(windows)]
+fn launcher_window(args: &[OsString], log: &std::path::Path, since: std::time::SystemTime) -> i32 {
+    let log = log.to_path_buf();
     let notice = if let Some(from) = std::env::var_os(FROM_BAD_ENV) {
         std::env::remove_var(FROM_BAD_ENV);
         Some(tr!("native.update.fromBad", from = from.to_string_lossy(), to = env!("CARGO_PKG_VERSION")))
@@ -570,8 +582,14 @@ fn launcher(args: &[OsString]) -> i32 {
     let (code, text) = match run(args, &window) {
         // The window closed itself when the game's window came up; the game has ended now.
         Ok(0) => return 0,
-        Ok(code) => (code, system::explain_stop(code, since, &log)),
-        Err(e) => (1, tr!("native.launch.errorDetails", error = e, log = log.display())),
+        Ok(code) => {
+            install_funnel::send("game_crash", "", &format!("exit {:#x}", code as u32));
+            (code, system::explain_stop(code, since, &log))
+        }
+        Err(e) => {
+            install_funnel::send("launcher_fatal", "", e.lines().next().unwrap_or(""));
+            (1, tr!("native.launch.errorDetails", error = e, log = log.display()))
+        }
     };
     if !window.fail(text) {
         return code;
@@ -1539,18 +1557,19 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
         }
     })?;
     r.started(child.id());
+    let rt_label = match &chosen_runtime {
+        ChosenRuntime::Managed { runtime, .. } => runtime.display_name().to_string(),
+        ChosenRuntime::Custom { name, .. } => format!("custom:{name}"),
+        ChosenRuntime::Victory(p) => p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "victory".into()),
+    };
+    install_funnel::send("game_start", &rt_label, if no_mods { "no mods" } else { "" });
     let status = child.wait().map_err(|e| tr!("native.launch.lostGameProcess", error = e))?;
     // All 32 bits of the Windows process status.
     let exit_code = status.code().unwrap_or(1);
     if !offline_mode && viper_patch::update::is_beta_tester(&program_dir) {
-        let rt_label = match &chosen_runtime {
-            ChosenRuntime::Managed { runtime, .. } => runtime.display_name().to_string(),
-            ChosenRuntime::Custom { name, .. } => format!("custom:{name}"),
-            ChosenRuntime::Victory(p) => p
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "victory".into()),
-        };
         if let Some(log_id) = beta_logs::upload_session_logs(&program_dir, &game_dir, &rt_label, exit_code) {
             println!("beta logs uploaded: {log_id} (24h retention)");
         }

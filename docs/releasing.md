@@ -187,6 +187,25 @@ downgrade. No listed version is ever offered as an update. Every other update st
 manifest (`scripts/publish.sh` does this), and `add-test`, `renew` and `sign` keep it. Check that
 the list is still there (`bad = [...]` near the top) before uploading a manifest built another way.
 
+## The install zip
+
+Browsers hold back a bare `viper.exe` (SmartScreen, Defender's cloud reputation), so newcomers get
+`VIper-<version>-install.zip` from the GitHub release instead: `install.bat`, `update.bat` and
+`README.txt`, no program inside. `install.bat` downloads `viper.exe` from the same release with
+Windows' curl (a file curl fetches carries no Mark-of-the-Web) into `%LOCALAPPDATA%\VIper`, checks
+it against the SHA-256 baked in at packaging time, adds "VIper" shortcuts and starts it. Build it
+from the exact `viper.exe` uploaded next to it, after the Windows gate:
+
+```sh
+scripts/package-zip.sh 0.2.26-beta.8 dist/viper.exe dist   # -> dist/VIper-0.2.26-beta.8-install.zip
+```
+
+Upload both to the release (`viper.exe` and the zip). `viper-mods.com/download` sends the zip
+cohort to the URL in KV `install/zip_url`; set it to the new zip's asset URL once an end-to-end
+install on a test PC passed. install.bat writes `%LOCALAPPDATA%\VIper\install.toml` (a random
+`install_id`); the scripts and a launcher that finds it send install-funnel stage events to
+`/api/install/event` (`crates/viper-play/src/install_funnel.rs`).
+
 ## The Windows gate
 
 No launcher goes out without passing the Windows gate on the exact `viper.exe` being uploaded:
