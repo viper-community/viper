@@ -13,6 +13,13 @@ it are the full details, shown under "Full changelog".
 - Every mod built on this version uses the chord of the mod hosting the menus, so one `viper.toml` decides for all of them. Mods built on older versions open only on L3 + R3 and need a rebuild to follow the setting.
 - **No more double presses in mod menus**: with several mods, a short press of an arrow key, Enter, the D-pad or A / Cross could count twice (moving two rows, or selecting and then closing). The mod hosting the menus copied the controller onto the shared bus for older mods, and the open menu read that copy too, a moment after the real press had ended. The host now copies it only while a mod from before controller menus is running, and mods on this version ignore the copy when they read the controller themselves. One updated mod with a menu is enough to stop it for every menu.
 
+## v0.2.27-beta.1 - 2026-12-12
+> When the game doesn't show its window, the launcher now stays open and says so instead of closing after two minutes, and it keeps waiting when the game restarts itself. The two previous launcher logs are kept, so a failed start is never wiped by the next one.
+
+- **No more vanishing launcher**: after Play the launcher closed itself as soon as the game's window came up, or after 120 s regardless. With a runtime that took longer or got stuck before its window (seen with LARP on an RTX 5090: "Launching", then the window closed, a process stayed and no game came), the player was left with nothing on screen and nothing in the log. The launcher now closes only once a game window shows, says "The game hasn't shown a window yet" after 120 s, and writes a line to launcher.log every 30 s naming the runtime's processes.
+- **Games that restart themselves**: LARP and its forks end their process and start a new one when the game asks to restart (`XLaunchNewGame`). VIper took that for the end of the game; it now finds the new process, waits for it, and also looks for the game's window there.
+- **Launcher logs are kept**: `launcher.log` starts afresh on every start, and the previous two runs are kept as `launcher.prev.log` and `launcher.prev2.log` (a runtime still running keeps writing into its run's file). The first line now gives the time, the process, the process that started it and the command line.
+
 ## v0.2.26 - 2026-12-12
 > VIper runs with VODKA, mods included, and the launcher speaks 29 languages with a Game language picker for the game itself. Shared saves never put an older save over a newer one, the launcher falls back to mirrors when viper-mods.com is blocked, and you can roll a mod back or get its beta versions. A new zip install gets past browsers that hold back viper.exe, and a launcher whose page can't show says why and still offers updates.
 

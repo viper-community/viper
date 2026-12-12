@@ -79,6 +79,7 @@
   "native.launch.linkingMods": "모드 폴더의 모드를 게임 사본에 연결하는 중...\n원본 파일은 바뀌지 않습니다.",
   "native.launch.lookingForUpdate": "새 VIper 확인 중...",
   "native.launch.lostGameProcess": "게임 프로세스를 놓쳤습니다: {error}",
+  "native.launch.noGameWindow": "게임 창이 아직 표시되지 않았습니다({seconds}초). {runtime}이(가) 아직 실행 중이며 VIper가 계속 기다리고 있습니다. 보고 내용은 launcher.log에 있습니다.",
   "native.launch.moreThanOneGame": "게임 파일이 둘 이상 지정되었습니다.",
   "native.launch.noGameChosen": "선택된 게임 실행 파일이 없습니다",
   "native.launch.patchingRuntime": "모드 적용 게임 exe를 허용하도록 런타임 패치 중...",

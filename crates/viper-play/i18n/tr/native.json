@@ -79,6 +79,7 @@
   "native.launch.linkingMods": "Mod klasöründeki modlar oyunun bir kopyasına bağlanıyor...\nOrijinal dosyan değiştirilmez.",
   "native.launch.lookingForUpdate": "Daha yeni bir VIper aranıyor...",
   "native.launch.lostGameProcess": "oyunun işlemi kaybedildi: {error}",
+  "native.launch.noGameWindow": "Oyun henüz bir pencere göstermedi ({seconds} sn). {runtime} hâlâ çalışıyor ve VIper beklemeye devam ediyor. Bildirdikleri launcher.log dosyasında.",
   "native.launch.moreThanOneGame": "Birden fazla oyun dosyası verildi.",
   "native.launch.noGameChosen": "oyun dosyası seçilmedi",
   "native.launch.patchingRuntime": "Runtime, modlu oyun exe'sine izin verecek şekilde yamanıyor...",

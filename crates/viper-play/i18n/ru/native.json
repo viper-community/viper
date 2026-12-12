@@ -79,6 +79,7 @@
   "native.launch.linkingMods": "Подключение модов из папки модов к копии игры...\nИсходный файл не изменяется.",
   "native.launch.lookingForUpdate": "Поиск новой версии VIper...",
   "native.launch.lostGameProcess": "потерян процесс игры: {error}",
+  "native.launch.noGameWindow": "Игра ещё не показала окно ({seconds} с). {runtime} всё ещё работает, VIper продолжает ждать. Его сообщения — в launcher.log.",
   "native.launch.moreThanOneGame": "Указано больше одного файла игры.",
   "native.launch.noGameChosen": "исполняемый файл игры не выбран",
   "native.launch.patchingRuntime": "Патч рантайма для запуска модифицированного exe игры...",

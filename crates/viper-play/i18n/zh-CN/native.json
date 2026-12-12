@@ -79,6 +79,7 @@
   "native.launch.linkingMods": "正在将模组文件夹中的模组链接到游戏副本中...\n你的原始文件不会被改动。",
   "native.launch.lookingForUpdate": "正在查找 VIper 新版本...",
   "native.launch.lostGameProcess": "丢失了游戏进程：{error}",
+  "native.launch.noGameWindow": "游戏尚未显示窗口（{seconds} 秒）。{runtime} 仍在运行，VIper 会继续等待。它的报告在 launcher.log 中。",
   "native.launch.moreThanOneGame": "提供了不止一个游戏文件。",
   "native.launch.noGameChosen": "未选择游戏可执行文件",
   "native.launch.patchingRuntime": "正在修补运行时以允许使用已修改的游戏 exe...",

@@ -79,6 +79,7 @@
   "native.launch.linkingMods": "Σύνδεση των mods του φακέλου mods σε ένα αντίγραφο του παιχνιδιού...\nΤο αρχικό σου αρχείο δεν αλλάζει.",
   "native.launch.lookingForUpdate": "Αναζήτηση νεότερου VIper...",
   "native.launch.lostGameProcess": "χάθηκε η διεργασία του παιχνιδιού: {error}",
+  "native.launch.noGameWindow": "Το παιχνίδι δεν έχει δείξει ακόμη παράθυρο ({seconds} δ). Το {runtime} εξακολουθεί να τρέχει και το VIper συνεχίζει να περιμένει. Ό,τι αναφέρει βρίσκεται στο launcher.log.",
   "native.launch.moreThanOneGame": "Δόθηκαν περισσότερα από ένα αρχεία παιχνιδιού.",
   "native.launch.noGameChosen": "δεν επιλέχθηκε εκτελέσιμο παιχνιδιού",
   "native.launch.patchingRuntime": "Patch του runtime ώστε να δέχεται το τροποποιημένο exe του παιχνιδιού...",

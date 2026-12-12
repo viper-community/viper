@@ -79,6 +79,7 @@
   "native.launch.linkingMods": "Menautkan mod di folder mod ke salinan game...\nFile aslimu tidak diubah.",
   "native.launch.lookingForUpdate": "Mencari VIper yang lebih baru...",
   "native.launch.lostGameProcess": "proses game hilang: {error}",
+  "native.launch.noGameWindow": "Game belum menampilkan jendela ({seconds} dtk). {runtime} masih berjalan, dan VIper terus menunggu. Laporannya ada di launcher.log.",
   "native.launch.moreThanOneGame": "Lebih dari satu file game diberikan.",
   "native.launch.noGameChosen": "belum ada executable game yang dipilih",
   "native.launch.patchingRuntime": "Mem-patch runtime agar menerima exe game yang dimodifikasi...",

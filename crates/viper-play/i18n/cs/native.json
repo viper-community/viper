@@ -79,6 +79,7 @@
   "native.launch.linkingMods": "Propojování modů ze složky modů do kopie hry...\nVáš původní soubor se nemění.",
   "native.launch.lookingForUpdate": "Hledání novější verze VIper...",
   "native.launch.lostGameProcess": "ztracen proces hry: {error}",
+  "native.launch.noGameWindow": "Hra zatím nezobrazila okno ({seconds} s). {runtime} stále běží a VIper dál čeká. Co hlásí, najdete v launcher.log.",
   "native.launch.moreThanOneGame": "Bylo zadáno více než jeden soubor hry.",
   "native.launch.noGameChosen": "nebyl vybrán spustitelný soubor hry",
   "native.launch.patchingRuntime": "Úprava runtimu pro spuštění upraveného .exe hry...",

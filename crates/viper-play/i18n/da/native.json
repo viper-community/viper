@@ -79,6 +79,7 @@
   "native.launch.linkingMods": "Linker modsene i din mods-mappe ind i en kopi af spillet...\nDin originale fil ændres ikke.",
   "native.launch.lookingForUpdate": "Søger efter en nyere VIper...",
   "native.launch.lostGameProcess": "mistede spillets proces: {error}",
+  "native.launch.noGameWindow": "Spillet har endnu ikke vist et vindue ({seconds} s). {runtime} kører stadig, og VIper venter fortsat. Det, den melder, står i launcher.log.",
   "native.launch.moreThanOneGame": "Der blev angivet mere end én spilfil.",
   "native.launch.noGameChosen": "ingen spilfil valgt",
   "native.launch.patchingRuntime": "Patcher runtimen, så den tillader modded spilfil...",

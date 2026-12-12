@@ -79,6 +79,7 @@
   "native.launch.linkingMods": "A modmappád modjainak linkelése a játék egy másolatába...\nAz eredeti fájl nem változik.",
   "native.launch.lookingForUpdate": "Újabb VIper keresése...",
   "native.launch.lostGameProcess": "elveszett a játék folyamata: {error}",
+  "native.launch.noGameWindow": "A játék még nem jelenített meg ablakot ({seconds} mp). A(z) {runtime} még fut, a VIper tovább vár. Amit jelez, az a launcher.log fájlban van.",
   "native.launch.moreThanOneGame": "Több játékfájl lett megadva.",
   "native.launch.noGameChosen": "nincs kiválasztva játék futtatható fájl",
   "native.launch.patchingRuntime": "A futtatókörnyezet módosítása a modolt játék .exe engedélyezéséhez...",

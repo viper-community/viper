@@ -900,6 +900,11 @@ struct Shared {
     ready_since: Option<Instant>,
     /// The game's process, whose window closes this one.
     game_pid: u32,
+    /// Seconds after Play of the last "no game window yet" note in the log (0: none yet).
+    game_wait_noted: u64,
+    /// The game's process and every process it started, followed while it starts (it can restart
+    /// itself into a new process).
+    game_tree: crate::system::Tree,
     /// Told when the window is gone.
     closed: Option<Sender<()>>,
     log: PathBuf,
@@ -967,6 +972,8 @@ impl Shared {
             failed: false,
             ready_since: None,
             game_pid: 0,
+            game_wait_noted: 0,
+            game_tree: crate::system::Tree::default(),
             closed: Some(closed),
             log,
         }
@@ -2844,6 +2851,32 @@ fn redraw_win32_fallback(s: &Shared) {
     }
 }
 
+/// After this long without a game window the launcher says so (and logs it), then logs again
+/// every [`GAME_WINDOW_NOTE_EVERY`] seconds.
+const GAME_WINDOW_NOTE_AFTER: u64 = 120;
+const GAME_WINDOW_NOTE_EVERY: u64 = 30;
+
+/// The runtime's executable name, for the player (`larp.exe`): the game or runtime process in
+/// the tree (the one behind `cmd /C` or a restart), else the process VIper started, else "The game".
+fn runtime_name(pid: u32, all: &[crate::system::Proc], tree: &[crate::system::Proc]) -> String {
+    tree.iter()
+        .find(|p| crate::system::is_game_process(&p.name))
+        .or_else(|| all.iter().find(|p| p.pid == pid))
+        .map_or_else(|| "The game".to_owned(), |p| p.name.clone())
+}
+
+/// A line in launcher.log while the game shows no window: which processes the runtime is (it may
+/// have ended and restarted itself), so a log of a run that never showed the game says why.
+fn note_no_game_window(pid: u32, all: &[crate::system::Proc], tree: &[crate::system::Proc], waited: u64) {
+    let me = all.iter().find(|p| p.pid == pid).map_or_else(|| format!("{pid} (ended)"), |p| format!("{pid} {}", p.name));
+    let started: Vec<String> = tree.iter().map(|p| format!("{} {} (from {})", p.pid, p.name, p.parent)).collect();
+    println!(
+        "{} no game window yet, {waited} s after start: runtime {me}{}",
+        crate::system::utc_now_text(),
+        if started.is_empty() { String::new() } else { format!("; started by it: {}", started.join(", ")) }
+    );
+}
+
 /// The visible top-level window of process `pid` (the game's), if it shows one.
 fn game_window(pid: u32) -> Option<HWND> {
     struct Find {
@@ -4669,6 +4702,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                         }
                     }
                     s.ready_since = Some(Instant::now());
+                    s.game_wait_noted = 0;
+                    s.game_tree = crate::system::Tree::new(pid);
                     unsafe { SetTimer(hwnd, TIMER_GAME_WINDOW, 250, None) };
                 }
                 Msg::Fail(t) => {
@@ -4720,18 +4755,37 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             0
         }
         WM_TIMER if w == TIMER_GAME_WINDOW => {
-            let (since, pid) = {
-                let s = state();
-                (s.ready_since, s.game_pid)
+            let all = crate::system::processes();
+            let (since, pid, noted, tree) = {
+                let mut s = state();
+                let tree = s.game_tree.refresh(&all);
+                (s.ready_since, s.game_pid, s.game_wait_noted, tree)
             };
-            let game = game_window(pid);
-            if since.is_some_and(|t| t.elapsed() > Duration::from_secs(120)) || game.is_some() {
+            // Closes only once the game shows a window: its own, or one of a process the runtime
+            // started (a console, or the copy it restarted itself into). Until 0.2.26 this window
+            // also closed after 120 s without one, so a runtime stuck before its window looked
+            // like "Launching, then nothing" with VIper still running unseen.
+            let game = game_window(pid).or_else(|| tree.iter().find_map(|p| game_window(p.pid)));
+            if let Some(g) = game {
                 unsafe {
-                    if let Some(g) = game {
-                        SetForegroundWindow(g);
-                    }
+                    SetForegroundWindow(g);
                     KillTimer(hwnd, TIMER_GAME_WINDOW);
                     DestroyWindow(hwnd);
+                }
+            } else if let Some(waited) = since.map(|t| t.elapsed().as_secs()) {
+                if waited >= GAME_WINDOW_NOTE_AFTER && waited >= noted + GAME_WINDOW_NOTE_EVERY {
+                    note_no_game_window(pid, &all, &tree, waited);
+                    let mut s = state();
+                    s.game_wait_noted = waited;
+                    if noted == 0 {
+                        s.status_text = tr!(
+                            "native.launch.noGameWindow",
+                            seconds = waited,
+                            runtime = runtime_name(pid, &all, &tree)
+                        );
+                        drop(s);
+                        redraw_state();
+                    }
                 }
             }
             0
@@ -4864,7 +4918,11 @@ fn switch_clicked(hwnd: HWND) {
 }
 
 /// Where the launcher's (and VIctory's) messages go when there is no console: a log file in
-/// `%LOCALAPPDATA%\VIper`, started afresh each time. Returns its path.
+/// `%LOCALAPPDATA%\VIper`, started afresh each time. The two runs before it are kept as
+/// `launcher.prev.log` and `launcher.prev2.log`: a launcher started again (by the player, or by a
+/// runtime) must never wipe the log of a run that went wrong (0.2.26: a player's failed launch
+/// left a log with nothing but its first line). A runtime still writing to the old file keeps
+/// writing to it under its new name. Returns its path.
 pub fn log_to_file() -> PathBuf {
     use std::io::Write;
     use std::os::windows::io::AsRawHandle;
@@ -4876,8 +4934,9 @@ pub fn log_to_file() -> PathBuf {
         .join("VIper");
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("launcher.log");
+    rotate_logs(&dir);
     if let Ok(mut file) = std::fs::File::create(&path) {
-        let _ = writeln!(file, "VIper {} launcher log started", env!("CARGO_PKG_VERSION"));
+        let _ = writeln!(file, "{}", log_header());
         let _ = file.flush();
         let h = file.as_raw_handle();
         unsafe {
@@ -4889,6 +4948,38 @@ pub fn log_to_file() -> PathBuf {
         std::mem::forget(file);
     }
     path
+}
+
+/// `launcher.log` -> `launcher.prev.log` -> `launcher.prev2.log` (the oldest dropped). Rust opens
+/// files with delete sharing, so a log a running runtime still holds can be renamed too.
+fn rotate_logs(dir: &Path) {
+    let names = ["launcher.prev2.log", "launcher.prev.log", "launcher.log"];
+    for pair in names.windows(2) {
+        let (older, newer) = (dir.join(pair[0]), dir.join(pair[1]));
+        if newer.is_file() {
+            let _ = std::fs::remove_file(&older);
+            let _ = std::fs::rename(&newer, &older);
+        }
+    }
+}
+
+/// The log's first line: version, when, this process, the one that started it and the command
+/// line, so two runs (or a launcher started by something else) can be told apart.
+fn log_header() -> String {
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    let relaunched = std::env::var_os("VICTORY_RELAUNCHED_FROM")
+        .map(|v| format!(", relaunched from {}", v.to_string_lossy()))
+        .unwrap_or_default();
+    format!(
+        "VIper {} launcher log started {} (pid {}, parent {}{}{}{})",
+        env!("CARGO_PKG_VERSION"),
+        crate::system::utc_now_text(),
+        std::process::id(),
+        crate::system::parent_pid(std::process::id()).map_or_else(|| "?".to_owned(), |p| p.to_string()),
+        if args.is_empty() { String::new() } else { format!(", args {}", args.join(" ")) },
+        relaunched,
+        if crate::system::game_running() { ", a game or runtime is already running" } else { "" },
+    )
 }
 
 /// For command-line use (`viper store ...`, `--help`): print into the console it was started

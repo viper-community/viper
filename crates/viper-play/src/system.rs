@@ -514,35 +514,205 @@ mod frame_generation_tests {
     }
 }
 
-/// Whether a game started by VIper (or by another launcher) is running: the game itself or a
-/// runtime that hosts it. Used to never swap the launcher under a running game.
-pub fn game_running() -> bool {
+/// One running process: its id, its parent's id and its executable's file name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proc {
+    pub pid: u32,
+    pub parent: u32,
+    pub name: String,
+}
+
+/// Every running process (a ToolHelp snapshot; empty if Windows refuses one).
+pub fn processes() -> Vec<Proc> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
     };
-    const GAME: &[&str] = &["game_scarlett_master", "victory", "revictory", "viper-darner", "darner", "larp", "foxhound", "vodka", "leila"];
-    let me = std::process::id();
+    let mut out = Vec::new();
     // SAFETY: a process snapshot, walked with a correctly sized entry and closed.
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE {
-            return false;
+            return out;
         }
         let mut e: PROCESSENTRY32W = std::mem::zeroed();
         e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut found = false;
         let mut ok = Process32FirstW(snap, &mut e) != 0;
         while ok {
             let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-            let name = String::from_utf16_lossy(&e.szExeFile[..len]).to_ascii_lowercase();
-            if e.th32ProcessID != me && GAME.iter().any(|g| name.starts_with(g)) {
-                found = true;
-                break;
-            }
+            out.push(Proc {
+                pid: e.th32ProcessID,
+                parent: e.th32ParentProcessID,
+                name: String::from_utf16_lossy(&e.szExeFile[..len]),
+            });
             ok = Process32NextW(snap, &mut e) != 0;
         }
         CloseHandle(snap);
-        found
+    }
+    out
+}
+
+/// The process that started `pid`, if `pid` is running.
+pub fn parent_pid(pid: u32) -> Option<u32> {
+    processes().into_iter().find(|p| p.pid == pid).map(|p| p.parent)
+}
+
+/// The processes a runtime started, followed over time: every process whose parent is the root or
+/// a process seen in the tree before, even after that parent has ended. A runtime that restarts
+/// itself and ends (LARP and its forks on the title's `XLaunchNewGame`) leaves a process whose
+/// parent no longer exists; behind `cmd /C` the chain is cmd -> larp -> new larp, and once the old
+/// larp is gone nothing alive leads from cmd to the new one. Refresh it while they run.
+#[derive(Clone, Debug, Default)]
+pub struct Tree {
+    root: u32,
+    known: std::collections::HashSet<u32>,
+}
+
+impl Tree {
+    pub fn new(root: u32) -> Self {
+        Tree { root, known: std::collections::HashSet::new() }
+    }
+
+    /// Adds what `all` (a snapshot) shows started by the tree, and returns those still running,
+    /// the root not included.
+    pub fn refresh(&mut self, all: &[Proc]) -> Vec<Proc> {
+        loop {
+            let before = self.known.len();
+            for p in all {
+                if p.pid != self.root && p.pid != 0 && (p.parent == self.root || self.known.contains(&p.parent)) {
+                    self.known.insert(p.pid);
+                }
+            }
+            if self.known.len() == before {
+                break;
+            }
+        }
+        all.iter().filter(|p| self.known.contains(&p.pid)).cloned().collect()
+    }
+}
+
+/// A [`Tree`] refreshed twice a second on its own thread while the caller waits for the root.
+pub struct TreeWatch {
+    shared: std::sync::Arc<(std::sync::Mutex<Tree>, std::sync::atomic::AtomicBool)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TreeWatch {
+    pub fn start(root: u32) -> Self {
+        let shared = std::sync::Arc::new((std::sync::Mutex::new(Tree::new(root)), std::sync::atomic::AtomicBool::new(false)));
+        let s = shared.clone();
+        let thread = std::thread::spawn(move || {
+            while !s.1.load(std::sync::atomic::Ordering::Relaxed) {
+                let all = processes();
+                if let Ok(mut t) = s.0.lock() {
+                    t.refresh(&all);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        });
+        TreeWatch { shared, thread: Some(thread) }
+    }
+
+    /// Stops watching and returns the tree, refreshed once more.
+    pub fn stop(mut self) -> Tree {
+        self.shared.1.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        let mut tree = self.shared.0.lock().map(|t| t.clone()).unwrap_or_default();
+        tree.refresh(&processes());
+        tree
+    }
+}
+
+/// Every running process started by `root` or by one of those, however deep, in one snapshot
+/// (see [`Tree`] to follow them over time).
+#[cfg(test)]
+pub fn descendants(root: u32, all: &[Proc]) -> Vec<Proc> {
+    Tree::new(root).refresh(all)
+}
+
+/// Executable names of the game and of the runtimes that host it.
+const GAME_PROCESSES: &[&str] =
+    &["game_scarlett_master", "victory", "revictory", "viper-darner", "darner", "larp", "foxhound", "vodka", "leila"];
+
+/// Whether `name` (an executable's file name) is the game or a runtime that hosts it.
+pub fn is_game_process(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    GAME_PROCESSES.iter().any(|g| name.starts_with(g))
+}
+
+/// Whether a game started by VIper (or by another launcher) is running: the game itself or a
+/// runtime that hosts it. Used to never swap the launcher under a running game.
+pub fn game_running() -> bool {
+    let me = std::process::id();
+    processes().iter().any(|p| p.pid != me && is_game_process(&p.name))
+}
+
+/// Now in UTC as `2026-12-12T14:05:09Z`.
+pub fn utc_now_text() -> String {
+    let secs = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    utc_text(secs)
+}
+
+/// Unix seconds as `YYYY-MM-DDTHH:MM:SSZ` (days to civil date: Howard Hinnant's algorithm).
+fn utc_text(secs: u64) -> String {
+    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem / 60 % 60, rem % 60)
+}
+
+#[cfg(test)]
+mod process_tree_tests {
+    use super::*;
+
+    fn p(pid: u32, parent: u32, name: &str) -> Proc {
+        Proc { pid, parent, name: name.to_owned() }
+    }
+
+    #[test]
+    fn a_runtime_that_restarted_itself_still_leads_to_its_new_process() {
+        // VIper 100 started larp 200, which restarted itself as 300 and ended; 300 started 400.
+        let all = [p(100, 1, "viper.exe"), p(300, 200, "larp.exe"), p(400, 300, "conhost.exe"), p(500, 1, "larp.exe")];
+        let d = descendants(200, &all);
+        assert_eq!(d.iter().map(|p| p.pid).collect::<Vec<_>>(), vec![300, 400]);
+        assert!(descendants(100, &all).is_empty());
+    }
+
+    #[test]
+    fn a_tree_keeps_processes_whose_parent_ended() {
+        // cmd 100 started larp 200; larp restarted itself as 300 and ended; then cmd ended too.
+        let mut t = Tree::new(100);
+        let live = t.refresh(&[p(200, 100, "larp.exe"), p(150, 100, "conhost.exe")]);
+        assert_eq!(live.len(), 2);
+        let live = t.refresh(&[p(300, 200, "larp.exe"), p(999, 7, "larp.exe")]);
+        assert_eq!(live.iter().map(|p| p.pid).collect::<Vec<_>>(), vec![300]);
+        // A snapshot alone can't see 300: its parent is gone.
+        assert!(descendants(100, &[p(300, 200, "larp.exe")]).is_empty());
+    }
+
+    #[test]
+    fn game_process_names() {
+        assert!(is_game_process("LARP.exe"));
+        assert!(is_game_process("game_scarlett_master.viper.exe"));
+        assert!(!is_game_process("viper.exe"));
+        assert!(!is_game_process("cmd.exe"));
+    }
+
+    #[test]
+    fn utc_text_formats_civil_dates() {
+        assert_eq!(utc_text(0), "1970-01-01T00:00:00Z");
+        assert_eq!(utc_text(1_797_077_174), "2026-12-12T12:06:14Z");
+        assert_eq!(utc_text(951_782_400), "2000-02-29T00:00:00Z");
     }
 }

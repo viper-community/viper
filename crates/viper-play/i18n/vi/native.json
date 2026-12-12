@@ -79,6 +79,7 @@
   "native.launch.linkingMods": "Đang liên kết các mod trong thư mục mod vào một bản sao của game...\nFile gốc của bạn không bị thay đổi.",
   "native.launch.lookingForUpdate": "Đang tìm phiên bản VIper mới hơn...",
   "native.launch.lostGameProcess": "mất kết nối với tiến trình game: {error}",
+  "native.launch.noGameWindow": "Trò chơi chưa hiển thị cửa sổ ({seconds} giây). {runtime} vẫn đang chạy và VIper tiếp tục chờ. Nội dung nó báo cáo nằm trong launcher.log.",
   "native.launch.moreThanOneGame": "Có nhiều hơn một file game được chỉ định.",
   "native.launch.noGameChosen": "chưa chọn file chạy game",
   "native.launch.patchingRuntime": "Đang vá runtime để cho phép exe game đã mod...",

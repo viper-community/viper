@@ -79,6 +79,7 @@
   "native.launch.linkingMods": "กำลังลิงก์ม็อดในโฟลเดอร์ม็อดเข้าสำเนาของเกม...\nไฟล์ต้นฉบับของคุณไม่ถูกเปลี่ยนแปลง",
   "native.launch.lookingForUpdate": "กำลังหา VIper เวอร์ชันใหม่กว่า...",
   "native.launch.lostGameProcess": "ขาดการเชื่อมต่อกับโปรเซสของเกม: {error}",
+  "native.launch.noGameWindow": "เกมยังไม่แสดงหน้าต่าง ({seconds} วินาที) {runtime} ยังทำงานอยู่ และ VIper ยังคงรอ สิ่งที่รายงานอยู่ใน launcher.log",
   "native.launch.moreThanOneGame": "ระบุไฟล์เกมมากกว่าหนึ่งไฟล์",
   "native.launch.noGameChosen": "ยังไม่ได้เลือกไฟล์รันเกม",
   "native.launch.patchingRuntime": "กำลังแพตช์ runtime ให้รองรับ exe เกมที่ม็อดแล้ว...",

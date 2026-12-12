@@ -79,6 +79,7 @@
   "native.launch.linkingMods": "מקשר את המודים מתיקיית המודים לעותק של המשחק...\nהקובץ המקורי שלכם לא משתנה.",
   "native.launch.lookingForUpdate": "מחפש גרסה חדשה יותר של VIper...",
   "native.launch.lostGameProcess": "התהליך של המשחק אבד: {error}",
+  "native.launch.noGameWindow": "המשחק עדיין לא הציג חלון ({seconds} ש׳). {runtime} עדיין פועל, ו-VIper ממשיך לחכות. מה שהוא מדווח נמצא ב-launcher.log.",
   "native.launch.moreThanOneGame": "צוין יותר מקובץ משחק אחד.",
   "native.launch.noGameChosen": "לא נבחר קובץ הפעלה של המשחק",
   "native.launch.patchingRuntime": "מתקן את סביבת ההרצה כדי לאפשר exe משחק עם מודים...",

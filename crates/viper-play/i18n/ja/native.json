@@ -79,6 +79,7 @@
   "native.launch.linkingMods": "MOD フォルダー内の MOD をゲームのコピーにリンク中...\n元のファイルは変更されません。",
   "native.launch.lookingForUpdate": "新しい VIper を確認中...",
   "native.launch.lostGameProcess": "ゲームのプロセスを見失いました: {error}",
+  "native.launch.noGameWindow": "ゲームのウィンドウがまだ表示されていません（{seconds} 秒）。{runtime} は実行中で、VIper は待機を続けています。報告内容は launcher.log にあります。",
   "native.launch.moreThanOneGame": "ゲームファイルが複数指定されました。",
   "native.launch.noGameChosen": "ゲームの実行ファイルが選択されていません",
   "native.launch.patchingRuntime": "MOD 入りのゲーム exe を許可するようランタイムにパッチ中...",

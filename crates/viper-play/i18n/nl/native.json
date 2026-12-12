@@ -79,6 +79,7 @@
   "native.launch.linkingMods": "De mods uit je modsmap worden gekoppeld in een kopie van de game...\nJe originele bestand wordt niet gewijzigd.",
   "native.launch.lookingForUpdate": "Zoeken naar een nieuwere VIper...",
   "native.launch.lostGameProcess": "gameproces kwijt: {error}",
+  "native.launch.noGameWindow": "Het spel heeft nog geen venster getoond ({seconds} s). {runtime} draait nog en VIper blijft wachten. Wat het meldt, staat in launcher.log.",
   "native.launch.moreThanOneGame": "Er is meer dan één gamebestand opgegeven.",
   "native.launch.noGameChosen": "geen game-exe gekozen",
   "native.launch.patchingRuntime": "Runtime patchen om de gemodde game-exe toe te staan...",

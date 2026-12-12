@@ -79,6 +79,7 @@
   "native.launch.linkingMods": "جارٍ ربط المودات من مجلد المودات بنسخة من اللعبة...\nملفك الأصلي لا يتغيّر.",
   "native.launch.lookingForUpdate": "جارٍ البحث عن إصدار أحدث من VIper...",
   "native.launch.lostGameProcess": "فُقدت عملية اللعبة: {error}",
+  "native.launch.noGameWindow": "لم تُظهر اللعبة نافذة بعد ({seconds} ث). لا يزال {runtime} قيد التشغيل، ويواصل VIper الانتظار. ما يُبلغ عنه موجود في launcher.log.",
   "native.launch.moreThanOneGame": "تم تحديد أكثر من ملف لعبة واحد.",
   "native.launch.noGameChosen": "لم يتم اختيار ملف تنفيذي للعبة",
   "native.launch.patchingRuntime": "جارٍ تعديل بيئة التشغيل للسماح بملف exe معدّل للعبة...",

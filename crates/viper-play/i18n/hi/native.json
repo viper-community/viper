@@ -79,6 +79,7 @@
   "native.launch.linkingMods": "आपके मॉड फ़ोल्डर के मॉड गेम की एक कॉपी में लिंक किए जा रहे हैं...\nआपकी मूल फ़ाइल नहीं बदलती।",
   "native.launch.lookingForUpdate": "VIper का नया वर्ज़न खोजा जा रहा है...",
   "native.launch.lostGameProcess": "गेम प्रोसेस से संपर्क टूट गया: {error}",
+  "native.launch.noGameWindow": "गेम ने अभी तक कोई विंडो नहीं दिखाई है ({seconds} से.)। {runtime} अभी भी चल रहा है, और VIper इंतज़ार कर रहा है। उसकी रिपोर्ट launcher.log में है।",
   "native.launch.moreThanOneGame": "एक से ज़्यादा गेम फ़ाइल दी गई।",
   "native.launch.noGameChosen": "कोई गेम exe नहीं चुना गया",
   "native.launch.patchingRuntime": "मॉडेड गेम exe की अनुमति के लिए runtime पैच हो रहा है...",

@@ -79,6 +79,7 @@
   "native.launch.linkingMods": "Linkitetään modikansiosi modeja pelin kopioon...\nAlkuperäistä tiedostoasi ei muuteta.",
   "native.launch.lookingForUpdate": "Etsitään uudempaa VIperiä...",
   "native.launch.lostGameProcess": "yhteys pelin prosessiin katkesi: {error}",
+  "native.launch.noGameWindow": "Peli ei ole vielä näyttänyt ikkunaa ({seconds} s). {runtime} on yhä käynnissä, ja VIper odottaa edelleen. Sen ilmoitukset ovat tiedostossa launcher.log.",
   "native.launch.moreThanOneGame": "Annettiin useampi kuin yksi pelitiedosto.",
   "native.launch.noGameChosen": "pelitiedostoa ei valittu",
   "native.launch.patchingRuntime": "Paikataan ajoympäristöä sallimaan modattu pelitiedosto...",

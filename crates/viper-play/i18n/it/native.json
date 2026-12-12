@@ -79,6 +79,7 @@
   "native.launch.linkingMods": "Collegamento delle mod della cartella mod in una copia del gioco...\nIl file originale non viene modificato.",
   "native.launch.lookingForUpdate": "Ricerca di una versione più recente di VIper...",
   "native.launch.lostGameProcess": "processo del gioco perso: {error}",
+  "native.launch.noGameWindow": "Il gioco non ha ancora mostrato una finestra ({seconds} s). {runtime} è ancora in esecuzione e VIper continua ad aspettare. Ciò che segnala è in launcher.log.",
   "native.launch.moreThanOneGame": "È stato indicato più di un file di gioco.",
   "native.launch.noGameChosen": "nessun eseguibile del gioco scelto",
   "native.launch.patchingRuntime": "Patch del runtime per consentire l'exe del gioco modificato...",

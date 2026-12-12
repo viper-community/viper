@@ -79,6 +79,7 @@
   "native.launch.linkingMods": "Se leagă modurile din folderul de moduri într-o copie a jocului...\nFișierul tău original nu se modifică.",
   "native.launch.lookingForUpdate": "Se caută o versiune VIper mai nouă...",
   "native.launch.lostGameProcess": "procesul jocului s-a pierdut: {error}",
+  "native.launch.noGameWindow": "Jocul nu a afișat încă o fereastră ({seconds} s). {runtime} încă rulează, iar VIper așteaptă în continuare. Ce raportează se află în launcher.log.",
   "native.launch.moreThanOneGame": "S-a dat mai mult de un fișier de joc.",
   "native.launch.noGameChosen": "niciun executabil de joc ales",
   "native.launch.patchingRuntime": "Se modifică runtime-ul ca să accepte exe-ul de joc modificat...",

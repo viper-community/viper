@@ -1566,15 +1566,60 @@ fn run(args: &[OsString], r: &dyn Report) -> Result<i32, String> {
             .unwrap_or_else(|| "victory".into()),
     };
     install_funnel::send("game_start", &rt_label, if no_mods { "no mods" } else { "" });
+    #[cfg(windows)]
+    let watch = system::TreeWatch::start(child.id());
     let status = child.wait().map_err(|e| tr!("native.launch.lostGameProcess", error = e))?;
     // All 32 bits of the Windows process status.
     let exit_code = status.code().unwrap_or(1);
+    #[cfg(windows)]
+    let exit_code = follow_restarts(child.id(), watch.stop(), exit_code);
     if !offline_mode && viper_patch::update::is_beta_tester(&program_dir) {
         if let Some(log_id) = beta_logs::upload_session_logs(&program_dir, &game_dir, &rt_label, exit_code) {
             println!("beta logs uploaded: {log_id} (24h retention)");
         }
     }
     Ok(exit_code)
+}
+
+/// A runtime can end its process and start the game again in a new one (LARP and its forks do on
+/// the title's `XLaunchNewGame`: the new `larp run` waits for the old one to end). The game is
+/// then still running although the process VIper started has ended: wait for the new process
+/// (and for any restart of that one) and return the exit code of the last. Without this VIper took
+/// the restart for the game's end.
+#[cfg(windows)]
+fn follow_restarts(first: u32, mut tree: system::Tree, first_code: i32) -> i32 {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE,
+    };
+    let (mut pid, mut code) = (first, first_code);
+    for _ in 0..8 {
+        let Some(next) = tree.refresh(&system::processes()).into_iter().find(|p| system::is_game_process(&p.name)) else {
+            return code;
+        };
+        println!(
+            "{} the runtime (pid {pid}) ended with {:#x} and left {} (pid {}) running: the game restarted itself; waiting for it",
+            system::utc_now_text(),
+            code as u32,
+            next.name,
+            next.pid
+        );
+        // SAFETY: a handle to wait on and read the exit code of, closed below.
+        let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, next.pid) };
+        if h.is_null() {
+            return code;
+        }
+        let mut c = 0u32;
+        unsafe {
+            WaitForSingleObject(h, INFINITE);
+            GetExitCodeProcess(h, &mut c);
+            CloseHandle(h);
+        }
+        println!("{} {} (pid {}) ended with {c:#x}", system::utc_now_text(), next.name, next.pid);
+        (pid, code) = (next.pid, c as i32);
+    }
+    code
 }
 
 /// Parsed values from LARP's `options.ini` (`frame_rate` and `stream_budget`), matching
