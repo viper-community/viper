@@ -122,6 +122,9 @@ pub struct GlbAsset {
     /// Length matches `indices.len() / 3`.
     pub triangle_materials: Vec<u16>,
     pub joint_names: Vec<String>,
+    /// Per joint: the index of its parent joint (`None` for a root, or when the file has no
+    /// joint hierarchy). Same length as [`Self::joint_names`] when read from a `.glb`.
+    pub joint_parents: Vec<Option<u16>>,
     pub inverse_bind_matrices: Vec<[f32; 16]>,
     pub materials: Vec<GlbMaterial>,
     pub coord_system: CoordSystem,
@@ -1227,15 +1230,16 @@ fn extract_materials(root: &JsonVal, bin: Option<&[u8]>) -> Vec<GlbMaterial> {
     out
 }
 
-fn extract_skin0(
-    root: &JsonVal,
-    bin: Option<&[u8]>,
-) -> Result<(Vec<String>, Vec<[f32; 16]>), GlbError> {
+/// Skin 0's joint names, inverse bind matrices and joint parents (index of the nearest ancestor
+/// node that is also a joint of the skin).
+type Skin0 = (Vec<String>, Vec<[f32; 16]>, Vec<Option<u16>>);
+
+fn extract_skin0(root: &JsonVal, bin: Option<&[u8]>) -> Result<Skin0, GlbError> {
     let Some(skins) = root.get("skins").and_then(JsonVal::as_arr) else {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
     };
     let Some(skin) = skins.first() else {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
     };
     let nodes = root
         .get("nodes")
@@ -1257,6 +1261,37 @@ fn extract_skin0(
         }
     }
 
+    // Joint hierarchy: node parents, then the nearest ancestor that is a joint.
+    let joint_nodes: Vec<Option<usize>> = skin
+        .get("joints")
+        .and_then(JsonVal::as_arr)
+        .map(|js| js.iter().map(JsonVal::as_usize).collect())
+        .unwrap_or_default();
+    let mut node_parent: Vec<Option<usize>> = vec![None; nodes.len()];
+    for (idx, node) in nodes.iter().enumerate() {
+        if let Some(children) = node.get("children").and_then(JsonVal::as_arr) {
+            for ci in children.iter().filter_map(JsonVal::as_usize) {
+                if ci < nodes.len() {
+                    node_parent[ci] = Some(idx);
+                }
+            }
+        }
+    }
+    let joint_parents: Vec<Option<u16>> = joint_nodes
+        .iter()
+        .map(|jn| {
+            let mut cur = node_parent.get((*jn)?).copied().flatten();
+            for _ in 0..nodes.len() {
+                let n = cur?;
+                if let Some(j) = joint_nodes.iter().position(|x| *x == Some(n)) {
+                    return u16::try_from(j).ok();
+                }
+                cur = node_parent[n];
+            }
+            None
+        })
+        .collect();
+
     let mut ibms = Vec::new();
     if let Some(ibm_idx) = skin.get("inverseBindMatrices").and_then(JsonVal::as_usize) {
         let acc = resolve_accessor(root, bin, ibm_idx)?;
@@ -1273,7 +1308,7 @@ fn extract_skin0(
         }
     }
 
-    Ok((joint_names, ibms))
+    Ok((joint_names, ibms, joint_parents))
 }
 
 /// Computes smooth area-weighted vertex normals for a triangle mesh.
@@ -1680,7 +1715,7 @@ impl GlbAsset {
             tangents = compute_tangents(&positions, &normals, &uvs, &indices);
         }
 
-        let (joint_names, inverse_bind_matrices) = extract_skin0(&root, chunks.bin)?;
+        let (joint_names, inverse_bind_matrices, joint_parents) = extract_skin0(&root, chunks.bin)?;
         let materials = extract_materials(&root, chunks.bin);
 
         Ok(Self {
@@ -1694,6 +1729,7 @@ impl GlbAsset {
             indices,
             triangle_materials,
             joint_names,
+            joint_parents,
             inverse_bind_matrices,
             materials,
             coord_system,
@@ -1712,6 +1748,145 @@ impl GlbAsset {
     /// humanoid weights across 15 canonical GTA VI body bones (`SKEL_Pelvis`, `SKEL_Spine0`,
     /// `SKEL_Spine2`, `SKEL_Spine3`, `SKEL_Head`, `SKEL_L/R_UpperArm`, `SKEL_L/R_Forearm`,
     /// `SKEL_L/R_Thigh`, `SKEL_L/R_Calf`, `SKEL_L/R_Foot`).
+    /// A copy with at most about `max_tris` triangles (vertex clustering). Vertices only merge
+    /// with vertices of the same `joint_group` (indexed by each vertex's strongest joint; e.g. the
+    /// game bone it follows) and nearby UVs, so limbs, tails and wings keep their own surfaces and
+    /// texture seams hold. Every kept vertex keeps its own attributes and skin weights.
+    pub fn simplified(&self, max_tris: usize, joint_group: &[u32]) -> GlbAsset {
+        let n = self.positions.len();
+        let tri_count = self.indices.len() / 3;
+        if tri_count <= max_tris || n == 0 {
+            return self.clone();
+        }
+        let group: Vec<u32> = (0..n)
+            .map(|i| {
+                let (j, w) = (self.joints.get(i).copied().unwrap_or([0; 4]), self.weights.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 0.0]));
+                let mut best = 0;
+                for k in 1..4 {
+                    if w[k] > w[best] {
+                        best = k;
+                    }
+                }
+                joint_group.get(j[best] as usize).copied().unwrap_or(u32::MAX)
+            })
+            .collect();
+        let mut lo = [f32::MAX; 3];
+        let mut hi = [f32::MIN; 3];
+        for p in &self.positions {
+            for a in 0..3 {
+                lo[a] = lo[a].min(p[a]);
+                hi[a] = hi[a].max(p[a]);
+            }
+        }
+        let diag = sqrt_f32((0..3).map(|a| (hi[a] - lo[a]) * (hi[a] - lo[a])).sum::<f32>()).max(1e-3);
+        type Key = (u32, i32, i32, i32, i16, i16);
+        let key_of = |i: usize, cell: f32| -> Key {
+            let p = self.positions[i];
+            let uv = self.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
+            let q = |a: usize| ((p[a] - lo[a]) / cell) as i32;
+            (group[i], q(0), q(1), q(2), (uv[0] * 8.0 + 512.0) as i16, (uv[1] * 8.0 + 512.0) as i16)
+        };
+        // Cluster id per vertex and the surviving triangles for a cell size.
+        let cluster = |cell: f32| -> (Vec<u32>, usize, Vec<usize>) {
+            let mut ids: alloc::collections::BTreeMap<Key, u32> = alloc::collections::BTreeMap::new();
+            let cid: Vec<u32> = (0..n)
+                .map(|i| {
+                    let next = ids.len() as u32;
+                    *ids.entry(key_of(i, cell)).or_insert(next)
+                })
+                .collect();
+            let mut seen: alloc::collections::BTreeSet<(u32, u32, u32)> = alloc::collections::BTreeSet::new();
+            let mut kept = Vec::new();
+            for (ti, t) in self.indices.chunks_exact(3).enumerate() {
+                let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
+                if a >= n || b >= n || c >= n {
+                    continue;
+                }
+                let (x, y, z) = (cid[a], cid[b], cid[c]);
+                if x == y || y == z || x == z {
+                    continue;
+                }
+                let mut k = [x, y, z];
+                k.sort_unstable();
+                if seen.insert((k[0], k[1], k[2])) {
+                    kept.push(ti);
+                }
+            }
+            (cid, ids.len(), kept)
+        };
+        // Largest triangle count at or under the target: binary search on the cell size.
+        let (mut small, mut big) = (diag / 4096.0, diag / 6.0);
+        let mut best = cluster(big);
+        for _ in 0..18 {
+            let mid = (small + big) * 0.5;
+            let r = cluster(mid);
+            if r.2.len() <= max_tris {
+                big = mid;
+                best = r;
+            } else {
+                small = mid;
+            }
+        }
+        let (cid, clusters, kept) = best;
+        // Each cluster keeps the vertex nearest its centroid.
+        let mut sum = alloc::vec![[0.0f32; 4]; clusters];
+        for i in 0..n {
+            let s = &mut sum[cid[i] as usize];
+            for a in 0..3 {
+                s[a] += self.positions[i][a];
+            }
+            s[3] += 1.0;
+        }
+        let mut rep = alloc::vec![(f32::MAX, u32::MAX); clusters];
+        for i in 0..n {
+            let c = cid[i] as usize;
+            let s = sum[c];
+            let m = [s[0] / s[3], s[1] / s[3], s[2] / s[3]];
+            let p = self.positions[i];
+            let d = (p[0] - m[0]) * (p[0] - m[0]) + (p[1] - m[1]) * (p[1] - m[1]) + (p[2] - m[2]) * (p[2] - m[2]);
+            if d < rep[c].0 {
+                rep[c] = (d, i as u32);
+            }
+        }
+        let mut new_index = alloc::vec![u32::MAX; n];
+        let mut out_verts: Vec<usize> = Vec::new();
+        let mut indices = Vec::with_capacity(kept.len() * 3);
+        let mut triangle_materials = Vec::with_capacity(kept.len());
+        for &ti in &kept {
+            for k in 0..3 {
+                let v = rep[cid[self.indices[ti * 3 + k] as usize] as usize].1 as usize;
+                if new_index[v] == u32::MAX {
+                    new_index[v] = out_verts.len() as u32;
+                    out_verts.push(v);
+                }
+                indices.push(new_index[v]);
+            }
+            triangle_materials.push(self.triangle_materials.get(ti).copied().unwrap_or(u16::MAX));
+        }
+        fn pick<T: Copy>(src: &[T], idx: &[usize]) -> Vec<T> {
+            if src.is_empty() {
+                return Vec::new();
+            }
+            idx.iter().filter_map(|&i| src.get(i).copied()).collect()
+        }
+        GlbAsset {
+            positions: pick(&self.positions, &out_verts),
+            normals: pick(&self.normals, &out_verts),
+            tangents: pick(&self.tangents, &out_verts),
+            uvs: pick(&self.uvs, &out_verts),
+            colors: pick(&self.colors, &out_verts),
+            joints: pick(&self.joints, &out_verts),
+            weights: pick(&self.weights, &out_verts),
+            indices,
+            triangle_materials,
+            joint_names: self.joint_names.clone(),
+            joint_parents: self.joint_parents.clone(),
+            inverse_bind_matrices: self.inverse_bind_matrices.clone(),
+            materials: self.materials.clone(),
+            coord_system: self.coord_system,
+        }
+    }
+
     pub fn auto_skin_humanoid(&mut self) {
         if self.has_skin_weights() || self.positions.is_empty() {
             return;
@@ -1736,6 +1911,7 @@ impl GlbAsset {
         ];
 
         self.joint_names = AUTO_BONE_NAMES.iter().map(|s| (*s).to_string()).collect();
+        self.joint_parents = vec![None; AUTO_BONE_NAMES.len()];
         self.inverse_bind_matrices = vec![mat4_identity(); AUTO_BONE_NAMES.len()];
         self.joints.resize(self.positions.len(), [0; 4]);
         self.weights.resize(self.positions.len(), [0.0; 4]);
@@ -2140,6 +2316,249 @@ pub fn retarget_joint_name(name: &str) -> Option<u32> {
 
         _ => None,
     }
+}
+
+/// Short name of a game body bone ID (for logs), or `None` for other bones.
+pub fn body_bone_name(id: u32) -> Option<&'static str> {
+    use bones::*;
+    Some(match id {
+        SKEL_ROOT => "SKEL_ROOT",
+        SKEL_PELVIS => "SKEL_Pelvis",
+        SKEL_SPINE0 => "SKEL_Spine0",
+        SKEL_SPINE1 => "SKEL_Spine1",
+        SKEL_SPINE2 => "SKEL_Spine2",
+        SKEL_SPINE3 => "SKEL_Spine3",
+        SKEL_SPINE4 => "SKEL_Spine4",
+        SKEL_SPINE5 => "SKEL_Spine5",
+        SKEL_NECK0 => "SKEL_Neck0",
+        SKEL_NECK1 => "SKEL_Neck1",
+        SKEL_NECK2 => "SKEL_Neck2",
+        SKEL_NECK3 => "SKEL_Neck3",
+        SKEL_HEAD => "SKEL_Head",
+        SKEL_L_CLAVICLE => "SKEL_L_Clavicle",
+        SKEL_L_UPPER_ARM => "SKEL_L_UpperArm",
+        SKEL_L_FOREARM => "SKEL_L_Forearm",
+        SKEL_L_HAND => "SKEL_L_Hand",
+        SKEL_R_CLAVICLE => "SKEL_R_Clavicle",
+        SKEL_R_UPPER_ARM => "SKEL_R_UpperArm",
+        SKEL_R_FOREARM => "SKEL_R_Forearm",
+        SKEL_R_HAND => "SKEL_R_Hand",
+        SKEL_L_THIGH => "SKEL_L_Thigh",
+        SKEL_L_CALF => "SKEL_L_Calf",
+        SKEL_L_FOOT => "SKEL_L_Foot",
+        SKEL_L_TOE0 => "SKEL_L_Toe0",
+        SKEL_R_THIGH => "SKEL_R_Thigh",
+        SKEL_R_CALF => "SKEL_R_Calf",
+        SKEL_R_FOOT => "SKEL_R_Foot",
+        SKEL_R_TOE0 => "SKEL_R_Toe0",
+        _ => return None,
+    })
+}
+
+fn is_head_or_neck(id: u32) -> bool {
+    use bones::*;
+    matches!(id, SKEL_HEAD | SKEL_NECK0 | SKEL_NECK1 | SKEL_NECK2 | SKEL_NECK3)
+}
+
+/// How the joints of a `.glb` skin drive the game skeleton.
+///
+/// Humanoid joints are recognised by name ([`retarget_joint_name`]: Mixamo, VRM/VRoid, Unity
+/// humanoid, VRChat/CATS (`Left leg` = thigh, `Left knee` = calf), Blender `.L`/`.R`, Bip01, GTA).
+/// Every other joint (tails, wings, ears, fingers, toe claws, digitigrade shin segments, jiggle,
+/// fluff and collider bones) is an *extra* bone: it follows its nearest recognised ancestor, so it
+/// keeps its bind pose relative to that parent instead of freezing or tearing the mesh.
+#[derive(Clone, Debug, Default)]
+pub struct JointMap {
+    /// Game bone recognised from each joint's own name (`None` for an extra bone).
+    pub own: Vec<Option<u32>>,
+    /// Game bone each joint moves with: its own, else its nearest recognised ancestor's.
+    pub follow: Vec<Option<u32>>,
+    parents: Vec<Option<u16>>,
+}
+
+impl JointMap {
+    /// Maps the skin of `asset` (names, joint hierarchy and, for files without a hierarchy, the
+    /// joint positions from the inverse bind matrices).
+    pub fn from_asset(asset: &GlbAsset) -> Self {
+        let pivots: Vec<[f32; 3]> = asset
+            .inverse_bind_matrices
+            .iter()
+            .map(|m| {
+                let w = crate::bone_rig::affine_inverse(m);
+                [w[12], w[13], w[14]]
+            })
+            .collect();
+        Self::build(&asset.joint_names, &asset.joint_parents, &pivots)
+    }
+
+    /// Maps joints by `names` and hierarchy `parents` (may be empty). `pivots` (may be empty)
+    /// place extra bones of a file without a hierarchy on the nearest recognised joint.
+    pub fn build(names: &[String], parents: &[Option<u16>], pivots: &[[f32; 3]]) -> Self {
+        use bones::*;
+        let n = names.len();
+        let mut own: Vec<Option<u32>> = names.iter().map(|nm| retarget_joint_name(nm)).collect();
+        let parents: Vec<Option<u16>> = if parents.len() == n {
+            parents.iter().map(|p| p.filter(|&p| (p as usize) < n)).collect()
+        } else {
+            vec![None; n]
+        };
+        let tree = parents.iter().any(Option::is_some);
+        let parent = |j: usize| parents[j].map(|p| p as usize);
+        let ancestors = |j: usize| {
+            let mut out = Vec::new();
+            let mut cur = parent(j);
+            while let Some(p) = cur {
+                if out.len() > n {
+                    break;
+                }
+                out.push(p);
+                cur = parent(p);
+            }
+            out
+        };
+
+        if tree {
+            // A facial match (`*lid*`, `*lip*`, `*eye*`, ...) counts only under the head or neck:
+            // `Butt_Jiggle_Collider` is not an eyelid.
+            for j in 0..n {
+                if let Some(b) = own[j] {
+                    if body_bone_name(b).is_none() && !ancestors(j).iter().any(|&a| own[a].is_some_and(is_head_or_neck)) {
+                        own[j] = None;
+                    }
+                }
+            }
+            // VRChat/CATS legs: `Left leg` (upper) + `Left knee` (lower) both read as the calf.
+            for (thigh, calf) in [(SKEL_L_THIGH, SKEL_L_CALF), (SKEL_R_THIGH, SKEL_R_CALF)] {
+                if own.contains(&Some(thigh)) {
+                    continue;
+                }
+                let calves: Vec<usize> = (0..n).filter(|&j| own[j] == Some(calf)).collect();
+                if let Some(&upper) = calves.iter().find(|&&u| calves.iter().any(|&c| c != u && ancestors(c).contains(&u))) {
+                    own[upper] = Some(thigh);
+                }
+            }
+        }
+        // Rigs with no separate upper-arm joint: the shoulder joint is the upper arm
+        // (Humanoid14 `L_Shoulder` + `L_Elbow`); with a clavicle as well, only the `shoulder` one.
+        for (clav_b, upper_b) in [(SKEL_L_CLAVICLE, SKEL_L_UPPER_ARM), (SKEL_R_CLAVICLE, SKEL_R_UPPER_ARM)] {
+            if own.contains(&Some(upper_b)) {
+                continue;
+            }
+            let clav: Vec<usize> = (0..n).filter(|&j| own[j] == Some(clav_b)).collect();
+            let shoulder: Vec<usize> =
+                clav.iter().copied().filter(|&j| names[j].to_ascii_lowercase().contains("shoulder")).collect();
+            let convert = if clav.len() >= 2 && !shoulder.is_empty() { shoulder } else { clav };
+            for j in convert {
+                own[j] = Some(upper_b);
+            }
+        }
+        if tree {
+            // A joint naming the same bone as its nearest recognised ancestor is an extra segment
+            // of that bone (a digitigrade `Ankle` + `Foot`, `Spine` + `Spine_jiggle`).
+            for j in 0..n {
+                let Some(b) = own[j] else { continue };
+                if ancestors(j).iter().find_map(|&a| own[a]) == Some(b) {
+                    own[j] = None;
+                }
+            }
+        }
+
+        let first = (0..n).find_map(|j| own[j]);
+        let follow: Vec<Option<u32>> = (0..n)
+            .map(|j| {
+                own[j]
+                    .or_else(|| ancestors(j).iter().find_map(|&a| own[a]))
+                    .or_else(|| {
+                        // No recognised ancestor: the nearest recognised joint.
+                        let pj = pivots.get(j)?;
+                        (0..n)
+                            .filter(|&k| own[k].is_some())
+                            .filter_map(|k| Some((dist2_3(*pivots.get(k)?, *pj), k)))
+                            .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal))
+                            .and_then(|(_, k)| own[k])
+                    })
+                    .or(first)
+            })
+            .collect();
+        Self { own, follow, parents }
+    }
+
+    /// Like [`Self::follow`], but only bones for which `has` is true (bones a skeleton lacks pass
+    /// to the nearest ancestor that it has).
+    pub fn follow_where(&self, has: impl Fn(u32) -> bool) -> Vec<Option<u32>> {
+        let n = self.own.len();
+        let first = self.own.iter().flatten().copied().find(|&b| has(b));
+        (0..n)
+            .map(|j| {
+                let mut cur = Some(j);
+                for _ in 0..=n {
+                    let Some(c) = cur else { break };
+                    if let Some(b) = self.own[c].filter(|&b| has(b)) {
+                        return Some(b);
+                    }
+                    cur = self.parents[c].map(|p| p as usize);
+                }
+                self.follow[j].filter(|&b| has(b))
+            })
+            .map(|b: Option<u32>| b.or(first))
+            .collect()
+    }
+
+    /// Number of joints recognised by name.
+    pub fn mapped_count(&self) -> usize {
+        self.own.iter().filter(|b| b.is_some()).count()
+    }
+
+    /// One log line: which joints were recognised, and which extra bones follow which bone.
+    pub fn report(&self, names: &[String]) -> String {
+        use core::fmt::Write;
+        let bone = |b: u32| -> String {
+            use bones::*;
+            let facial = match b {
+                FACIAL_JAW => Some("FACIAL_jaw"),
+                FACIAL_CHIN => Some("FACIAL_chin"),
+                FACIAL_L_EYE => Some("FACIAL_L_eye"),
+                FACIAL_R_EYE => Some("FACIAL_R_eye"),
+                FACIAL_TONGUE => Some("FACIAL_tongue"),
+                _ => None,
+            };
+            match body_bone_name(b).or(facial) {
+                Some(s) => String::from(s),
+                None => format!("{b:#010x}"),
+            }
+        };
+        let mut out = format!("{} joints, {} recognised:", names.len(), self.mapped_count());
+        for (j, b) in self.own.iter().enumerate() {
+            if let Some(b) = b {
+                let _ = write!(out, " {}={}", names.get(j).map(String::as_str).unwrap_or("?"), bone(*b));
+            }
+        }
+        let extras = self.own.len() - self.mapped_count();
+        let _ = write!(out, "; {extras} extra bones keep their bind pose on their parent:");
+        let mut groups: Vec<(Option<u32>, Vec<&str>)> = Vec::new();
+        for (j, f) in self.follow.iter().enumerate() {
+            if self.own[j].is_some() {
+                continue;
+            }
+            let nm = names.get(j).map(String::as_str).unwrap_or("?");
+            match groups.iter_mut().find(|(g, _)| g == f) {
+                Some((_, v)) => v.push(nm),
+                None => groups.push((*f, alloc::vec![nm])),
+            }
+        }
+        for (f, v) in &groups {
+            let target = f.map(bone).unwrap_or_else(|| String::from("(none)"));
+            let shown: Vec<&str> = v.iter().copied().take(8).collect();
+            let more = if v.len() > 8 { format!(" +{}", v.len() - 8) } else { String::new() };
+            let _ = write!(out, " {target}<-[{}{more}]", shown.join(", "));
+        }
+        out
+    }
+}
+
+fn dist2_3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let (x, y, z) = (a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+    x * x + y * y + z * z
 }
 
 // ============================================================================
@@ -2919,5 +3338,135 @@ mod tests {
         assert!((asset.positions[6][0] - (-1.0)).abs() < 1e-3, "got {:?}", asset.positions[6]);
         assert!((asset.normals[6][0] - (-1.0)).abs() < 1e-3, "got {:?}", asset.normals[6]);
         assert_eq!(&asset.indices[6..9], &[6, 8, 7]);
+    }
+
+    /// A VRChat dragon skeleton: (name, parent name).
+    fn dragon(cats: bool) -> (Vec<String>, Vec<Option<u16>>) {
+        let side = |s: &str, l: &str, cats_name: &str, blender: &str| -> String {
+            if cats { cats_name.replace("{S}", if s == "L" { "Left" } else { "Right" }).replace("{s}", s) } else { blender.replace("{s}", s).replace("{S}", l) }
+        };
+        let mut b: Vec<(String, Option<String>)> = Vec::new();
+        let mut add = |n: String, p: Option<String>| b.push((n, p));
+        add("Hips".into(), None);
+        add("Spine".into(), Some("Hips".into()));
+        add("Chest".into(), Some("Spine".into()));
+        let uc = if cats { "Upper Chest" } else { "UpperChest" };
+        add(uc.into(), Some("Chest".into()));
+        add("Neck".into(), Some(uc.into()));
+        add("Head".into(), Some("Neck".into()));
+        add("Jaw".into(), Some("Head".into()));
+        add("Chest_Fluff".into(), Some(uc.into()));
+        for s in ["L", "R"] {
+            let n = |c: &str, bl: &str| side(s, s, c, bl);
+            add(n("Ear_{s}", "Ear.{s}"), Some("Head".into()));
+            add(n("{S} shoulder", "Shoulder.{s}"), Some(uc.into()));
+            add(n("{S} arm", "UpperArm.{s}"), Some(n("{S} shoulder", "Shoulder.{s}")));
+            add(n("{S} elbow", "LowerArm.{s}"), Some(n("{S} arm", "UpperArm.{s}")));
+            add(n("{S} wrist", "Hand.{s}"), Some(n("{S} elbow", "LowerArm.{s}")));
+            add(n("Index1_{s}", "Index1.{s}"), Some(n("{S} wrist", "Hand.{s}")));
+            add(n("Wing_{s}", "Wing.{s}"), Some(uc.into()));
+            add(n("Wing_{s}.001", "Wing.{s}.001"), Some(n("Wing_{s}", "Wing.{s}")));
+            add(n("{S} leg", "UpperLeg.{s}"), Some("Hips".into()));
+            add(n("{S} knee", "LowerLeg.{s}"), Some(n("{S} leg", "UpperLeg.{s}")));
+            add(n("{S} knee digi", "LowerLeg_Digi.{s}"), Some(n("{S} knee", "LowerLeg.{s}")));
+            add(n("{S} ankle", "Foot.{s}"), Some(n("{S} knee digi", "LowerLeg_Digi.{s}")));
+            add(n("{S} toe", "Toes.{s}"), Some(n("{S} ankle", "Foot.{s}")));
+            add(n("Breast_{s}", "Breast.{s}"), Some("Chest".into()));
+            add(n("Butt_{s}", "Butt.{s}"), Some("Hips".into()));
+            add(n("Butt_Jiggle_Collider_{s}", "Butt_Jiggle_Collider.{s}"), Some(n("Butt_{s}", "Butt.{s}")));
+        }
+        add("Tail".into(), Some("Hips".into()));
+        add("Tail.001".into(), Some("Tail".into()));
+        let names: Vec<String> = b.iter().map(|(n, _)| n.clone()).collect();
+        let parents = b.iter().map(|(_, p)| p.as_ref().map(|p| names.iter().position(|n| n == p).unwrap() as u16)).collect();
+        (names, parents)
+    }
+
+    #[test]
+    fn dragon_rigs_map_humanoid_bones_and_extras_follow_parents() {
+        for cats in [true, false] {
+            let (names, parents) = dragon(cats);
+            let jm = JointMap::build(&names, &parents, &[]);
+            let at = |n: &str| names.iter().position(|x| x == n).unwrap_or_else(|| panic!("{n}"));
+            let own = |n: &str| jm.own[at(n)];
+            let fol = |n: &str| jm.follow[at(n)];
+            let (leg, knee, digi, ankle, toe, sh, arm, el, wr, finger, wing, collider, breast) = if cats {
+                ("Left leg", "Left knee", "Left knee digi", "Left ankle", "Left toe", "Left shoulder", "Left arm", "Left elbow", "Left wrist", "Index1_L", "Wing_L.001", "Butt_Jiggle_Collider_L", "Breast_L")
+            } else {
+                ("UpperLeg.L", "LowerLeg.L", "LowerLeg_Digi.L", "Foot.L", "Toes.L", "Shoulder.L", "UpperArm.L", "LowerArm.L", "Hand.L", "Index1.L", "Wing.L.001", "Butt_Jiggle_Collider.L", "Breast.L")
+            };
+            std::println!("{}", jm.report(&names));
+            assert_eq!(own("Hips"), Some(bones::SKEL_PELVIS));
+            assert_eq!(own(leg), Some(bones::SKEL_L_THIGH), "{leg}");
+            assert_eq!(own(knee), Some(bones::SKEL_L_CALF), "{knee}");
+            assert_eq!(own(digi), None, "{digi}");
+            assert_eq!(fol(digi), Some(bones::SKEL_L_CALF));
+            assert_eq!(own(ankle), Some(bones::SKEL_L_FOOT));
+            assert_eq!(own(toe), Some(bones::SKEL_L_TOE0));
+            assert_eq!(own(sh), Some(bones::SKEL_L_CLAVICLE));
+            assert_eq!(own(arm), Some(bones::SKEL_L_UPPER_ARM));
+            assert_eq!(own(el), Some(bones::SKEL_L_FOREARM));
+            assert_eq!(own(wr), Some(bones::SKEL_L_HAND));
+            assert_eq!(fol(finger), Some(bones::SKEL_L_HAND));
+            assert_eq!(fol(wing), Some(bones::SKEL_SPINE3));
+            assert_eq!(own(collider), None, "a collider is not an eyelid");
+            assert_eq!(fol(collider), Some(bones::SKEL_PELVIS));
+            assert_eq!(fol(breast), Some(bones::SKEL_SPINE2));
+            assert_eq!(fol("Tail.001"), Some(bones::SKEL_PELVIS));
+            assert_eq!(own("Jaw"), Some(bones::FACIAL_JAW));
+            assert_eq!(fol("Chest_Fluff"), Some(bones::SKEL_SPINE3));
+            // A skeleton without the jaw bone: the jaw follows the head.
+            let f = jm.follow_where(|b| b != bones::FACIAL_JAW);
+            assert_eq!(f[at("Jaw")], Some(bones::SKEL_HEAD));
+        }
+    }
+
+    #[test]
+    fn simplified_fits_the_budget_and_keeps_groups_apart() {
+        // Two 60x60 grids skinned to different joints, touching at x = 1.
+        let mut a = GlbAsset {
+            positions: Vec::new(),
+            normals: Vec::new(),
+            tangents: Vec::new(),
+            uvs: Vec::new(),
+            colors: Vec::new(),
+            joints: Vec::new(),
+            weights: Vec::new(),
+            indices: Vec::new(),
+            triangle_materials: Vec::new(),
+            joint_names: alloc::vec![String::from("a"), String::from("b")],
+            joint_parents: alloc::vec![None, Some(0)],
+            inverse_bind_matrices: alloc::vec![mat4_identity(); 2],
+            materials: Vec::new(),
+            coord_system: CoordSystem::GltfYUp,
+        };
+        let n = 60u32;
+        for j in 0..2u16 {
+            let base = a.positions.len() as u32;
+            for y in 0..=n {
+                for x in 0..=n {
+                    a.positions.push([j as f32 + x as f32 / n as f32, y as f32 / n as f32, 0.0]);
+                    a.uvs.push([x as f32 / n as f32 * 0.4, y as f32 / n as f32 * 0.4]);
+                    a.joints.push([j, 0, 0, 0]);
+                    a.weights.push([1.0, 0.0, 0.0, 0.0]);
+                }
+            }
+            for y in 0..n {
+                for x in 0..n {
+                    let i = base + y * (n + 1) + x;
+                    a.indices.extend_from_slice(&[i, i + 1, i + n + 1, i + 1, i + n + 2, i + n + 1]);
+                }
+            }
+        }
+        let tris = a.indices.len() / 3;
+        let s = a.simplified(tris / 4, &[0, 1]);
+        let st = s.indices.len() / 3;
+        assert!(st <= tris / 4 && st > tris / 12, "{st} of {tris}");
+        assert_eq!(s.positions.len(), s.joints.len());
+        // No triangle mixes the two joints' vertices.
+        for t in s.indices.chunks_exact(3) {
+            let j: Vec<u16> = t.iter().map(|&v| s.joints[v as usize][0]).collect();
+            assert!(j[0] == j[1] && j[1] == j[2]);
+        }
     }
 }

@@ -1419,29 +1419,16 @@ fn dist3(a: [f32; 3], b: [f32; 3]) -> f32 {
     glb::sqrt_f32(x * x + y * y + z * z)
 }
 
-/// Game bone IDs for the `.glb`'s joints. Like [`glb::retarget_joint_name`], except that in
-/// Humanoid14-style rigs (`L_Shoulder` + `L_Elbow` + `L_Wrist`) a `*Shoulder` joint is the upper
-/// arm, not the clavicle.
-pub fn native_joint_ids(asset: &GlbAsset) -> Vec<Option<u32>> {
-    let lower: Vec<String> = asset.joint_names.iter().map(|n| n.to_ascii_lowercase()).collect();
-    let has_elbow = lower.iter().any(|n| n.contains("elbow"));
-    asset
-        .joint_names
-        .iter()
-        .zip(&lower)
-        .map(|(name, l)| {
-            let id = glb::retarget_joint_name(name)?;
-            if has_elbow && l.contains("shoulder") {
-                if id == glb::bones::SKEL_L_CLAVICLE {
-                    return Some(glb::bones::SKEL_L_UPPER_ARM);
-                }
-                if id == glb::bones::SKEL_R_CLAVICLE {
-                    return Some(glb::bones::SKEL_R_UPPER_ARM);
-                }
-            }
-            Some(id)
-        })
-        .collect()
+/// The game bone each `.glb` joint follows on `skel` ([`glb::JointMap`]: recognised joints drive
+/// their bone, extra bones ride their nearest recognised ancestor the skeleton has), and whether
+/// the joint was recognised by its own name (only those place the mesh on the bind pose).
+/// Logs which joints were recognised and which extra bones follow which bone.
+pub fn native_joint_ids(asset: &GlbAsset, skel: usize) -> (Vec<Option<u32>>, Vec<bool>) {
+    let jm = glb::JointMap::from_asset(asset);
+    let ids = jm.follow_where(|b| skeleton_bone_index(skel, b).is_some());
+    let own: Vec<bool> = (0..ids.len()).map(|j| jm.own[j].is_some() && jm.own[j] == ids[j]).collect();
+    crate::log!("native_mesh: rig {}", jm.report(&asset.joint_names));
+    (ids, own)
 }
 
 /// World position of each `.glb` joint (translation of its inverse bind matrix's inverse).
@@ -1902,15 +1889,10 @@ pub fn build_rage_soa_vb(
     let fallback_bone = skeleton_bone_index(skel, nm::BONE_PELVIS)
         .or_else(|| skeleton_bone_index(skel, nm::BONE_ROOT))
         .unwrap_or(0) as u32;
-    let joint_palette: Vec<u32> = asset
-        .joint_names
+    let joint_palette: Vec<u32> = glb::JointMap::from_asset(asset)
+        .follow_where(|b| skeleton_bone_index(skel, b).is_some())
         .iter()
-        .map(|name| {
-            glb::retarget_joint_name(name)
-                .and_then(|bone_id| skeleton_bone_index(skel, bone_id))
-                .map(|idx| idx as u32)
-                .unwrap_or(fallback_bone)
-        })
+        .map(|id| id.and_then(|b| skeleton_bone_index(skel, b)).map_or(fallback_bone, |i| i as u32))
         .collect();
     build_rage_soa_vb_from_template(asset, &joint_palette, fallback_bone, &tpl, scale, z_offset)
 }
@@ -2242,6 +2224,98 @@ pub static NATIVE_FORCE_INDEX: core::sync::atomic::AtomicU32 = core::sync::atomi
 
 /// Render-data drawable paths hidden during swaps (toml `native_hide_drawables =
 /// "0x150,0x158,0xa0+0xa8"`); unused slots are `(usize::MAX, _)`.
+/// Why the last native swap install did not happen (empty after a success).
+static LAST_INSTALL_NOTE: viper_rt::sys::Mutex<String> = viper_rt::sys::Mutex::new(String::new());
+
+/// Why the last [`NativePedMeshSwap::install_multi`] / [`NativePedMeshSwap::install`] returned
+/// `None`, or what it had to change to fit (empty when it went in unchanged).
+pub fn last_install_note() -> String {
+    LAST_INSTALL_NOTE.lock().clone()
+}
+
+fn set_install_note(note: String) {
+    crate::log!("native_mesh: {note}");
+    *LAST_INSTALL_NOTE.lock() = note;
+}
+
+/// Room in a host geometry's existing buffers: (vertex buffer bytes, meshlet buffer bytes,
+/// meshlet buffer CPU pointer).
+fn host_buffer_room(vcl: usize, gd: &GeometryDesc) -> (usize, usize, usize) {
+    let n0 = (unsafe { rd::<u32>(vcl + nm::VCL_VERT_COUNT) } >> 10) as usize;
+    let mut vb_len = 128usize;
+    for ch in 0..52usize {
+        if (gd.attr_mask & (1u64 << ch)) != 0 {
+            let off = unsafe { rd::<u32>(vcl + nm::VCL_OFFSETS + ch * 4) } as usize;
+            let st = unsafe { rd::<u8>(vcl + nm::VCL_STRIDES + ch) } as usize;
+            vb_len = vb_len.max(off + st * n0);
+        }
+    }
+    let md_cpu = unsafe { rd::<usize>(gd.meshlet_buf + nm::SGA_BUF_CPU_PTR) };
+    let md_len = unsafe { rd::<u32>(gd.meshlet_buf + nm::SGA_BUF_ELEM_COUNT) } as usize * 4;
+    (vb_len, md_len, md_cpu)
+}
+
+/// Vertex buffer bytes one vertex takes in `tpl`'s layout.
+fn vb_bytes_per_vertex(tpl: &SoaTemplate) -> f32 {
+    let built = |n: usize| {
+        let vs: Vec<[f32; 3]> = (0..n).map(|i| [i as f32 * 0.001, 0.0, 0.0]).collect();
+        build_native_vb(
+            tpl,
+            &vs,
+            &alloc::vec![[0.0, 0.0, 1.0]; n],
+            &alloc::vec![[0.0, 0.0]; n],
+            &alloc::vec![[255; 4]; n],
+            &alloc::vec![[0; 4]; n],
+            &alloc::vec![[1.0, 0.0, 0.0, 0.0]; n],
+        )
+        .map(|b| b.bytes.len())
+    };
+    match (built(256), built(512)) {
+        (Some(a), Some(b)) if b > a => (b - a) as f32 / 256.0,
+        _ => 100.0,
+    }
+}
+
+/// Splits triangle groups (`groups`: triangles per group, `group_cost[g][h]`: worst palette cost
+/// of group `g` on host `h`) over hosts with triangle `budget`s. Big groups go first, each to its
+/// cheapest host with room for all of it; a group no host can take whole is split over the
+/// cheapest hosts with room. Returns the host of each triangle, or `None` if they don't fit.
+fn assign_groups(groups: &[Vec<usize>], group_cost: &[Vec<f32>], budget: &[usize], tri_count: usize) -> Option<Vec<usize>> {
+    let mut left: Vec<usize> = budget.to_vec();
+    let mut tri_host = alloc::vec![usize::MAX; tri_count];
+    let mut order: Vec<usize> = (0..groups.len()).collect();
+    order.sort_by(|&a, &b| groups[b].len().cmp(&groups[a].len()));
+    for g in order {
+        let tris = &groups[g];
+        let mut hosts: Vec<usize> = (0..budget.len()).filter(|&h| budget[h] > 0).collect();
+        hosts.sort_by(|&a, &b| {
+            group_cost[g][a]
+                .partial_cmp(&group_cost[g][b])
+                .unwrap_or(core::cmp::Ordering::Equal)
+                .then(left[b].cmp(&left[a]))
+        });
+        if let Some(&h) = hosts.iter().find(|&&h| left[h] >= tris.len()) {
+            for &t in tris {
+                tri_host[t] = h;
+            }
+            left[h] -= tris.len();
+            continue;
+        }
+        let mut i = 0;
+        for &h in &hosts {
+            while i < tris.len() && left[h] > 0 {
+                tri_host[tris[i]] = h;
+                left[h] -= 1;
+                i += 1;
+            }
+        }
+        if i < tris.len() {
+            return None;
+        }
+    }
+    Some(tri_host)
+}
+
 pub static NATIVE_HIDE_PATHS: PathSlot = PathSlot::new();
 /// Which outfit detail level [`NativePedMeshSwap::install_multi`] patches: the offset of the
 /// drawable in a component entry (`COMP_DRW_HD`, `COMP_DRW_MID` or `COMP_DRW_LOW`).
@@ -2560,7 +2634,7 @@ impl NativePedMeshSwap {
         let binds = crate::bone_rig::bind_object_positions(skel);
         let parents = crate::bone_rig::skeleton_parents(skel);
         let gjoints = glb_joint_positions(asset);
-        let joint_ids = native_joint_ids(asset);
+        let (joint_ids, recognised) = native_joint_ids(asset, skel);
         let targets: Vec<Option<usize>> = joint_ids
             .iter()
             .map(|id| id.and_then(|id| skeleton_bone_index(skel, id)).map(|i| i as usize))
@@ -2568,6 +2642,7 @@ impl NativePedMeshSwap {
         let pairs: Vec<([f32; 3], [f32; 3])> = targets
             .iter()
             .enumerate()
+            .filter(|(j, _)| recognised[*j])
             .filter_map(|(j, t)| Some((*gjoints.get(j)?, binds.get((*t)?).copied().flatten()?)))
             .collect();
         let Some(map) = GlbToBind::fit(&pairs) else {
@@ -2980,24 +3055,34 @@ impl NativePedMeshSwap {
         baked: Option<(u32, u32, &[u8])>,
         shared: Option<(RuntimeTexture, [Option<RuntimeTexture>; 2])>,
     ) -> Option<Self> {
+        *LAST_INSTALL_NOTE.lock() = String::new();
         let ped_ptr = ped.entity().live().ok()?;
         let dh = ped_draw_handler(ped);
         let skel = ped_skeleton(ped);
         if !plausible(dh) || !plausible(skel) {
+            set_install_note(alloc::format!("the character has no drawable or skeleton yet (dh={dh:#x} skel={skel:#x})"));
             return None;
         }
         let binds = crate::bone_rig::bind_object_positions(skel);
         let parents = crate::bone_rig::skeleton_parents(skel);
         let gjoints = glb_joint_positions(asset);
-        let joint_ids = native_joint_ids(asset);
+        let (joint_ids, recognised) = native_joint_ids(asset, skel);
         let targets: Vec<Option<usize>> =
             joint_ids.iter().map(|id| id.and_then(|id| skeleton_bone_index(skel, id)).map(|i| i as usize)).collect();
         let pairs: Vec<([f32; 3], [f32; 3])> = targets
             .iter()
             .enumerate()
+            .filter(|(j, _)| recognised[*j])
             .filter_map(|(j, t)| Some((*gjoints.get(j)?, binds.get((*t)?).copied().flatten()?)))
             .collect();
-        let map = GlbToBind::fit(&pairs)?;
+        let Some(map) = GlbToBind::fit(&pairs) else {
+            set_install_note(alloc::format!(
+                "only {} of {} joints are humanoid bones the game skeleton has (need 3)",
+                pairs.len(),
+                asset.joint_names.len()
+            ));
+            return None;
+        };
         let nj = asset.joint_names.len();
 
         // Candidate components and their per-joint palette mapping + cost.
@@ -3065,6 +3150,7 @@ impl NativePedMeshSwap {
             cands.push(Cand { idx: i, drw, gd, vcl, map: m, cost, sgs });
         }
         if cands.is_empty() {
+            set_install_note(String::from("the character has no skinned outfit part to carry the mesh"));
             return None;
         }
         // Preferred host set: restrict to the hosts allowed by NATIVE_HOSTS (if set).
@@ -3126,6 +3212,53 @@ impl NativePedMeshSwap {
         let jh_log: Vec<usize> = joint_host.iter().map(|&ci| cands[ci].idx).collect();
         crate::dlog!("native_mesh: multi joint->comp {jh_log:?}");
 
+        // Room in each host's buffers, and what our vertices and triangles take there.
+        let room: Vec<(usize, usize, usize)> = cands.iter().map(|c| host_buffer_room(c.vcl, &c.gd)).collect();
+        let vpv: Vec<f32> = cands
+            .iter()
+            .map(|c| unsafe { SoaTemplate::from_live(c.gd.vdecl, c.gd.vb) }.map_or(100.0, |t| vb_bytes_per_vertex(&t)))
+            .collect();
+        let md_per_tri = |a: &GlbAsset| -> f32 {
+            let tris = (a.indices.len() / 3).max(1);
+            let pack = NativeMeshPack::from_glb(a, |_| 0);
+            build_rage_meshlet_buf(&pack).map_or(6.0, |(w, _)| (w.len() * 4) as f32 / tris as f32)
+        };
+        let host_ok = |ci: usize| allowed == 0 || (allowed >> cands[ci].idx) & 1 != 0;
+        let budgets = |mpt: f32, vpt: f32, scale: &[f32]| -> Vec<usize> {
+            (0..cands.len())
+                .map(|ci| {
+                    if !host_ok(ci) {
+                        return 0;
+                    }
+                    let (vb, md, _) = room[ci];
+                    let by_md = md as f32 / mpt.max(0.5);
+                    let by_vb = vb as f32 / (vpv[ci] * vpt).max(1.0);
+                    (0.92 * scale[ci] * by_md.min(by_vb)) as usize
+                })
+                .collect()
+        };
+
+        // A mesh bigger than all the room there is gets simplified to fit.
+        let total_tris = asset.indices.len() / 3;
+        let mpt0 = md_per_tri(asset);
+        let vpt0 = asset.positions.len() as f32 / total_tris.max(1) as f32;
+        let room_tris: usize = budgets(mpt0, vpt0, &alloc::vec![1.0; cands.len()]).iter().sum();
+        let simplified;
+        let asset: &GlbAsset = if total_tris > room_tris {
+            let target = room_tris * 9 / 10;
+            let follow: Vec<u32> = targets.iter().map(|t| t.map_or(u32::MAX, |t| t as u32)).collect();
+            simplified = asset.simplified(target, &follow);
+            set_install_note(alloc::format!(
+                "the model has {total_tris} triangles, the character's buffers hold about {room_tris}: simplified to {} triangles ({} vertices)",
+                simplified.indices.len() / 3,
+                simplified.positions.len()
+            ));
+            &simplified
+        } else {
+            *LAST_INSTALL_NOTE.lock() = String::new();
+            asset
+        };
+
         // Per-vertex data in bind/vertex space, weights sorted.
         let n = asset.positions.len();
         let vs: Vec<[f32; 3]> = asset.positions.iter().map(|&p| bind_to_vertex_space(map.apply(p))).collect();
@@ -3144,7 +3277,6 @@ impl NativePedMeshSwap {
             }
             wsorted.push((ws, js));
         }
-        let vhost: Vec<usize> = wsorted.iter().map(|(_, js)| joint_host.get(js[0] as usize).copied().unwrap_or(0)).collect();
         // A baked or caller-shared texture goes with the .glb's own UVs; only without one do the
         // UVs index a palette of its vertex colours.
         let palette = (baked.is_none() && shared.is_none() && !asset.colors.is_empty()).then(|| build_color_palette(&asset.colors));
@@ -3154,18 +3286,27 @@ impl NativePedMeshSwap {
         };
         let flip = map.mirrors() != NATIVE_FLIP_WINDING.load(core::sync::atomic::Ordering::Relaxed);
 
-        // Partition triangles by host (majority of their vertices' hosts).
-        // Each triangle goes to the host that covers every joint its vertices use best (lowest
-        // worst-joint cost; ties to the roomier host), so a seam never splits a joint mapping.
-        let _ = &vhost;
-        let mut tri_host: Vec<usize> = Vec::with_capacity(asset.indices.len() / 3);
-        for t in asset.indices.chunks_exact(3) {
-            let mut best = (f32::MAX, 0usize);
-            for (ci, c) in cands.iter().enumerate() {
-                if allowed != 0 && (allowed >> c.idx) & 1 == 0 {
-                    continue;
+        // Triangles grouped by the game bone their first vertex follows most, so a limb, a tail
+        // or a wing lands on one host whenever there is room; each group's cost on a host is the
+        // worst palette cost of any joint its vertices use.
+        let tri_count = asset.indices.len() / 3;
+        let mut group_of_bone: Vec<(u32, usize)> = Vec::new();
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut group_cost: Vec<Vec<f32>> = Vec::new();
+        for (ti, t) in asset.indices.chunks_exact(3).enumerate() {
+            let key = targets.get(wsorted[t[0] as usize].1[0] as usize).copied().flatten().map_or(u32::MAX, |b| b as u32);
+            let g = match group_of_bone.iter().find(|(b, _)| *b == key) {
+                Some(&(_, g)) => g,
+                None => {
+                    groups.push(Vec::new());
+                    group_cost.push(alloc::vec![0.0; cands.len()]);
+                    group_of_bone.push((key, groups.len() - 1));
+                    groups.len() - 1
                 }
-                let mut worst = 0.0f32;
+            };
+            groups[g].push(ti);
+            for (ci, c) in cands.iter().enumerate() {
+                let mut worst = group_cost[g][ci];
                 for &v in t {
                     let (ws, js) = wsorted[v as usize];
                     for k in 0..4 {
@@ -3174,98 +3315,137 @@ impl NativePedMeshSwap {
                         }
                     }
                 }
-                let score = worst - 0.5 * caps[ci] / max_cap;
-                if score < best.0 {
-                    best = (score, ci);
-                }
+                group_cost[g][ci] = worst;
             }
-            tri_host.push(best.1);
         }
+
+        // Build every part first (nothing is written yet); a part that comes out bigger than its
+        // host's room shrinks that host's budget and the split is done again.
+        struct Built {
+            ci: usize,
+            order_len: usize,
+            tris: usize,
+            vb: BuiltSoaVb,
+            md_words: Vec<u32>,
+            md_hdr: u64,
+        }
+        let mpt = md_per_tri(asset);
+        let vpt = n as f32 / tri_count.max(1) as f32;
+        let mut scale = alloc::vec![1.0f32; cands.len()];
+        let mut built_parts: Vec<Built> = Vec::new();
+        let mut last_tri_host: Vec<usize> = Vec::new();
+        let mut fitted = false;
+        for _attempt in 0..5 {
+            let budget = budgets(mpt, vpt, &scale);
+            let Some(tri_host) = assign_groups(&groups, &group_cost, &budget, tri_count) else {
+                break;
+            };
+            last_tri_host = tri_host.clone();
+            built_parts.clear();
+            let mut overflow = false;
+            for (ci, cand) in cands.iter().enumerate() {
+                let tris: Vec<[u32; 3]> = asset
+                    .indices
+                    .chunks_exact(3)
+                    .zip(&tri_host)
+                    .filter(|(_, &h)| h == ci)
+                    .map(|(t, _)| [t[0], t[1], t[2]])
+                    .collect();
+                if tris.is_empty() {
+                    continue;
+                }
+                let mut remap: alloc::collections::BTreeMap<u32, u32> = alloc::collections::BTreeMap::new();
+                let mut order: Vec<u32> = Vec::new();
+                let mut local_idx: Vec<u32> = Vec::with_capacity(tris.len() * 3);
+                for t in &tris {
+                    let tt = if flip { [t[0], t[2], t[1]] } else { *t };
+                    for v in tt {
+                        let id = *remap.entry(v).or_insert_with(|| {
+                            order.push(v);
+                            (order.len() - 1) as u32
+                        });
+                        local_idx.push(id);
+                    }
+                }
+                let sub = |i: &u32| *i as usize;
+                let p_vs: Vec<[f32; 3]> = order.iter().map(|i| vs[sub(i)]).collect();
+                let p_n: Vec<[f32; 3]> = order.iter().map(|i| nvs[sub(i)]).collect();
+                let p_uv: Vec<[f32; 2]> = order.iter().map(|i| uvs.get(sub(i)).copied().unwrap_or([0.0, 0.0])).collect();
+                let p_col: Vec<[u8; 4]> =
+                    order.iter().map(|i| asset.colors.get(sub(i)).copied().unwrap_or([255, 255, 255, 255])).collect();
+                let p_w: Vec<[f32; 4]> = order.iter().map(|i| wsorted[sub(i)].0).collect();
+                let p_idx: Vec<[u16; 4]> = order
+                    .iter()
+                    .map(|i| wsorted[sub(i)].1.map(|j| cand.map.get(j as usize).copied().unwrap_or(0)))
+                    .collect();
+                let tpl = unsafe { SoaTemplate::from_live(cand.gd.vdecl, cand.gd.vb)? };
+                let Some(vb) = build_native_vb(&tpl, &p_vs, &p_n, &p_uv, &p_col, &p_idx, &p_w) else {
+                    set_install_note(alloc::format!("comp[{}] vertex buffer could not be built ({} vertices)", cand.idx, order.len()));
+                    return None;
+                };
+                let mut packed = asset.clone();
+                packed.positions = p_vs.clone();
+                packed.indices = local_idx;
+                sort_triangles_spatially(&packed.positions, &mut packed.indices);
+                let pack = NativeMeshPack::from_glb(&packed, |_| 0);
+                let Some((md_words, md_hdr)) = build_rage_meshlet_buf(&pack) else {
+                    set_install_note(alloc::format!("comp[{}] meshlets could not be built ({} triangles)", cand.idx, tris.len()));
+                    return None;
+                };
+                let (vb_len, md_len, _) = room[ci];
+                let md_bytes = md_words.len() * 4;
+                crate::dlog!(
+                    "native_mesh: multi part comp[{}] verts={} tris={} vb {}/{} md {}/{}",
+                    cand.idx, order.len(), tris.len(), vb.bytes.len(), vb_len, md_bytes, md_len
+                );
+                if vb.bytes.len() > vb_len || md_bytes > md_len {
+                    let fit = (vb_len as f32 / vb.bytes.len() as f32).min(md_len as f32 / md_bytes as f32);
+                    scale[ci] *= fit * 0.95;
+                    overflow = true;
+                }
+                built_parts.push(Built { ci, order_len: order.len(), tris: tris.len(), vb, md_words, md_hdr });
+            }
+            if !overflow {
+                fitted = true;
+                break;
+            }
+        }
+        if !fitted {
+            set_install_note(alloc::format!(
+                "the model ({} triangles, {} vertices) does not fit the character's outfit buffers",
+                tri_count, n
+            ));
+            return None;
+        }
+        // Worst palette cost of the groups on each part (0 = every joint on its own bone).
+        let split: Vec<String> = built_parts
+            .iter()
+            .map(|b| {
+                let worst = (0..groups.len())
+                    .filter(|&g| groups[g].iter().any(|&t| last_tri_host.get(t) == Some(&b.ci)))
+                    .map(|g| group_cost[g][b.ci])
+                    .fold(0.0f32, f32::max);
+                alloc::format!("comp[{}] {}v/{}t cost<={worst:.1}", cands[b.ci].idx, b.order_len, b.tris)
+            })
+            .collect();
+        crate::log!("native_mesh: split over {} outfit parts: {}", built_parts.len(), split.join(", "));
+
         let mut parts: Vec<HostPatch> = Vec::new();
         let mut hosts_used: Vec<usize> = Vec::new();
         let mut sgs_all: Vec<usize> = Vec::new();
-        for (ci, cand) in cands.iter().enumerate() {
-            let tris: Vec<[u32; 3]> = asset
-                .indices
-                .chunks_exact(3)
-                .zip(&tri_host)
-                .filter(|(_, &h)| h == ci)
-                .map(|(t, _)| [t[0], t[1], t[2]])
-                .collect();
-            if tris.is_empty() {
-                continue;
-            }
-            let mut remap: alloc::collections::BTreeMap<u32, u32> = alloc::collections::BTreeMap::new();
-            let mut order: Vec<u32> = Vec::new();
-            let mut local_idx: Vec<u32> = Vec::with_capacity(tris.len() * 3);
-            for t in &tris {
-                let tt = if flip { [t[0], t[2], t[1]] } else { *t };
-                for v in tt {
-                    let id = *remap.entry(v).or_insert_with(|| {
-                        order.push(v);
-                        (order.len() - 1) as u32
-                    });
-                    local_idx.push(id);
-                }
-            }
-            let sub = |i: &u32| *i as usize;
-            let p_vs: Vec<[f32; 3]> = order.iter().map(|i| vs[sub(i)]).collect();
-            let p_n: Vec<[f32; 3]> = order.iter().map(|i| nvs[sub(i)]).collect();
-            let p_uv: Vec<[f32; 2]> = order.iter().map(|i| uvs.get(sub(i)).copied().unwrap_or([0.0, 0.0])).collect();
-            let p_col: Vec<[u8; 4]> =
-                order.iter().map(|i| asset.colors.get(sub(i)).copied().unwrap_or([255, 255, 255, 255])).collect();
-            let p_w: Vec<[f32; 4]> = order.iter().map(|i| wsorted[sub(i)].0).collect();
-            let p_idx: Vec<[u16; 4]> = order
-                .iter()
-                .map(|i| wsorted[sub(i)].1.map(|j| cand.map.get(j as usize).copied().unwrap_or(0)))
-                .collect();
-            let tpl = unsafe { SoaTemplate::from_live(cand.gd.vdecl, cand.gd.vb)? };
-            {
-                let chans: Vec<(usize, u8, u8)> = (0..52)
-                    .filter(|&c| tpl.attr_mask & (1u64 << c) != 0)
-                    .map(|c| (c, tpl.formats[c] as u8, tpl.strides[c] as u8))
-                    .collect();
-                crate::dlog!("native_mesh: multi part comp[{}] channels (ch,fmt,stride)={chans:?}", cand.idx);
-                let hdr: Vec<f32> = tpl.header_u32.iter().map(|&u| f32::from_bits(u)).collect();
-                crate::dlog!("native_mesh: multi part comp[{}] header u32 {:x?} as f32 {:?}", cand.idx, tpl.header_u32, hdr);
-            }
-            let built = build_native_vb(&tpl, &p_vs, &p_n, &p_uv, &p_col, &p_idx, &p_w)?;
-            let mut packed = asset.clone();
-            packed.positions = p_vs.clone();
-            packed.indices = local_idx;
-            sort_triangles_spatially(&packed.positions, &mut packed.indices);
-            let pack = NativeMeshPack::from_glb(&packed, |_| 0);
-            let (md_words, md_hdr) = build_rage_meshlet_buf(&pack)?;
-            let md_bytes = unsafe { core::slice::from_raw_parts(md_words.as_ptr() as *const u8, md_words.len() * 4) };
-            // Capacities of the host's existing buffers.
-            let n0 = (unsafe { rd::<u32>(cand.vcl + nm::VCL_VERT_COUNT) } >> 10) as usize;
-            let mut vb_len = 128usize;
-            for ch in 0..52usize {
-                if (cand.gd.attr_mask & (1u64 << ch)) != 0 {
-                    let off = unsafe { rd::<u32>(cand.vcl + nm::VCL_OFFSETS + ch * 4) } as usize;
-                    let st = unsafe { rd::<u8>(cand.vcl + nm::VCL_STRIDES + ch) } as usize;
-                    vb_len = vb_len.max(off + st * n0);
-                }
-            }
-            let md_cpu = unsafe { rd::<usize>(cand.gd.meshlet_buf + nm::SGA_BUF_CPU_PTR) };
-            let md_len = unsafe { rd::<u32>(cand.gd.meshlet_buf + nm::SGA_BUF_ELEM_COUNT) } as usize * 4;
-            crate::dlog!(
-                "native_mesh: multi part comp[{}] verts={} tris={} vb {}/{} md {}/{}",
-                cand.idx,
-                order.len(),
-                tris.len(),
-                built.bytes.len(),
-                vb_len,
-                md_bytes.len(),
-                md_len
-            );
-            if built.bytes.len() > vb_len || md_bytes.len() > md_len || !plausible(md_cpu) || !plausible(cand.gd.vb_gpu_addr) {
-                crate::dlog!("native_mesh: multi part comp[{}] does not fit, aborting", cand.idx);
+        for b in &built_parts {
+            let cand = &cands[b.ci];
+            let (vb_len, md_len, md_cpu) = room[b.ci];
+            if !plausible(md_cpu) || !plausible(cand.gd.vb_gpu_addr) {
                 for p in parts.drain(..) {
                     p.restore();
                 }
+                set_install_note(alloc::format!("comp[{}] has no CPU copy of its buffers", cand.idx));
                 return None;
             }
+            let built = &b.vb;
+            let md_bytes = unsafe { core::slice::from_raw_parts(b.md_words.as_ptr() as *const u8, b.md_words.len() * 4) };
+            let md_hdr = b.md_hdr;
             let mut vcl_offsets = [0u32; 52];
             for ch in 0..52 {
                 vcl_offsets[ch] = unsafe { rd::<u32>(cand.vcl + nm::VCL_OFFSETS + ch * 4) };
@@ -3306,7 +3486,6 @@ impl NativePedMeshSwap {
                     sgs_all.push(sg);
                 }
             }
-            let _ = cand.drw;
         }
         if parts.is_empty() {
             return None;
@@ -4181,6 +4360,7 @@ pub fn meshlet_rebuild_test(ped: &Ped<'_>, restore: bool) {
         indices,
         triangle_materials: Vec::new(),
         joint_names: Vec::new(),
+        joint_parents: Vec::new(),
         inverse_bind_matrices: Vec::new(),
         materials: Vec::new(),
         coord_system: glb::CoordSystem::GltfYUp,

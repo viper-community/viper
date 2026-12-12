@@ -1076,6 +1076,7 @@ fn build_chunk(
         indices: local,
         triangle_materials: Vec::new(),
         joint_names: Vec::new(),
+        joint_parents: Vec::new(),
         inverse_bind_matrices: Vec::new(),
         materials: Vec::new(),
         coord_system: CoordSystem::GltfYUp,

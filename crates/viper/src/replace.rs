@@ -22,7 +22,8 @@ use core::cell::RefCell;
 use viper_rt::sys;
 
 use crate::appearance::{Item, ModelOutfit, Outfit};
-use crate::bone_rig::BoneRig;
+use crate::bone_rig::{BoneRig, SegmentPiece};
+use crate::glb::GlbAsset;
 use crate::query::Hits;
 use crate::scene3d::{self, AnimRig, Instance, SceneCamera, MAX_INSTANCES, MAX_SLOTS};
 use crate::{Entity, EntityKind, Error, Game, Model, Ped, Result, ScriptHandle, Vec3};
@@ -558,37 +559,65 @@ impl ModelReplacer {
     /// bone-driven segments ([`BoneRig`]) registered in consecutive `scene3d` slots, and returns
     /// the rig index for [`MeshSpec::with_bone_rig`]. Cached per `(path, scale)`.
     pub fn register_bone_rig_file(&mut self, path: &str, scale: f32) -> Result<u32> {
+        let mut next = self.next_slot;
+        let rig = self.register_bone_rig_file_with(path, scale, &mut |asset: &GlbAsset, piece: &SegmentPiece| {
+            if next >= MAX_SLOTS {
+                return Err(Error::Refused("no free scene3d mesh slots remaining"));
+            }
+            scene3d::register_glb(next, &crate::bone_rig::segment_glb(asset, piece))?;
+            next += 1;
+            Ok(next - 1)
+        })?;
+        self.next_slot = next;
+        if let Some((_, r)) = self.bone_rigs.get_mut(rig as usize) {
+            if r.axes_slot == u32::MAX
+                && self.next_slot < MAX_SLOTS
+                && scene3d::register_glb(self.next_slot, &crate::bone_rig::axes_glb()).is_ok()
+            {
+                r.axes_slot = self.next_slot;
+                self.next_slot += 1;
+            }
+        }
+        Ok(rig)
+    }
+
+    /// Like [`Self::register_bone_rig_file`], with each segment mesh registered by `register`
+    /// (given the parsed file and the segment's piece of it; returns the mesh id it used), e.g.
+    /// into a mod's own renderer. Logs which joints were recognised and which extra bones follow
+    /// which bone.
+    pub fn register_bone_rig_file_with(
+        &mut self,
+        path: &str,
+        scale: f32,
+        register: &mut dyn FnMut(&GlbAsset, &SegmentPiece) -> Result<u32>,
+    ) -> Result<u32> {
         let key = alloc::format!("{}@{:.4}", resolve_glb_path(path), scale);
         if let Some(i) = self.bone_rigs.iter().position(|(k, _)| *k == key) {
             return Ok(i as u32);
         }
         let full = resolve_glb_path(path);
         let bytes = read_glb_logged(&full)?;
-        let (mut rig, glbs) = BoneRig::build(&bytes, scale).map_err(|e| {
+        let asset = GlbAsset::from_bytes_with_coords(&bytes, crate::glb::CoordSystem::GltfYUp).map_err(|e| {
+            crate::log!("bone_rig: '{full}' can't be read: {e}");
+            Error::InvalidArgument("invalid .glb / .vrm mesh")
+        })?;
+        drop(bytes);
+        let (mut rig, pieces) = BoneRig::build_pieces(&asset, scale).map_err(|e| {
             crate::log!("bone_rig: '{full}' can't be rigged: {e:?}");
             Error::Refused("the .glb has no usable skin")
         })?;
-        if self.next_slot as usize + glbs.len() > MAX_SLOTS as usize {
-            return Err(Error::Refused("no free scene3d mesh slots remaining"));
-        }
-        for (seg, glb) in rig.segments.iter_mut().zip(glbs.iter()) {
-            let slot = self.next_slot;
-            scene3d::register_glb(slot, glb)?;
-            self.next_slot += 1;
-            seg.slot = slot;
-        }
-        if (self.next_slot as usize) < MAX_SLOTS as usize
-            && scene3d::register_glb(self.next_slot, &crate::bone_rig::axes_glb()).is_ok()
-        {
-            rig.axes_slot = self.next_slot;
-            self.next_slot += 1;
+        crate::log!("bone_rig: '{full}' rig {}", rig.report);
+        for (seg, piece) in rig.segments.iter_mut().zip(pieces.iter()) {
+            seg.slot = register(&asset, piece)?;
         }
         crate::log!(
-            "bone_rig: '{full}' -> {} segments in slots {}..{} ({})",
+            "bone_rig: '{full}' -> {} segments ({})",
             rig.segments.len(),
-            rig.segments.first().map(|s| s.slot).unwrap_or(0),
-            self.next_slot,
-            rig.segments.iter().map(|s| alloc::format!("{:08x}:{}v", s.bone_id, s.verts)).collect::<Vec<_>>().join(" ")
+            rig.segments
+                .iter()
+                .map(|s| alloc::format!("{}:{}v@{}", crate::glb::body_bone_name(s.bone_id).unwrap_or("?"), s.verts, s.slot))
+                .collect::<Vec<_>>()
+                .join(" ")
         );
         self.bone_rigs.push((key, rig));
         Ok((self.bone_rigs.len() - 1) as u32)

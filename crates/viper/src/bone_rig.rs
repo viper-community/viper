@@ -207,6 +207,8 @@ struct Binding {
 #[derive(Clone, Debug)]
 pub struct BoneRig {
     pub segments: Vec<RigSegment>,
+    /// Which joints were recognised and which extra bones follow which bone (for the log).
+    pub report: String,
     /// `scene3d` slot of the [`axes_glb`] marker (set by the caller), or `u32::MAX`.
     pub axes_slot: u32,
     binding: Binding,
@@ -362,65 +364,27 @@ pub(crate) fn affine_inverse(m: &[f32; 16]) -> [f32; 16] {
 
 /// Maps each `.glb` joint to a game bone. `shoulder` joints become upper arms when the skin has no
 /// separate upper-arm joint (Humanoid14: `L_Shoulder` -> `L_Elbow` -> `L_Wrist`).
-fn map_joints(names: &[String]) -> Vec<Option<u32>> {
-    let mut mapped: Vec<Option<u32>> = names.iter().map(|n| glb::retarget_joint_name(n)).collect();
-    for (side_clav, side_upper) in [
-        (bones::SKEL_L_CLAVICLE, bones::SKEL_L_UPPER_ARM),
-        (bones::SKEL_R_CLAVICLE, bones::SKEL_R_UPPER_ARM),
-    ] {
-        if !mapped.contains(&Some(side_upper)) {
-            let clav: Vec<usize> = (0..mapped.len()).filter(|&i| mapped[i] == Some(side_clav)).collect();
-            // With a real clavicle joint as well, only the `shoulder` one is the upper arm.
-            let shoulder_named: Vec<usize> = clav
-                .iter()
-                .copied()
-                .filter(|&i| names[i].to_ascii_lowercase().contains("shoulder"))
-                .collect();
-            let convert = if clav.len() >= 2 && !shoulder_named.is_empty() { shoulder_named } else { clav };
-            for i in convert {
-                mapped[i] = Some(side_upper);
-            }
-        }
+/// Body bone a rig segment can be driven by: facial bones ride on the head, the root on the
+/// pelvis.
+fn rig_bone(b: u32) -> u32 {
+    if b == bones::SKEL_ROOT {
+        bones::SKEL_PELVIS
+    } else if glb::body_bone_name(b).is_some() {
+        b
+    } else {
+        bones::SKEL_HEAD
     }
-    // Only skeleton body bones drive segments; facial joints ride on the head.
-    for m in mapped.iter_mut() {
-        if let Some(b) = *m {
-            let body = matches!(
-                b,
-                bones::SKEL_ROOT
-                    | bones::SKEL_PELVIS
-                    | bones::SKEL_SPINE0
-                    | bones::SKEL_SPINE1
-                    | bones::SKEL_SPINE2
-                    | bones::SKEL_SPINE3
-                    | bones::SKEL_NECK0
-                    | bones::SKEL_HEAD
-                    | bones::SKEL_L_CLAVICLE
-                    | bones::SKEL_R_CLAVICLE
-                    | bones::SKEL_L_UPPER_ARM
-                    | bones::SKEL_R_UPPER_ARM
-                    | bones::SKEL_L_FOREARM
-                    | bones::SKEL_R_FOREARM
-                    | bones::SKEL_L_HAND
-                    | bones::SKEL_R_HAND
-                    | bones::SKEL_L_THIGH
-                    | bones::SKEL_R_THIGH
-                    | bones::SKEL_L_CALF
-                    | bones::SKEL_R_CALF
-                    | bones::SKEL_L_FOOT
-                    | bones::SKEL_R_FOOT
-                    | bones::SKEL_L_TOE0
-                    | bones::SKEL_R_TOE0
-            );
-            if !body {
-                *m = Some(bones::SKEL_HEAD);
-            }
-            if b == bones::SKEL_ROOT {
-                *m = Some(bones::SKEL_PELVIS);
-            }
-        }
-    }
-    mapped
+}
+
+/// Per joint: the body bone recognised from its own name, and the body bone it follows (extra
+/// bones ride their nearest recognised ancestor, keeping their bind pose relative to it).
+fn map_joints(asset_names: &[String], parents: &[Option<u16>], pivots: &[[f32; 3]]) -> (Vec<Option<u32>>, Vec<Option<u32>>, String) {
+    let jm = glb::JointMap::build(asset_names, parents, pivots);
+    (
+        jm.own.iter().map(|b| b.map(rig_bone)).collect(),
+        jm.follow.iter().map(|b| b.map(rig_bone)).collect(),
+        jm.report(asset_names),
+    )
 }
 
 struct SegBuild {
@@ -429,6 +393,23 @@ struct SegBuild {
     verts: Vec<u32>,
     remap: Vec<u32>,
     tris: Vec<u16>,
+    /// Source triangle of each triangle in `tris`.
+    src: Vec<u32>,
+}
+
+/// The mesh of one rig segment, for renderers that build their own meshes: the source vertices
+/// and triangles it takes from the asset, with positions relative to the segment's pivot (glTF
+/// axes, scaled), in the same order as [`BoneRig::segments`].
+#[derive(Clone, Debug, Default)]
+pub struct SegmentPiece {
+    /// Source vertex index of each vertex.
+    pub verts: Vec<u32>,
+    /// Vertex positions relative to the pivot (glTF axes, scaled).
+    pub positions: Vec<[f32; 3]>,
+    /// Triangles (indices into `verts`).
+    pub indices: Vec<u32>,
+    /// Source triangle index of each triangle (for its material).
+    pub src_tris: Vec<u32>,
 }
 
 impl BoneRig {
@@ -443,6 +424,14 @@ impl BoneRig {
 
     /// Like [`BoneRig::build`], from a parsed asset (must use [`CoordSystem::GltfYUp`]).
     pub fn build_from_asset(asset: &GlbAsset, scale: f32) -> Result<(Self, Vec<Vec<u8>>), RigError> {
+        let (rig, pieces) = Self::build_pieces(asset, scale)?;
+        let glbs = pieces.iter().map(|p| segment_glb(asset, p)).collect();
+        Ok((rig, glbs))
+    }
+
+    /// Like [`BoneRig::build_from_asset`], returning each segment's mesh as a [`SegmentPiece`]
+    /// (for a renderer that keeps the asset's UVs, materials and textures).
+    pub fn build_pieces(asset: &GlbAsset, scale: f32) -> Result<(Self, Vec<SegmentPiece>), RigError> {
         let scale = if scale.is_finite() && scale > 0.01 { scale } else { 1.0 };
         let nj = asset.joint_names.len();
         if nj == 0
@@ -453,8 +442,6 @@ impl BoneRig {
         {
             return Err(RigError::NoSkin);
         }
-        let mapped = map_joints(&asset.joint_names);
-
         // Joint pivots in rest model space.
         let pivots: Vec<[f32; 3]> = asset
             .inverse_bind_matrices
@@ -467,32 +454,18 @@ impl BoneRig {
             })
             .collect();
 
-        // Unmapped joints ride on the nearest mapped joint.
-        let mapped_idx: Vec<usize> = (0..nj).filter(|&j| mapped[j].is_some()).collect();
-        if mapped_idx.is_empty() {
+        let (mapped, follow, report) = map_joints(&asset.joint_names, &asset.joint_parents, &pivots);
+        if mapped.iter().all(Option::is_none) {
             return Err(RigError::NoMappedJoints);
         }
-        let joint_bone: Vec<u32> = (0..nj)
-            .map(|j| {
-                mapped[j].unwrap_or_else(|| {
-                    let best = mapped_idx
-                        .iter()
-                        .copied()
-                        .min_by(|&a, &b| {
-                            let da = len(sub(pivots[a], pivots[j]));
-                            let db = len(sub(pivots[b], pivots[j]));
-                            da.partial_cmp(&db).unwrap_or(core::cmp::Ordering::Equal)
-                        })
-                        .unwrap_or(mapped_idx[0]);
-                    mapped[best].unwrap_or(bones::SKEL_PELVIS)
-                })
-            })
-            .collect();
+        let joint_bone: Vec<u32> = follow.iter().map(|b| b.unwrap_or(bones::SKEL_PELVIS)).collect();
 
         // Segment per distinct bone; the pivot is that of the first joint mapped to it.
         let mut segs: Vec<SegBuild> = Vec::new();
         let mut joint_seg = vec![0usize; nj];
-        for j in 0..nj {
+        let recognised_first: Vec<usize> =
+            (0..nj).filter(|&j| mapped[j].is_some()).chain((0..nj).filter(|&j| mapped[j].is_none())).collect();
+        for j in recognised_first {
             let b = joint_bone[j];
             let si = match segs.iter().position(|s| s.bone == b) {
                 Some(i) => i,
@@ -507,6 +480,7 @@ impl BoneRig {
                             verts: Vec::new(),
                             remap: Vec::new(),
                             tris: Vec::new(),
+                            src: Vec::new(),
                         });
                         segs.len() - 1
                     }
@@ -534,7 +508,7 @@ impl BoneRig {
             .collect();
 
         // Each triangle goes to the segment most of its vertices belong to (else the first's).
-        for tri in asset.indices.chunks_exact(3) {
+        for (ti, tri) in asset.indices.chunks_exact(3).enumerate() {
             let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
             if a >= vert_seg.len() || b >= vert_seg.len() || c >= vert_seg.len() {
                 continue;
@@ -555,18 +529,13 @@ impl BoneRig {
                 }
                 seg.tris.push(local as u16);
             }
+            seg.src.push(ti as u32);
         }
 
         // Child joints and rest bone directions.
         let seg_bones: Vec<u32> = segs.iter().map(|s| s.bone).collect();
         let mut segments = Vec::new();
-        let mut glbs = Vec::new();
-        let base_color = asset.materials.first().map(|m| m.base_color_factor).unwrap_or([1.0; 4]);
-        let (metal, rough) = asset
-            .materials
-            .first()
-            .map(|m| (m.metallic_factor, m.roughness_factor))
-            .unwrap_or((0.0, 0.6));
+        let mut pieces = Vec::new();
         for s in &segs {
             if s.tris.is_empty() {
                 continue;
@@ -577,7 +546,19 @@ impl BoneRig {
                 let d = sub(cs.pivot, s.pivot);
                 (len(d) > 1e-4).then_some(d)
             });
-            let glb_bytes = write_segment_glb(asset, s, scale, base_color, metal, rough);
+            let piece = SegmentPiece {
+                verts: s.verts.clone(),
+                positions: s
+                    .verts
+                    .iter()
+                    .map(|&vi| {
+                        let m = gltf_to_model(asset.positions[vi as usize]);
+                        model_to_gltf([m[0] * scale - s.pivot[0], m[1] * scale - s.pivot[1], m[2] * scale - s.pivot[2]])
+                    })
+                    .collect(),
+                indices: s.tris.iter().map(|&t| t as u32).collect(),
+                src_tris: s.src.clone(),
+            };
             segments.push(RigSegment {
                 bone_id: s.bone,
                 pivot: s.pivot,
@@ -586,12 +567,12 @@ impl BoneRig {
                 slot: u32::MAX,
                 verts: s.verts.len(),
             });
-            glbs.push(glb_bytes);
+            pieces.push(piece);
         }
         if segments.is_empty() {
             return Err(RigError::NoMappedJoints);
         }
-        Ok((Self { segments, axes_slot: u32::MAX, binding: Binding::default(), logged_bind: false, check_countdown: 30 }, glbs))
+        Ok((Self { segments, report, axes_slot: u32::MAX, binding: Binding::default(), logged_bind: false, check_countdown: 30 }, pieces))
     }
 
     /// Binds the rig to `skel` (a live `crSkeleton*`), computing per-segment rest corrections.
@@ -921,24 +902,20 @@ impl BoneRig {
 
 /// Writes one segment as a minimal `.glb` (positions around the segment pivot, in the `scene3d`
 /// glTF axis convention).
-fn write_segment_glb(
-    asset: &GlbAsset,
-    s: &SegBuild,
-    scale: f32,
-    base_color: [f32; 4],
-    metal: f32,
-    rough: f32,
-) -> Vec<u8> {
-    let n = s.verts.len();
+/// A minimal `.glb` of one rig segment (positions, normals, vertex colours and the first
+/// material's factors), for `scene3d`.
+pub fn segment_glb(asset: &GlbAsset, p: &SegmentPiece) -> Vec<u8> {
+    let base_color = asset.materials.first().map(|m| m.base_color_factor).unwrap_or([1.0; 4]);
+    let (metal, rough) = asset.materials.first().map(|m| (m.metallic_factor, m.roughness_factor)).unwrap_or((0.0, 0.6));
+    let n = p.verts.len();
     let mut pos = Vec::with_capacity(n * 12);
     let mut nrm = Vec::with_capacity(n * 12);
     let mut col = Vec::with_capacity(n * 16);
     let mut mn = [f32::MAX; 3];
     let mut mx = [f32::MIN; 3];
-    for &vi in &s.verts {
+    for (k_v, &vi) in p.verts.iter().enumerate() {
         let vi = vi as usize;
-        let m = gltf_to_model(asset.positions[vi]);
-        let local = model_to_gltf([m[0] * scale - s.pivot[0], m[1] * scale - s.pivot[1], m[2] * scale - s.pivot[2]]);
+        let local = p.positions[k_v];
         for k in 0..3 {
             mn[k] = mn[k].min(local[k]);
             mx[k] = mx[k].max(local[k]);
@@ -953,7 +930,8 @@ fn write_segment_glb(
             col.extend_from_slice(&(c[k] as f32 / 255.0).to_le_bytes());
         }
     }
-    write_glb(&pos, &nrm, &col, &s.tris, n, mn, mx, base_color, metal, rough)
+    let tris: Vec<u16> = p.indices.iter().map(|&t| t as u16).collect();
+    write_glb(&pos, &nrm, &col, &tris, n, mn, mx, base_color, metal, rough)
 }
 
 /// Writes a minimal single-primitive `.glb` from packed little-endian f32 attributes.
@@ -1109,7 +1087,7 @@ mod tests {
     #[test]
     fn clavicle_and_shoulder_both_present() {
         let names: Vec<String> = ["L_Clavicle", "L_Shoulder", "L_Elbow", "R_Shoulder"].iter().map(|s| String::from(*s)).collect();
-        let m = map_joints(&names);
+        let (m, _, _) = map_joints(&names, &[], &[]);
         assert_eq!(m[0], Some(bones::SKEL_L_CLAVICLE));
         assert_eq!(m[1], Some(bones::SKEL_L_UPPER_ARM));
         assert_eq!(m[2], Some(bones::SKEL_L_FOREARM));
