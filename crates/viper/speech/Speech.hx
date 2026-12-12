@@ -3,15 +3,17 @@
 // what is on screen changes, and `root.speech_hide()`.
 //
 // Kept to what the menu movie already does safely on D3D12: text fields with embedded fonts whose
-// size never changes, and filled axis-aligned rectangles drawn once. Per frame only x, y, scale,
-// alpha, visible, text and text colour change. No graphics.clear(), no text measuring, no
-// autoSize: VIper lays the text out and sends the box size. Methods stay small: the game's
+// size never changes, and filled shapes drawn once. Per frame only x, y, scale, alpha, visible,
+// text and text colour change. No graphics.clear(), no text measuring, no autoSize: VIper lays
+// the text out and sends the box size. The box is one rounded rectangle drawn once at a fixed size
+// and stretched with a 9-slice grid (scale9Grid), so its corners keep their radius at any size. Methods stay small: the game's
 // ActionScript verifier refused (error 1014) one method that parsed and placed a whole frame.
 //
 // Build: ./build.sh (needs Haxe 4); the output speech.gfx is committed.
 
 import flash.display.Shape;
 import flash.display.Sprite;
+import flash.geom.Rectangle;
 import flash.text.Font;
 import flash.text.TextField;
 import flash.text.TextFormat;
@@ -33,11 +35,14 @@ class SpeechLine {
 	static inline var TAIL = 12.0;
 	static inline var BG = 0x000000;
 	static inline var BG_ALPHA = 0.68;
+	// The box's corner radius, and the size it is drawn at (then stretched by its 9-slice grid).
+	static inline var RADIUS = 10.0;
+	static inline var UNIT = 100.0;
 	static inline var TEXT = 0xF2F2F2;
 
 	public var root:Sprite;
 
-	var bg:Shape;
+	var bg:Sprite;
 	var tail:Shape;
 	var nameField:TextField;
 	var textField:TextField;
@@ -53,26 +58,24 @@ class SpeechLine {
 	public function new(regular:String, bold:String) {
 		root = new Sprite();
 		root.visible = false;
-		bg = new Shape();
+		bg = new Sprite();
 		bg.graphics.beginFill(BG, BG_ALPHA);
-		bg.graphics.drawRect(0, 0, 1, 1);
+		bg.graphics.drawRoundRect(0, 0, UNIT, UNIT, RADIUS * 2, RADIUS * 2);
 		bg.graphics.endFill();
+		bg.scale9Grid = new Rectangle(RADIUS, RADIUS, UNIT - 2 * RADIUS, UNIT - 2 * RADIUS);
 		root.addChild(bg);
-		// The bubble's tail: three steps narrowing to the tip at (0, 0).
+		// The bubble's tail: a triangle from under the box to the tip at (0, 0).
 		tail = new Shape();
-		rect(tail, -9, -TAIL, 18, 4);
-		rect(tail, -6, -TAIL + 4, 12, 4);
-		rect(tail, -3, -TAIL + 8, 6, 4);
+		tail.graphics.beginFill(BG, BG_ALPHA);
+		tail.graphics.moveTo(-9, -TAIL);
+		tail.graphics.lineTo(9, -TAIL);
+		tail.graphics.lineTo(0, 0);
+		tail.graphics.lineTo(-9, -TAIL);
+		tail.graphics.endFill();
 		root.addChild(tail);
 		nameField = field(bold, 17);
 		textField = field(regular, 20);
 		textField.multiline = true;
-	}
-
-	static function rect(s:Shape, x:Float, y:Float, w:Float, h:Float) {
-		s.graphics.beginFill(BG, BG_ALPHA);
-		s.graphics.drawRect(x, y, w, h);
-		s.graphics.endFill();
 	}
 
 	function field(font:String, size:Int):TextField {
@@ -139,8 +142,9 @@ class SpeechLine {
 		var top = (k == "b" ? -TAIL : 0.0) - bh;
 		bg.x = -bw / 2;
 		bg.y = top;
-		bg.scaleX = bw;
-		bg.scaleY = bh;
+		// The 9-slice grid needs room for both corners: never smaller than 2 radii.
+		bg.scaleX = (bw < 2 * RADIUS ? 2 * RADIUS : bw) / UNIT;
+		bg.scaleY = (bh < 2 * RADIUS ? 2 * RADIUS : bh) / UNIT;
 		tail.visible = k == "b";
 		nameField.x = -bw / 2 + PAD;
 		nameField.y = top + PAD;
