@@ -4215,3 +4215,17 @@ button {
 :root:lang(he) body { font-family: "Segoe UI", "Arial Hebrew", "Noto Sans Hebrew", system-ui, sans-serif; }
 
 [dir="rtl"] .dir-arrow { display: inline-block; transform: scaleX(-1); }
+
+/* The drawer scrolls on its own when the window is shorter than its contents (the community card,
+   the game picker, every page and the runtime footer don't fit at small heights; .app hides
+   overflow, so without this the bottom of the drawer was cut off). */
+.drawer {
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
+}
+.drawer > * {
+  flex-shrink: 0;
+}
