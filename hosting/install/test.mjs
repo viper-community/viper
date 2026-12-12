@@ -65,6 +65,15 @@ test("new visitor gets a cohort by ZIP_SHARE; returning visitor keeps it", async
   assert.equal(r.headers.get("Location"), ZIP);
 });
 
+test("ZIP_SHARE=1 serves the zip on every route, whatever the cookie", async () => {
+  const { f } = setup({ zipUrl: ZIP, share: "1" });
+  for (const [p, cookie] of [["/download", ""], ["/download", "viper_dl=exe"], ["/download/exe", ""], ["/download/exe", "viper_dl=exe"]]) {
+    const r = await get(f, p, cookie ? { Cookie: cookie } : {});
+    assert.equal(r.status, 302, `${p} ${cookie}`);
+    assert.equal(r.headers.get("Location"), ZIP, `${p} ${cookie}`);
+  }
+});
+
 test("ZIP_SHARE default 0.5, clamped, 0 and 1", () => {
   assert.equal(setup().f.zipShare, 0.5);
   assert.equal(setup({ share: "0" }).f.zipShare, 0);

@@ -6,7 +6,8 @@
 //                           (the GitHub release asset); exe -> the stable viper.exe. While
 //                           install/zip_url is empty the zip cohort gets the exe.
 //   GET  /download/zip      explicit zip (the exe while install/zip_url is empty)
-//   GET  /download/exe      explicit exe (the fallback link under the site's download buttons)
+//   GET  /download/exe      explicit exe (the fallback link under the site's download buttons);
+//                           with ZIP_SHARE=1 every route serves the zip
 //        Every GET is recorded: time, cohort, what was served, explicit, referrer host, ?src=,
 //        the zip's version, whether it looked like a bot. No IP, no user agent.
 //   POST /api/install/event {"v":1,"install_id":"<32 hex>","source":"zip-v1","stage":"bat_open",
@@ -443,7 +444,9 @@ export function createInstallFunnel(cfg, deps) {
     let cohort = have === "zip" || have === "exe" ? have : "";
     const newVisitor = !cohort && !explicit;
     if (newVisitor) cohort = random() < zipShare ? "zip" : "exe";
-    const want = explicit ? kind : cohort;
+    // ZIP_SHARE=1: everyone gets the zip, also returning exe-cohort visitors and /download/exe
+    // (the exe still downloads when no zip is published).
+    const want = zipShare >= 1 ? "zip" : explicit ? kind : cohort;
     const zip = want === "zip" ? await zipUrl() : "";
     const served = zip ? "zip" : "exe";
     let res;
