@@ -187,6 +187,19 @@ downgrade. No listed version is ever offered as an update. Every other update st
 manifest (`scripts/publish.sh` does this), and `add-test`, `renew` and `sign` keep it. Check that
 the list is still there (`bad = [...]` near the top) before uploading a manifest built another way.
 
+## The GitLab mirror
+
+Launchers fall back to `https://gitlab.com/viper-mods-group/viper/-/releases/permalink/latest/downloads/<file>`
+(update-v1.toml, store-v1.toml and their .sig) when viper-mods.com and GitHub can't be reached. That
+path resolves only for release links with a direct asset path; a file in the generic package registry
+alone 404s there (0.2.26 shipped like that at first). `scripts/publish.sh` mirrors every file it puts
+on GitHub to the GitLab release of the same tag (`gitlab_mirror`: package `viper/<version>`, link with
+`direct_asset_path=/<name>`), with the token from `GITLAB_TOKEN`. After a release by hand, check:
+
+```sh
+curl -sL -o /dev/null -w '%{http_code}\n' https://gitlab.com/viper-mods-group/viper/-/releases/permalink/latest/downloads/store-v1.toml
+```
+
 ## The install zip
 
 Browsers hold back a bare `viper.exe` (SmartScreen, Defender's cloud reputation), so newcomers get

@@ -19,6 +19,12 @@
 # when it is newer than theirs (asking first), so the document on the latest release alone decides
 # what they update to. --ota and `ota` need the release key in VIPER_SIGNING_KEY (docs/releasing.md).
 # GH names the gh command (default: gh), VIPER_REPO the repository (default: viper-community/viper).
+#
+# Every file put on GitHub is also mirrored to the GitLab release of the same tag (generic package
+# viper/<version>, linked as a release asset with a direct path), so launchers that fall back to
+# https://gitlab.com/<project>/-/releases/permalink/latest/downloads/<file> find it. The token comes
+# from GITLAB_TOKEN (or the macOS Keychain item viper-gitlab-token); GITLAB_PROJECT names the
+# project (default: viper-mods-group/viper). Without a token the GitLab mirror fails the run.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -125,6 +131,51 @@ carry() {
 
 offered() { sed -n 's/^version = "\(.*\)"/\1/p' "$work/docs/update-v1.toml"; }
 
+# Mirrors files ($2...) to the GitLab release $1: each goes to the generic package viper/<version>
+# and is linked on the release with direct_asset_path /<name>, which is what makes
+# /-/releases/permalink/latest/downloads/<name> resolve (a package file alone is not a release
+# asset; 0.2.26's store-v1.toml 404'd that way). Creates the release when it is missing and
+# repoints links that already exist.
+gitlab_mirror() {
+  local gtag=$1; shift
+  local proj=${GITLAB_PROJECT:-viper-mods-group/viper}
+  local api="https://gitlab.com/api/v4/projects/${proj//\//%2F}"
+  local gver=${gtag#v} f name url id code token=${GITLAB_TOKEN:-}
+  if [ $dry = 1 ]; then
+    for f in "$@"; do echo "would mirror $(basename "$f") to GitLab release $gtag ($proj)"; done
+    return
+  fi
+  if [ -z "$token" ] && command -v security >/dev/null 2>&1; then
+    token=$(security find-generic-password -s viper-gitlab-token -w 2>/dev/null || true)
+  fi
+  [ -n "$token" ] || die "set GITLAB_TOKEN to mirror the release to GitLab"
+  local auth=(-H "PRIVATE-TOKEN: $token")
+  code=$(curl -s -o /dev/null -w '%{http_code}' "${auth[@]}" "$api/releases/$gtag")
+  if [ "$code" = 404 ]; then
+    curl -fsS -o /dev/null "${auth[@]}" --data-urlencode "tag_name=$gtag" --data-urlencode "name=VIper $gtag" \
+      --data-urlencode "description=Download VIper from https://viper-mods.com/download or the files below." \
+      "$api/releases" || die "GitLab: could not create release $gtag"
+  fi
+  curl -fsS "${auth[@]}" "$api/releases/$gtag/assets/links?per_page=100" > "$work/gl-links.json" ||
+    die "GitLab: could not list the links of $gtag"
+  for f in "$@"; do
+    name=$(basename "$f")
+    url="$api/packages/generic/viper/$gver/$name"
+    curl -fsS -o /dev/null "${auth[@]}" --upload-file "$f" "$url" || die "GitLab: upload of $name failed"
+    id=$(python3 -c 'import json,sys; print(next((str(l["id"]) for l in json.load(open(sys.argv[1])) if l["name"] == sys.argv[2]), ""))' \
+      "$work/gl-links.json" "$name")
+    if [ -n "$id" ]; then
+      curl -fsS -o /dev/null -X PUT "${auth[@]}" --data-urlencode "name=$name" --data-urlencode "url=$url" \
+        --data-urlencode "direct_asset_path=/$name" "$api/releases/$gtag/assets/links/$id" || die "GitLab: link $name failed"
+    else
+      curl -fsS -o /dev/null "${auth[@]}" --data-urlencode "name=$name" --data-urlencode "url=$url" \
+        --data-urlencode "direct_asset_path=/$name" --data-urlencode "link_type=other" \
+        "$api/releases/$gtag/assets/links" || die "GitLab: link $name failed"
+    fi
+    echo "GitLab $gtag: $name"
+  done
+}
+
 case $cmd in
   release)
     [ -f "$zip" ] || die "no file $zip"
@@ -150,6 +201,7 @@ case $cmd in
     for f in "${MANIFEST[@]}" "${STORE[@]}"; do assets+=("$work/docs/$f"); done
     gh_do release create "$tag" -R "$REPO" --verify-tag --latest --title "VIper $tag" \
       --notes "## Download here 👇" "${assets[@]}"
+    gitlab_mirror "$tag" "${assets[@]}"
     if [ $ota = 1 ]; then
       echo "published $tag; installed copies are offered $version"
     else
@@ -173,6 +225,8 @@ case $cmd in
     if [ "$latest" != "$tag" ]; then
       gh_do release upload "$tag" -R "$REPO" --clobber "${docs[@]}"
     fi
+    gitlab_mirror "$latest" "${docs[@]}"
+    if [ "$latest" != "$tag" ]; then gitlab_mirror "$tag" "${docs[@]}"; fi
     echo "installed copies are now offered $version instead of $was (from $tag; the latest release is $latest)"
     ;;
   *) usage ;;
