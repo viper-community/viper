@@ -5,6 +5,7 @@ rem fetches the launcher again (same release and SHA-256 check as install.bat) w
 rem scripts/package-zip.sh fills in the version, tag and hash below.
 set "ZIPVER=@VERSION@"
 set "EXE_URL=https://github.com/viper-community/viper/releases/download/@TAG@/viper.exe"
+set "MIRROR_URL=https://viper-mods.com/releases/@TAG@/viper.exe"
 set "EXE_SHA256=@SHA256@"
 set "EVENT_URL=https://viper-mods.com/api/install/event"
 set "FALLBACK=https://viper-mods.com/download/exe"
@@ -34,8 +35,14 @@ if not exist "%VDIR%\" mkdir "%VDIR%" >nul 2>&1
 pushd "%VDIR%" || (set "CODE=folder" & goto fail)
 if exist "viper.exe.part" del /f /q "viper.exe.part" >nul 2>&1
 echo Downloading viper.exe ...
-curl.exe -fL -# --retry 2 --connect-timeout 20 --max-time 900 -o "viper.exe.part" "%EXE_URL%"
+curl.exe -fL -# --retry 1 --retry-delay 2 --connect-timeout 15 --speed-limit 10000 --speed-time 30 --max-time 1200 -o "viper.exe.part" "%EXE_URL%"
+if not errorlevel 1 goto verify
+rem GitHub failed or stalled: the same file from viper-mods.com (checked against the same hash).
+set "STEP=download_mirror"
+if exist "viper.exe.part" del /f /q "viper.exe.part" >nul 2>&1
+curl.exe -fL -# --retry 1 --retry-delay 2 --connect-timeout 15 --speed-limit 10000 --speed-time 30 --max-time 1200 -o "viper.exe.part" "%MIRROR_URL%"
 if errorlevel 1 (set "CODE=%ERRORLEVEL%" & goto fail_pop)
+:verify
 set "STEP=verify"
 set "GOT="
 for /f "usebackq delims=" %%h in (`powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "(Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $env:VDIR 'viper.exe.part')).Hash.ToLower()" 2^>nul`) do set "GOT=%%h"

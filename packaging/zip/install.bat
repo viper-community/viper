@@ -6,6 +6,9 @@ rem menu and starts it. No admin rights. Needs Windows 10 1803 or later (curl.ex
 rem scripts/package-zip.sh fills in the version, tag and hash below.
 set "ZIPVER=@VERSION@"
 set "EXE_URL=https://github.com/viper-community/viper/releases/download/@TAG@/viper.exe"
+set "MIRROR_URL=https://viper-mods.com/releases/@TAG@/viper.exe"
+rem Revision of these scripts, sent with bat_open.
+set "ZIPREV=2"
 set "EXE_SHA256=@SHA256@"
 set "EVENT_URL=https://viper-mods.com/api/install/event"
 set "FALLBACK=https://viper-mods.com/download/exe"
@@ -27,7 +30,7 @@ if not defined IID call :fallback_id
 
 where curl.exe >nul 2>&1
 if errorlevel 1 (set "STEP=curl" & set "CODE=9009" & goto fail)
-call :event bat_open ""
+call :event bat_open "r%ZIPREV%"
 
 rem An existing launcher is kept: it updates itself, so it may be newer than this zip.
 set "STEP=download"
@@ -37,40 +40,34 @@ if exist "viper.exe" (
   echo VIper is already installed; keeping it, it updates itself.
   goto shortcuts
 )
-if exist "viper.exe.part" del /f /q "viper.exe.part" >nul 2>&1
 echo Downloading viper.exe ...
-curl.exe -fL -# --retry 2 --connect-timeout 20 --max-time 900 -o "viper.exe.part" "%EXE_URL%"
-if errorlevel 1 (set "CODE=%ERRORLEVEL%" & goto fail_pop)
+call :fetch "%EXE_URL%"
+if not errorlevel 1 goto place
+rem GitHub failed, stalled or sent something else: the same file from viper-mods.com.
+set "STEP=download_mirror"
+call :event bat_step "download_mirror:%CODE%"
+echo The download from GitHub failed (%CODE%); trying viper-mods.com ...
+call :fetch "%MIRROR_URL%"
+if errorlevel 1 goto fail_pop
 
-set "STEP=verify"
-call :event bat_step verify
-set "GOT="
-for /f "usebackq delims=" %%h in (`powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "(Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $env:VDIR 'viper.exe.part')).Hash.ToLower()" 2^>nul`) do set "GOT=%%h"
-if not defined GOT for /f "skip=1 delims=" %%h in ('certutil -hashfile "viper.exe.part" SHA256 2^>nul') do if not defined GOT set "GOT=%%h"
-if defined GOT set "GOT=%GOT: =%"
-if /i not "%GOT%"=="%EXE_SHA256%" (
-  del /f /q "viper.exe.part" >nul 2>&1
-  set "CODE=hash"
-  goto fail_pop
-)
-
+:place
 set "STEP=place"
 move /y "viper.exe.part" "viper.exe" >nul
 if errorlevel 1 (set "CODE=%ERRORLEVEL%" & goto fail_pop)
 
 :shortcuts
 popd
-set "STEP=shortcuts"
-call :event bat_step shortcuts
-powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { $s=New-Object -ComObject WScript.Shell; $exe=Join-Path $env:VDIR 'viper.exe'; foreach ($d in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) { if ($d) { $k=$s.CreateShortcut((Join-Path $d 'VIper.lnk')); $k.TargetPath=$exe; $k.WorkingDirectory=$env:VDIR; $k.IconLocation=$exe+',0'; $k.Description='VIper'; $k.Save() } }; exit 0 } catch { exit 1 }" >nul 2>&1
-rem Shortcuts are a convenience: without them the launcher still starts.
-if errorlevel 1 call :event bat_step shortcuts_failed
-
 set "STEP=start"
 call :event bat_step start
 if not exist "%VDIR%\viper.exe" (set "CODE=missing" & goto fail)
 start "" /d "%VDIR%" "%VDIR%\viper.exe"
 if errorlevel 1 (set "CODE=%ERRORLEVEL%" & goto fail)
+
+rem Shortcuts after the start (PowerShell takes several seconds); without them VIper still runs.
+set "STEP=shortcuts"
+call :event bat_step shortcuts
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { $s=New-Object -ComObject WScript.Shell; $exe=Join-Path $env:VDIR 'viper.exe'; foreach ($d in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) { if ($d) { $k=$s.CreateShortcut((Join-Path $d 'VIper.lnk')); $k.TargetPath=$exe; $k.WorkingDirectory=$env:VDIR; $k.IconLocation=$exe+',0'; $k.Description='VIper'; $k.Save() } }; exit 0 } catch { exit 1 }" >nul 2>&1
+if errorlevel 1 call :event bat_step shortcuts_failed
 call :event bat_done ""
 echo VIper is installed and starting. Next time, open it from the "VIper" shortcut.
 endlocal
@@ -87,6 +84,24 @@ rem Keep the window up long enough to read the link (no key needed; any key clos
 timeout /t 60 >nul 2>&1
 endlocal
 exit /b 1
+
+rem :fetch <url>: downloads viper.exe.part and checks its SHA-256. A transfer slower than 10 KB/s for
+rem 30 s counts as failed (instead of sitting there until the window is closed). Sets CODE on failure.
+:fetch
+if exist "viper.exe.part" del /f /q "viper.exe.part" >nul 2>&1
+curl.exe -fL -# --retry 1 --retry-delay 2 --connect-timeout 15 --speed-limit 10000 --speed-time 30 --max-time 1200 -o "viper.exe.part" "%~1"
+if errorlevel 1 (set "CODE=%ERRORLEVEL%" & exit /b 1)
+call :event bat_step verify
+set "GOT="
+for /f "usebackq delims=" %%h in (`powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "(Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $env:VDIR 'viper.exe.part')).Hash.ToLower()" 2^>nul`) do set "GOT=%%h"
+if not defined GOT for /f "skip=1 delims=" %%h in ('certutil -hashfile "viper.exe.part" SHA256 2^>nul') do if not defined GOT set "GOT=%%h"
+if defined GOT set "GOT=%GOT: =%"
+if /i not "%GOT%"=="%EXE_SHA256%" (
+  del /f /q "viper.exe.part" >nul 2>&1
+  set "CODE=hash"
+  exit /b 1
+)
+exit /b 0
 
 rem :event <stage> <detail>: one install-funnel event, sent in the background (never waits).
 :event
