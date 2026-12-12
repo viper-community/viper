@@ -2720,6 +2720,57 @@ mod tests {
         glb
     }
 
+    /// A VRChat-sized avatar: one triangle after a 40 MB embedded base-colour image, so the file is
+    /// well over the old 32 MiB read limit and its geometry sits past it.
+    #[test]
+    fn parse_glb_over_32_mib_with_big_embedded_texture() {
+        const IMAGE: usize = 40 * 1024 * 1024;
+        let mut bin = alloc::vec![0u8; IMAGE];
+        bin[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        bin[IMAGE - 1] = 0xAB;
+        let pos_off = bin.len();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let idx_off = bin.len();
+        for i in [0u16, 1, 2, 0] {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        let json = format!(
+            concat!(
+                "{{\"asset\":{{\"version\":\"2.0\"}},\"scene\":0,\"scenes\":[{{\"nodes\":[0]}}],",
+                "\"nodes\":[{{\"mesh\":0}}],",
+                "\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0}},\"indices\":1,\"material\":0}}]}}],",
+                "\"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":0}}}}}}],",
+                "\"textures\":[{{\"source\":0}}],\"images\":[{{\"bufferView\":2,\"mimeType\":\"image/png\"}}],",
+                "\"buffers\":[{{\"byteLength\":{}}}],",
+                "\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":36}},",
+                "{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":6}},",
+                "{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":{}}}],",
+                "\"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}},",
+                "{{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}}]}}"
+            ),
+            bin.len(),
+            pos_off,
+            idx_off,
+            IMAGE,
+        );
+        let glb = pack_glb_chunks(&json, &bin);
+        assert!(glb.len() > 32 * 1024 * 1024 && glb.len() <= crate::replace::MAX_GLB_BYTES);
+
+        let asset = GlbAsset::from_bytes_with_coords(&glb, CoordSystem::GltfYUp).expect("big GLB parses");
+        assert_eq!(asset.positions.len(), 3);
+        assert_eq!(asset.indices, [0, 1, 2]);
+        let img = asset.materials[0].base_color_image.as_ref().expect("embedded image");
+        assert_eq!(img.mime_type, "image/png");
+        assert_eq!(img.bytes.len(), IMAGE);
+        assert_eq!(img.bytes[IMAGE - 1], 0xAB);
+
+        // What the old 32 MiB read did to it: a cut-off copy, refused as truncated.
+        let cut = &glb[..32 * 1024 * 1024];
+        assert_eq!(GlbAsset::from_bytes_with_coords(cut, CoordSystem::GltfYUp).unwrap_err(), GlbError::TooShort);
+    }
+
     #[test]
     fn parse_interleaved_byte_stride_vertex_buffer() {
         // Pack POSITION (12B) + NORMAL (12B) + TEXCOORD_0 (8B) interleaved with byteStride = 32

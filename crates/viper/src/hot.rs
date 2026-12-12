@@ -353,10 +353,11 @@ impl Host {
         }
         let file = &self.mods[i].file;
         let sidecar = alloc::format!("{}.toml", stem(file));
-        let config = sys::read_file(&self.path(&sidecar), CONFIG_SIZE + 1).unwrap_or_default();
-        if config.len() > CONFIG_SIZE {
-            return Err(alloc::format!("{sidecar} is over {CONFIG_SIZE} bytes"));
-        }
+        let config = match sys::read_file_checked(&self.path(&sidecar), CONFIG_SIZE) {
+            Ok(c) => c,
+            Err(sys::ReadError::NotFound) => Vec::new(),
+            Err(e) => return Err(alloc::format!("{sidecar} {e}")),
+        };
         let slot = h::slot_for(link::slot().1, self.mods[i].ordinal as u16);
         // SAFETY: our own link block, installed on the first hook call.
         let values = unsafe { LinkValues::from_host(link::raw(), slot, resume_here as EntryFn as usize as u64, &config) }

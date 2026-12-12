@@ -27,8 +27,29 @@ use crate::query::Hits;
 use crate::scene3d::{self, AnimRig, Instance, SceneCamera, MAX_INSTANCES, MAX_SLOTS};
 use crate::{Entity, EntityKind, Error, Game, Model, Ped, Result, ScriptHandle, Vec3};
 
-/// Maximum `.glb` file size read from disk (32 MiB).
-pub const MAX_GLB_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum `.glb` / `.vrm` file size read from disk (256 MiB). The whole file stays in memory
+/// while it is parsed and its embedded images are copied out once more before they are decoded
+/// (each down to at most 512 px), so a file at the limit costs about twice its size for a moment.
+/// VRChat-style avatars with embedded textures are often 50-200 MB.
+pub const MAX_GLB_BYTES: usize = 256 * 1024 * 1024;
+
+/// Reads a whole `.glb` / `.vrm` file (a full path, see [`resolve_glb_path`]) of at most
+/// [`MAX_GLB_BYTES`]. A longer file is [`sys::ReadError::TooBig`] (shown as "is 300 MB; the limit
+/// is 256 MB"), never a cut-off copy.
+pub fn read_glb(full: &str) -> core::result::Result<Vec<u8>, sys::ReadError> {
+    sys::read_file_checked(&utf16_path(full), MAX_GLB_BYTES)
+}
+
+/// [`read_glb`] as a [`Result`], logging why a file can't be used.
+fn read_glb_logged(full: &str) -> Result<Vec<u8>> {
+    read_glb(full).map_err(|e| {
+        crate::log!("replace: '{full}' {e}");
+        match e {
+            sys::ReadError::NotFound => Error::NotFound,
+            sys::ReadError::TooBig { .. } => Error::Refused("the .glb file is too big"),
+        }
+    })
+}
 
 /// Default base `scene3d` slot used by [`ModelReplacer::new`] (`32..64`), leaving lower slots
 /// free for dedicated scene mods.
@@ -374,8 +395,7 @@ pub fn resolve_glb_path(path: &str) -> String {
 /// to `scene3d` slot `slot`.
 pub fn load_glb_file(path: &str, slot: u32) -> Result<()> {
     let full = resolve_glb_path(path);
-    let wide = utf16_path(&full);
-    let bytes = sys::read_file(&wide, MAX_GLB_BYTES).ok_or(Error::NotFound)?;
+    let bytes = read_glb_logged(&full)?;
     scene3d::register_glb(slot, &bytes)
 }
 
@@ -543,7 +563,7 @@ impl ModelReplacer {
             return Ok(i as u32);
         }
         let full = resolve_glb_path(path);
-        let bytes = sys::read_file(&utf16_path(&full), MAX_GLB_BYTES).ok_or(Error::NotFound)?;
+        let bytes = read_glb_logged(&full)?;
         let (mut rig, glbs) = BoneRig::build(&bytes, scale).map_err(|e| {
             crate::log!("bone_rig: '{full}' can't be rigged: {e:?}");
             Error::Refused("the .glb has no usable skin")

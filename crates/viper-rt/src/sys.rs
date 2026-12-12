@@ -321,12 +321,34 @@ impl Drop for File {
     }
 }
 
-/// Reads a whole small file (at most `max` bytes). `None` if it can't be opened.
-pub fn read_file(path: &WidePath, max: usize) -> Option<Vec<u8>> {
-    let f = File::open(path, GENERIC_READ, OPEN_EXISTING)?;
-    let mut out = Vec::new();
-    let mut buf = [0u8; 1024];
-    loop {
+/// Why [`read_file_checked`] returned no data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadError {
+    /// The file doesn't exist or can't be opened.
+    NotFound,
+    /// The file is longer than the caller's limit. `size` is its length in bytes (when the size
+    /// can't be asked for up front, the bytes read before giving up: more than `max`).
+    TooBig { size: u64, max: usize },
+}
+
+impl core::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        const MIB: u64 = 1024 * 1024;
+        match *self {
+            Self::NotFound => f.write_str("not found"),
+            Self::TooBig { size, max } if max as u64 >= MIB => {
+                write!(f, "is {} MB; the limit is {} MB", size.div_ceil(MIB), max as u64 / MIB)
+            }
+            Self::TooBig { size, max } => write!(f, "is {size} bytes; the limit is {max} bytes"),
+        }
+    }
+}
+
+/// Reads a whole file of at most `max` bytes. A longer file is an error ([`ReadError::TooBig`]),
+/// never a cut-off copy.
+pub fn read_file_checked(path: &WidePath, max: usize) -> Result<Vec<u8>, ReadError> {
+    let f = File::open(path, GENERIC_READ, OPEN_EXISTING).ok_or(ReadError::NotFound)?;
+    read_capped(file_stamp(path).map(|(size, _)| size), max, |buf| {
         let mut n = 0u32;
         let ok = unsafe {
             imp!(READ_FILE: fn(Handle, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
@@ -337,13 +359,42 @@ pub fn read_file(path: &WidePath, max: usize) -> Option<Vec<u8>> {
                 core::ptr::null_mut(),
             )
         };
-        if ok == 0 || n == 0 || out.len() >= max {
-            break;
-        }
-        out.extend_from_slice(&buf[..n as usize]);
+        (ok != 0).then_some(n as usize)
+    })
+}
+
+/// The read loop of [`read_file_checked`]: `known` is the file's size if it could be asked for,
+/// `read` fills a buffer and returns how many bytes it got (`None` on an error, 0 at the end).
+fn read_capped(
+    known: Option<u64>,
+    max: usize,
+    mut read: impl FnMut(&mut [u8]) -> Option<usize>,
+) -> Result<Vec<u8>, ReadError> {
+    if let Some(size) = known.filter(|&s| s > max as u64) {
+        return Err(ReadError::TooBig { size, max });
     }
-    out.truncate(max);
-    Some(out)
+    const CHUNK: usize = 1 << 20;
+    let mut out: Vec<u8> = Vec::with_capacity(known.map_or(0, |s| s as usize + 1));
+    let mut buf = alloc::vec![0u8; CHUNK.min(max.saturating_add(1))];
+    loop {
+        // One byte past `max` tells "exactly max" from "longer".
+        let want = buf.len().min(max.saturating_add(1) - out.len());
+        let n = match read(&mut buf[..want]) {
+            Some(n) if n > 0 => n.min(want),
+            _ => break,
+        };
+        out.extend_from_slice(&buf[..n]);
+        if out.len() > max {
+            return Err(ReadError::TooBig { size: known.unwrap_or(0).max(out.len() as u64), max });
+        }
+    }
+    Ok(out)
+}
+
+/// Reads a whole small file of at most `max` bytes. `None` if it can't be opened or is longer
+/// than `max` (use [`read_file_checked`] to tell the two apart).
+pub fn read_file(path: &WidePath, max: usize) -> Option<Vec<u8>> {
+    read_file_checked(path, max).ok()
 }
 
 /// The game executable's folder, UTF-16 with a trailing separator (empty if unknown).
@@ -686,6 +737,41 @@ pub fn query(addr: usize) -> Option<Region> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn chunks(data: &[u8], step: usize) -> impl FnMut(&mut [u8]) -> Option<usize> + '_ {
+        let mut pos = 0;
+        move |buf| {
+            let n = buf.len().min(step).min(data.len() - pos);
+            buf[..n].copy_from_slice(&data[pos..pos + n]);
+            pos += n;
+            Some(n)
+        }
+    }
+
+    #[test]
+    fn read_capped_reads_whole_files_up_to_the_limit() {
+        let data: Vec<u8> = (0..3_000_000u32).map(|i| i as u8).collect();
+        assert_eq!(read_capped(Some(3_000_000), 3_000_000, chunks(&data, 70_000)).unwrap(), data);
+        assert_eq!(read_capped(None, 3_000_000, chunks(&data, 1 << 20)).unwrap(), data);
+        assert_eq!(read_capped(None, 10, chunks(&[], 4)).unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn read_capped_never_truncates() {
+        let data = alloc::vec![7u8; 40 << 20];
+        // Size known up front: refused without reading.
+        let err = read_capped(Some(data.len() as u64), 32 << 20, |_| panic!("read")).unwrap_err();
+        assert_eq!(err, ReadError::TooBig { size: 40 << 20, max: 32 << 20 });
+        assert_eq!(alloc::format!("{err}"), "is 40 MB; the limit is 32 MB");
+        // Size unknown (or the file grew): found out while reading.
+        let err = read_capped(None, 32 << 20, chunks(&data, 1 << 20)).unwrap_err();
+        assert!(matches!(err, ReadError::TooBig { size, max: 0x200_0000 } if size > 32 << 20));
+        // One byte over is still too big.
+        let err = read_capped(None, data.len() - 1, chunks(&data, 1 << 20)).unwrap_err();
+        assert!(matches!(err, ReadError::TooBig { .. }));
+        assert_eq!(alloc::format!("{}", ReadError::TooBig { size: 70_000, max: 65_536 }), "is 70000 bytes; the limit is 65536 bytes");
+        assert_eq!(alloc::format!("{}", ReadError::TooBig { size: 74 * 1024 * 1024 + 1, max: 256 << 20 }), "is 75 MB; the limit is 256 MB");
+    }
 
     #[test]
     fn library_loader_labels_are_distinct() {
