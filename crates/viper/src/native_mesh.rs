@@ -2276,33 +2276,39 @@ fn vb_bytes_per_vertex(tpl: &SoaTemplate) -> f32 {
     }
 }
 
+/// Palette cost from which a host's bones are unrelated to a joint (no ancestor or descendant of
+/// its bone): vertices put there would follow some other bone.
+const UNRELATED_COST: f32 = 50.0;
+
 /// Splits triangle groups (`groups`: triangles per group, `group_cost[g][h]`: worst palette cost
-/// of group `g` on host `h`) over hosts with triangle `budget`s. Big groups go first, each to its
-/// cheapest host with room for all of it; a group no host can take whole is split over the
-/// cheapest hosts with room. Returns the host of each triangle, or `None` if they don't fit.
+/// of group `g` on host `h`) over hosts with triangle `budget`s. The groups with the fewest
+/// related hosts (cost below [`UNRELATED_COST`]) go first, bigger ones first among equals. A
+/// group goes whole to its cheapest related host with room, else is split over its related hosts
+/// (cheapest first), and only what they can't hold spills to unrelated ones. Returns the host of
+/// each triangle, or `None` if they don't fit at all.
 fn assign_groups(groups: &[Vec<usize>], group_cost: &[Vec<f32>], budget: &[usize], tri_count: usize) -> Option<Vec<usize>> {
+    let hosts = budget.len();
     let mut left: Vec<usize> = budget.to_vec();
     let mut tri_host = alloc::vec![usize::MAX; tri_count];
+    let related = |g: usize, h: usize| budget[h] > 0 && group_cost[g][h] < UNRELATED_COST;
     let mut order: Vec<usize> = (0..groups.len()).collect();
-    order.sort_by(|&a, &b| groups[b].len().cmp(&groups[a].len()));
+    order.sort_by_key(|&g| ((0..hosts).filter(|&h| related(g, h)).count(), usize::MAX - groups[g].len()));
     for g in order {
         let tris = &groups[g];
-        let mut hosts: Vec<usize> = (0..budget.len()).filter(|&h| budget[h] > 0).collect();
-        hosts.sort_by(|&a, &b| {
+        let mut by_cost: Vec<usize> = (0..hosts).filter(|&h| budget[h] > 0).collect();
+        by_cost.sort_by(|&a, &b| {
             group_cost[g][a]
                 .partial_cmp(&group_cost[g][b])
                 .unwrap_or(core::cmp::Ordering::Equal)
                 .then(left[b].cmp(&left[a]))
         });
-        if let Some(&h) = hosts.iter().find(|&&h| left[h] >= tris.len()) {
-            for &t in tris {
-                tri_host[t] = h;
-            }
-            left[h] -= tris.len();
-            continue;
-        }
+        let good: Vec<usize> = by_cost.iter().copied().filter(|&h| related(g, h)).collect();
+        let plan: Vec<usize> = match good.iter().copied().find(|&h| left[h] >= tris.len()) {
+            Some(h) => alloc::vec![h],
+            None => good.iter().copied().chain(by_cost.iter().copied().filter(|h| !good.contains(h))).collect(),
+        };
         let mut i = 0;
-        for &h in &hosts {
+        for h in plan {
             while i < tris.len() && left[h] > 0 {
                 tri_host[tris[i]] = h;
                 left[h] -= 1;
@@ -3131,11 +3137,27 @@ impl NativePedMeshSwap {
             if pal.is_empty() || (st20 == 4 && pal.len() > 256) {
                 continue;
             }
-            let (m, _) = map_to_palette(skel, &pal, &targets, &parents, &binds);
-            let cost: Vec<f32> = targets
+            let (mut m, _) = map_to_palette(skel, &pal, &targets, &parents, &binds);
+            let mut cost: Vec<f32> = targets
                 .iter()
                 .map(|t| map_to_palette(skel, &pal, core::slice::from_ref(t), &parents, &binds).1)
                 .collect();
+            // A joint whose bone this palette has nothing related to rides its `.glb` parent's
+            // palette entry (keeping its bind pose on it) when that one is closer.
+            for _ in 0..16 {
+                let mut changed = false;
+                for j in 0..m.len() {
+                    let Some(p) = asset.joint_parents.get(j).copied().flatten().map(|p| p as usize) else { continue };
+                    if cost[j] >= UNRELATED_COST && p < m.len() && cost[p] < cost[j] {
+                        m[j] = m[p];
+                        cost[j] = cost[p];
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
             let mut sgs = Vec::new();
             for sg_off in [nm::COMP_SG_HD, nm::COMP_SG_MID, nm::COMP_SG_LOW] {
                 let sgp = unsafe { rd::<usize>(entry + sg_off) };
@@ -3341,6 +3363,19 @@ impl NativePedMeshSwap {
                 break;
             };
             last_tri_host = tri_host.clone();
+            if crate::debug::enabled() {
+                for (g, tris) in groups.iter().enumerate() {
+                    let host = tri_host[tris[0]];
+                    let costs: Vec<String> = (0..cands.len()).map(|h| alloc::format!("{}:{:.1}/{}", cands[h].idx, group_cost[g][h], budget[h])).collect();
+                    crate::log!(
+                        "native_mesh: group bone#{} tris={} -> comp[{}] costs [{}]",
+                        group_of_bone.iter().find(|(_, gi)| *gi == g).map_or(u32::MAX, |(b, _)| *b),
+                        tris.len(),
+                        cands[host].idx,
+                        costs.join(" ")
+                    );
+                }
+            }
             built_parts.clear();
             let mut overflow = false;
             for (ci, cand) in cands.iter().enumerate() {
@@ -4924,6 +4959,24 @@ fn probe_drawable(tag: &str, drw: usize, dump_bytes: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn groups_split_over_related_hosts_before_unrelated_ones() {
+        // Hosts: 0 and 1 carry the arm bones (cost 1-2) with 1000 tris of room each; 2 has room
+        // for everything but no arm bones (cost 103).
+        let groups: Vec<Vec<usize>> = alloc::vec![(0..900).collect(), (900..1500).collect(), (1500..1600).collect()];
+        let cost = alloc::vec![
+            alloc::vec![1.0, 1.0, 103.0],
+            alloc::vec![2.0, 1.0, 103.0],
+            alloc::vec![1.8, 1.8, 102.8],
+        ];
+        let tri_host = assign_groups(&groups, &cost, &[1000, 1000, 5000], 1600).unwrap();
+        assert!(tri_host.iter().all(|&h| h != 2), "nothing on the unrelated host while related room is left");
+        // Only when related room runs out does the rest go to the unrelated host.
+        let tri_host = assign_groups(&groups, &cost, &[700, 700, 5000], 1600).unwrap();
+        assert_eq!(tri_host.iter().filter(|&&h| h == 2).count(), 200);
+        assert!(assign_groups(&groups, &cost, &[100, 100, 100], 1600).is_none());
+    }
 
     #[test]
     fn joaat_lower_hashes() {
