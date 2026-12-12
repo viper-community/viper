@@ -952,26 +952,53 @@ interface ParsedEntry {
   kind: "bool" | "string";
 }
 
-function parseSimpleToml(text: string): ParsedEntry[] {
+/// The value of a `key = value` line the way VIper's config reader (viper-rt config.rs) reads it:
+/// `"..."` with `\" \\ \n \t` escapes, `'...'` literal, or a bare value; a trailing `# comment`
+/// is dropped in every case.
+export function parseTomlValue(v: string): string {
+  v = v.trim();
+  if (v.startsWith('"')) {
+    let out = "";
+    for (let i = 1; i < v.length; i++) {
+      const c = v[i];
+      if (c === '"') return out;
+      if (c === "\\") {
+        const n = v[++i] ?? "";
+        out += n === "n" ? "\n" : n === "t" ? "\t" : n;
+        continue;
+      }
+      out += c;
+    }
+    return out;
+  }
+  if (v.startsWith("'")) {
+    const end = v.indexOf("'", 1);
+    return end < 0 ? v.slice(1) : v.slice(1, end);
+  }
+  const hash = v.indexOf("#");
+  return (hash < 0 ? v : v.slice(0, hash)).trim();
+}
+
+export function parseSimpleToml(text: string): ParsedEntry[] {
   const out: ParsedEntry[] = [];
   let section = "mod";
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.trim();
     if (!line || line.startsWith("#")) continue;
-    if (line.startsWith("[") && line.endsWith("]")) {
-      section = line.slice(1, -1).trim();
+    if (line.startsWith("[")) {
+      const close = line.indexOf("]");
+      if (close > 0) section = line.slice(1, close).trim();
       continue;
     }
     const eq = line.indexOf("=");
     if (eq <= 0) continue;
     const key = line.slice(0, eq).trim();
-    let val = line.slice(eq + 1).trim();
-    if (val === "true" || val === "false") {
+    const rawVal = line.slice(eq + 1).trim();
+    const val = parseTomlValue(rawVal);
+    const quoted = rawVal.startsWith('"') || rawVal.startsWith("'");
+    if (!quoted && (val === "true" || val === "false")) {
       out.push({ section, key, value: val, kind: "bool" });
     } else {
-      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-        val = val.slice(1, -1);
-      }
       out.push({ section, key, value: val, kind: "string" });
     }
   }
@@ -1037,6 +1064,28 @@ function injectViperModApi(html: string, modName: string): string {
     for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
     return out;
   }
+  function parseValue(v) {
+    if (v.startsWith('"')) {
+      let out = "";
+      for (let i = 1; i < v.length; i++) {
+        const c = v[i];
+        if (c === '"') return out;
+        if (c === "\\\\") {
+          const n = v[++i] || "";
+          out += n === "n" ? "\\n" : n === "t" ? "\\t" : n;
+          continue;
+        }
+        out += c;
+      }
+      return out;
+    }
+    if (v.startsWith("'")) {
+      const end = v.indexOf("'", 1);
+      return end < 0 ? v.slice(1) : v.slice(1, end);
+    }
+    const hash = v.indexOf("#");
+    return (hash < 0 ? v : v.slice(0, hash)).trim();
+  }
   function parseToml(text) {
     const out = {};
     let sec = "mod";
@@ -1051,16 +1100,15 @@ function injectViperModApi(html: string, modName: string): string {
       const eq = line.indexOf("=");
       if (eq <= 0) continue;
       const k = line.slice(0, eq).trim();
-      let v = line.slice(eq + 1).trim();
+      const rv = line.slice(eq + 1).trim();
       if (!out[sec]) out[sec] = {};
-      if (v === "true" || v === "false") {
+      const quoted = rv.startsWith('"') || rv.startsWith("'");
+      const v = parseValue(rv);
+      if (!quoted && (v === "true" || v === "false")) {
         out[sec][k] = v === "true";
-      } else if (/^-?\\d+(\\.\\d+)?$/.test(v)) {
+      } else if (!quoted && /^-?\\d+(\\.\\d+)?$/.test(v)) {
         out[sec][k] = Number(v);
       } else {
-        if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
-          v = v.slice(1, -1).replace(/\\\\"/g, '"').replace(/\\\\\\\\/g, "\\\\");
-        }
         out[sec][k] = v;
       }
     }

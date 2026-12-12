@@ -106,7 +106,7 @@ impl Config {
                 continue;
             }
             let value = match parse_value(v.trim()) {
-                Ok(v) => v,
+                Ok(v) => unwrap_mangled(v),
                 Err(m) => {
                     bad(m);
                     continue;
@@ -304,6 +304,28 @@ fn parse_value(v: &str) -> Result<String, &'static str> {
         return Err("arrays and inline tables are not supported");
     }
     Ok(bare.to_string())
+}
+
+/// Undoes the launcher's old settings editor (before 0.2.26-beta.9): it kept a line's quotes and
+/// `# comment` as part of the value and wrote it back quoted, one more layer per save, so
+/// `menu = "F9"   # Open the menu` became `"\"F9\"   # Open the menu"`, then
+/// `"\\\"F9\\\"   # Open the menu"`. A value that itself starts with a quote (or an escaped quote)
+/// and reads as a value is unwrapped until it doesn't.
+fn unwrap_mangled(mut v: String) -> String {
+    for _ in 0..16 {
+        let next = if v.starts_with('"') || v.starts_with('\'') {
+            parse_value(&v)
+        } else if v.starts_with('\\') && v.contains("\\\"") {
+            parse_value(&alloc::format!("\"{v}\""))
+        } else {
+            break;
+        };
+        match next {
+            Ok(n) if n != v => v = n,
+            _ => break,
+        }
+    }
+    v
 }
 
 /// Appends `v` as a double-quoted value this parser reads back.
@@ -569,6 +591,25 @@ mod tests {
         let (c, p) = Config::parse("ok = 1\nnot a setting\n[broken\nx = \"open\n[[t]]\ny = [1, 2]\nbad key = 1\nz =\n");
         assert_eq!(c.get("viper.ok"), Some("1"));
         assert_eq!(p.iter().map(|p| p.line).collect::<Vec<_>>(), vec![2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn unwraps_values_the_old_settings_editor_mangled() {
+        // The exact lines players' launchers wrote (install funnel, 2026-12-12), one per save.
+        for line in [
+            r#"menu = "\"Ctrl+Shift+F8\"   # Open or close the menu""#,
+            r#"menu = "\\\"Ctrl+Shift+F8\\\"   # Open or close the menu""#,
+            r#"menu = "\\\\\\\"Ctrl+Shift+F8\\\\\\\"   # Open or close the menu""#,
+            r#"menu = "Ctrl+Shift+F8"   # Open or close the menu"#,
+        ] {
+            let (c, p) = Config::parse(&alloc::format!("[keys]\n{line}\n"));
+            assert!(p.is_empty(), "{line}");
+            assert_eq!(c.get("keys.menu"), Some("Ctrl+Shift+F8"), "{line}");
+        }
+        // Real values that merely contain quotes or backslashes are kept.
+        let (c, _) = Config::parse("[mod]\na = \"say \\\"hi\\\"\"\nb = \"\\\\\\\\srv\"\n");
+        assert_eq!(c.get("mod.a"), Some("say \"hi\""));
+        assert_eq!(c.get("mod.b"), Some("\\\\srv"));
     }
 
     #[test]
