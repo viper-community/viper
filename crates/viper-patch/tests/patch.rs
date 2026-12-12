@@ -895,6 +895,85 @@ fn viper_is_split_into_code_and_data_parts() {
 }
 
 #[test]
+fn viper_splits_with_many_mods_by_growing_the_headers() {
+    use viper_patch::{patch_mods, ModInput};
+    // The launcher links several mods (the built-in K&M at least): N mods need 2N+3 parts, more
+    // than the game's spare header room, so the headers grow and the game's file data moves up.
+    let exe = fake_game();
+    let src = Pe::parse(&exe).unwrap();
+    for n in [1usize, 2, 4, 8, 16] {
+        let dlls: Vec<Vec<u8>> = (0..n).map(|_| fake_mod(false)).collect();
+        let inputs: Vec<ModInput> = dlls.iter().enumerate().map(|(i, d)| ModInput { name: format!("m{i}"), dll: d, config: String::new() }).collect();
+        let build = fake_build(prologue_hook());
+        let (out, r) = patch_mods(&exe, &inputs, &build).unwrap();
+        let pe = Pe::parse(&out).unwrap();
+        let parts = viper_sections(&pe);
+        assert_eq!(parts.len(), 2 * n + 3, "{n} mods: parts {parts:?}");
+        assert_eq!(parts.len(), r.sections.len());
+        for w in parts.windows(2) {
+            assert_ne!(w[0].characteristics & EXECUTE, w[1].characteristics & EXECUTE, "{n} mods: alternating");
+            assert_eq!(w[1].raw_offset, w[0].raw_offset + w[0].raw_size);
+        }
+        let exec = |rva: u32| parts.iter().any(|s| s.contains(rva) && s.characteristics & EXECUTE != 0);
+        for m in &r.mods {
+            assert!(exec(m.rva + 0x1000), "{n} mods: a mod's .text is code");
+            for off in [0u32, 0x2000, 0x4000, 0x5000] {
+                assert!(!exec(m.rva + off), "{n} mods: mod +{off:#x} is data");
+            }
+        }
+        assert!(!exec(r.game_table_rva));
+        // The game's sections: same RVAs, same contents at their (possibly moved) file offsets,
+        // apart from the hook site.
+        for (a, b) in src.sections.iter().zip(&pe.sections) {
+            assert_eq!((a.name, a.virtual_address, a.raw_size), (b.name, b.virtual_address, b.raw_size));
+            let (x, y) = (&exe[a.raw_offset as usize..][..a.raw_size as usize], &out[b.raw_offset as usize..][..b.raw_size as usize]);
+            let diff = x.iter().zip(y).filter(|(p, q)| p != q).count();
+            assert!(diff <= 8, "{n} mods: {} differs in {diff} bytes", a.name());
+        }
+        if 40 * (pe.sections.len()) + pe.section_table > src.size_of_headers as usize {
+            assert!(pe.size_of_headers > src.size_of_headers, "{n} mods: the headers grew");
+            assert_eq!(pe.size_of_headers % pe.file_alignment, 0);
+            assert!(pe.size_of_headers <= 0x1000, "headers stay below the first section");
+        }
+        assert_eq!(inspect(&out).unwrap().mods.len(), n);
+        assert!(check_game(&out, &build).is_err(), "patched once only");
+    }
+}
+
+#[test]
+fn growing_the_headers_moves_the_debug_directory_data() {
+    // A debug directory entry (in unused .text padding) whose raw data pointer is a file offset.
+    let mut exe = fake_game();
+    let pe = Pe::parse(&exe).unwrap();
+    let entry_rva = 0x1220u32;
+    let data_rva = 0x1260u32;
+    let (entry_off, data_off) = (pe.offset(entry_rva).unwrap(), pe.offset(data_rva).unwrap());
+    let mut e = [0u8; 28];
+    e[12..16].copy_from_slice(&2u32.to_le_bytes()); // IMAGE_DEBUG_TYPE_CODEVIEW
+    e[16..20].copy_from_slice(&16u32.to_le_bytes());
+    e[20..24].copy_from_slice(&data_rva.to_le_bytes());
+    e[24..28].copy_from_slice(&(data_off as u32).to_le_bytes());
+    exe[entry_off..entry_off + 28].copy_from_slice(&e);
+    exe[data_off..data_off + 16].copy_from_slice(b"RSDS-viper-test!");
+    let d = pe.dir_entry(6);
+    exe[d..d + 4].copy_from_slice(&entry_rva.to_le_bytes());
+    exe[d + 4..d + 8].copy_from_slice(&28u32.to_le_bytes());
+
+    use viper_patch::{patch_mods, ModInput};
+    let dlls: Vec<Vec<u8>> = (0..6).map(|_| fake_mod(false)).collect();
+    let inputs: Vec<ModInput> = dlls.iter().enumerate().map(|(i, d)| ModInput { name: format!("m{i}"), dll: d, config: String::new() }).collect();
+    let (out, _) = patch_mods(&exe, &inputs, &fake_build(prologue_hook())).unwrap();
+    let out_pe = Pe::parse(&out).unwrap();
+    let delta = out_pe.size_of_headers - pe.size_of_headers;
+    assert!(delta > 0, "the headers grew");
+    let new_entry = out_pe.offset(entry_rva).unwrap();
+    assert_eq!(new_entry, entry_off + delta as usize);
+    let ptr = u32::from_le_bytes(out[new_entry + 24..new_entry + 28].try_into().unwrap()) as usize;
+    assert_eq!(ptr, data_off + delta as usize, "PointerToRawData moved with the data");
+    assert_eq!(&out[ptr..ptr + 16], b"RSDS-viper-test!");
+}
+
+#[test]
 fn viper_stays_one_code_section_without_header_room() {
     let mut exe = fake_game();
     let pe = Pe::parse(&exe).unwrap();

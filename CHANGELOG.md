@@ -13,6 +13,11 @@ it are the full details, shown under "Full changelog".
 - Every mod built on this version uses the chord of the mod hosting the menus, so one `viper.toml` decides for all of them. Mods built on older versions open only on L3 + R3 and need a rebuild to follow the setting.
 - **No more double presses in mod menus**: with several mods, a short press of an arrow key, Enter, the D-pad or A / Cross could count twice (moving two rows, or selecting and then closing). The mod hosting the menus copied the controller onto the shared bus for older mods, and the open menu read that copy too, a moment after the real press had ended. The host now copies it only while a mod from before controller menus is running, and mods on this version ignore the copy when they read the controller themselves. One updated mod with a menu is enough to stop it for every menu.
 
+## v0.2.26-beta.7 - 2026-12-12
+> VODKA no longer crashes with mods, now also with several mods (and VIper always links at least two: your mod plus the built-in Keyboard & Mouse). Thanks again to KucaMeow, who found the cause.
+
+- **The VODKA fix now applies with several mods**: beta.6 wrote the mods' code and data as separate `.viper` sections only while the game's header had room for them, which was only enough for one mod, so with the built-in Keyboard & Mouse it fell back to one executable section and VODKA still crashed. VIper now makes room by growing the game's header (the game's data moves up in the file, its addresses stay the same), so the mods' data is never marked executable, with up to 39 mods. Found and diagnosed by KucaMeow.
+
 ## v0.2.26-beta.6 - 2026-12-12
 > VODKA no longer crashes with mods: VIper's code and data now sit in separate sections, so VODKA's start-up scan of the game's code doesn't misread mod data and finishes its setup (recording threads 8, DLSS frame generation works). Found and fixed by KucaMeow.
 

@@ -718,30 +718,44 @@ fn patch_mods_resolved(
         parts = vec![(0, sec.len(), true)];
     }
     let n = pe.sections.len();
-    let first_raw = pe
-        .sections
-        .iter()
-        .map(|s| s.raw_offset)
-        .filter(|&r| r != 0)
-        .min()
-        .unwrap_or(pe.size_of_headers);
-    let room = |count: usize| {
-        let hdr = pe.section_table + 40 * n;
-        hdr + 40 * count <= pe.size_of_headers.min(first_raw) as usize && exe[hdr..hdr + 40 * count].iter().all(|&b| b == 0)
+    let hdr = pe.section_table + 40 * n;
+    let room = |img: &[u8], p: &Pe, count: usize| {
+        let first_raw = p.sections.iter().map(|s| s.raw_offset).filter(|&r| r != 0).min().unwrap_or(p.size_of_headers);
+        hdr + 40 * count <= p.size_of_headers.min(first_raw) as usize && img[hdr..hdr + 40 * count].iter().all(|&b| b == 0)
     };
     // Every boundary must sit on a page, or the split isn't a valid image: then one part.
     let aligned = parts.iter().all(|&(start, _, _)| start % page.max(1) == 0);
-    if parts.len() > 1 && (!can_split || !aligned || !room(parts.len())) {
+    if parts.len() > 1 && (!can_split || !aligned) {
         parts = vec![(0, sec.len(), true)];
     }
+    // N mods need 2N+3 parts (mod headers+data, mod code, ..., the trampoline, the tables), more
+    // than the game's spare header room from two mods on: grow the headers (the game's file data
+    // moves up, its RVAs stay). One RWX part only when even that can't fit.
+    let mut grown: Option<(Vec<u8>, Pe)> = None;
+    if parts.len() > 1 && !room(exe, pe, parts.len()) {
+        let extra_ok = exe.get(hdr..pe.size_of_headers as usize).is_some_and(|b| b.iter().all(|&c| c == 0));
+        match extra_ok.then(|| grow_headers(exe, pe, hdr + 40 * parts.len())).transpose()?.flatten() {
+            Some(g) => {
+                let gpe = Pe::parse(&g)?;
+                if room(&g, &gpe, parts.len()) {
+                    grown = Some((g, gpe));
+                } else {
+                    parts = vec![(0, sec.len(), true)];
+                }
+            }
+            None => parts = vec![(0, sec.len(), true)],
+        }
+    }
+    let (exe, pe): (&[u8], &Pe) = match &grown {
+        Some((g, gpe)) => (g.as_slice(), gpe),
+        None => (exe, pe),
+    };
     // The section headers must fit in the header space, which must be unused there.
-    let hdr = pe.section_table + 40 * n;
-    if hdr + 40 * parts.len() > pe.size_of_headers.min(first_raw) as usize {
+    if !room(exe, pe, parts.len()) {
         return fail("no room for another section header");
     }
-    if exe[hdr..hdr + 40 * parts.len()].iter().any(|&b| b != 0) {
-        return fail("the space after the section table is not empty");
-    }
+    // File offsets of the hook sites in the image written out (they move when the headers grew).
+    let site_off = pe.offset(site)?;
 
     let raw_ptr = align_up(exe.len() as u32, pe.file_alignment);
     let raw_size = align_up(sec.len() as u32, pe.file_alignment);
@@ -869,6 +883,73 @@ fn split_parts(code: &[(usize, usize)], total: usize) -> Vec<(usize, usize, bool
         parts.push((0, total, true));
     }
     parts
+}
+
+/// Grows the header area so it ends at or after file offset `need_end` (room for more section
+/// headers). The game's sections keep their RVAs; their file data moves up by the added bytes,
+/// and every header field that holds a file offset at or past the old header end moves with it:
+/// each section's raw data, relocation and line-number pointers, the COFF symbol table, the
+/// security directory and each debug directory entry's raw data. In memory the headers may grow
+/// up to the first section's RVA. `None` when they can't grow that far, or the image has data
+/// before its first section that this doesn't move.
+fn grow_headers(exe: &[u8], pe: &Pe, need_end: usize) -> Result<Option<Vec<u8>>> {
+    let old = pe.size_of_headers as usize;
+    if need_end <= old {
+        return Ok(Some(exe.to_vec()));
+    }
+    let fa = pe.file_alignment.max(1) as usize;
+    let first_raw = pe.sections.iter().map(|s| s.raw_offset as usize).filter(|&r| r != 0).min().unwrap_or(old);
+    let first_va = pe.sections.iter().map(|s| s.virtual_address as usize).filter(|&v| v != 0).min().unwrap_or(0);
+    if first_raw != old || old > exe.len() {
+        return Ok(None);
+    }
+    let delta = (need_end - old).next_multiple_of(fa);
+    let new_soh = old + delta;
+    if first_va == 0 || new_soh > first_va {
+        return Ok(None);
+    }
+    // Debug directory entries hold file offsets; find them before the data moves.
+    let (dbg_rva, dbg_size) = pe.dir(exe, 6)?;
+    let dbg_off = if dbg_rva != 0 && dbg_size >= 28 { Some(pe.offset(dbg_rva)?) } else { None };
+
+    let mut out = Vec::with_capacity(exe.len() + delta);
+    out.extend_from_slice(&exe[..old]);
+    out.resize(new_soh, 0);
+    out.extend_from_slice(&exe[old..]);
+    let moved = |v: u32| if v as usize >= old { v + delta as u32 } else { v };
+
+    put_u32(&mut out, pe.opt + 60, new_soh as u32);
+    for i in 0..pe.sections.len() {
+        let h = pe.section_table + 40 * i;
+        for field in [20usize, 24, 28] {
+            let v = u32_at(&out, h + field)?;
+            if v != 0 {
+                put_u32(&mut out, h + field, moved(v));
+            }
+        }
+    }
+    let symtab = u32_at(&out, pe.nt + 12)?;
+    if symtab != 0 {
+        put_u32(&mut out, pe.nt + 12, moved(symtab));
+    }
+    if (dir::SECURITY as u32) < pe.dir_count {
+        let e = pe.dir_entry(dir::SECURITY);
+        let v = u32_at(&out, e)?;
+        if v != 0 {
+            put_u32(&mut out, e, moved(v));
+        }
+    }
+    if let Some(off) = dbg_off {
+        let off = moved(off as u32) as usize;
+        for k in 0..dbg_size as usize / 28 {
+            let p = off + 28 * k + 24;
+            let v = u32_at(&out, p)?;
+            if v != 0 {
+                put_u32(&mut out, p, moved(v));
+            }
+        }
+    }
+    Ok(Some(out))
 }
 
 /// The `.viper` parts of a parsed image, in address order (one or more sections named `.viper`).
