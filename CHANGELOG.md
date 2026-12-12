@@ -13,6 +13,23 @@ it are the full details, shown under "Full changelog".
 - Every mod built on this version uses the chord of the mod hosting the menus, so one `viper.toml` decides for all of them. Mods built on older versions open only on L3 + R3 and need a rebuild to follow the setting.
 - **No more double presses in mod menus**: with several mods, a short press of an arrow key, Enter, the D-pad or A / Cross could count twice (moving two rows, or selecting and then closing). The mod hosting the menus copied the controller onto the shared bus for older mods, and the open menu read that copy too, a moment after the real press had ended. The host now copies it only while a mod from before controller menus is running, and mods on this version ignore the copy when they read the controller themselves. One updated mod with a menu is enough to stop it for every menu.
 
+## v0.2.26 - 2026-12-12
+> VIper runs with VODKA, mods included, and the launcher speaks 29 languages with a Game language picker for the game itself. Shared saves never put an older save over a newer one, the launcher falls back to mirrors when viper-mods.com is blocked, and you can roll a mod back or get its beta versions. A new zip install gets past browsers that hold back viper.exe, and a launcher whose page can't show says why and still offers updates.
+
+Everything from 0.2.26-beta.1 to beta.9 (details under each beta below), in short:
+
+- **VODKA with mods**: VODKA builds start the way their own launcher starts them, and modded launches no longer crash with "device removed": VIper writes the mods' code and data as separate sections (the game's header grows to make room, up to 39 mods), and patches all four pieces of VODKA's build check. Found and fixed by KucaMeow.
+- **Leila runtime**: started the way its own launcher starts it.
+- **Launcher in 29 languages** (Settings → Language), one language for VIper and translated mods, and a **Game language picker** that runs the game in any of its 13 languages, Japanese included.
+- **Shared saves sync slot by slot**: an older save never replaces a newer one, and every replaced slot is backed up first.
+- **Mirror fallback** when viper-mods.com is blocked, **mod rollback and pins**, **beta versions per mod**, a scrolling mod details window, status pills and search in Mod Settings, one row per store mod, and Update always ends on the catalog's version.
+- **Frame-generation crashes say so** in the launcher.
+- **Zip install**: `VIper-<version>-install.zip` (install.bat, update.bat, README.txt) downloads and checks the launcher, adds shortcuts and starts it.
+- **The launcher page always shows or explains itself**: it loads through `viper://` (beta.3's blank window), a page that doesn't come up in 15 s switches to the plain window with an Update button, and WebView2 errors go to launcher.log.
+- **Known-bad versions**: a signed list in the update document; a listed launcher (0.2.26-beta.3) moves itself to a newer good release at start.
+- **Mod settings editor**: values with a trailing `# comment` are no longer re-quoted on every save, and files an older launcher mangled are read correctly again.
+- Every release passes a Windows render and Defender check before it ships.
+
 ## v0.2.26-beta.9 - 2026-12-12
 > Mod settings edited in the launcher no longer stop the game from starting: a value followed by a `# comment` was saved with an extra layer of quotes on every save, until the launcher refused the key ("unknown key name"). Files already broken that way are read correctly again, nothing to do.
 
