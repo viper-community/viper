@@ -13,6 +13,12 @@ it are the full details, shown under "Full changelog".
 - Every mod built on this version uses the chord of the mod hosting the menus, so one `viper.toml` decides for all of them. Mods built on older versions open only on L3 + R3 and need a rebuild to follow the setting.
 - **No more double presses in mod menus**: with several mods, a short press of an arrow key, Enter, the D-pad or A / Cross could count twice (moving two rows, or selecting and then closing). The mod hosting the menus copied the controller onto the shared bus for older mods, and the open menu read that copy too, a moment after the real press had ended. The host now copies it only while a mod from before controller menus is running, and mods on this version ignore the copy when they read the controller themselves. One updated mod with a menu is enough to stop it for every menu.
 
+## v0.2.26-beta.9 - 2026-12-12
+> Mod settings edited in the launcher no longer stop the game from starting: a value followed by a `# comment` was saved with an extra layer of quotes on every save, until the launcher refused the key ("unknown key name"). Files already broken that way are read correctly again, nothing to do.
+
+- **Mod settings editor**: the launcher's editor read `menu = "F9"   # Open the menu` as the whole text after `=`, quotes and comment included, and wrote it back quoted, one more escaped layer per save (`"\"F9\"   # Open the menu"`). The launcher then refused to start the game with "unknown key name" (seen by players of the zip install, 2026-12-12). The editor and the mod pages' `viperMod` settings now read values the way VIper does (`"..."` with escapes, `'...'`, bare values, trailing `# comments`).
+- **Broken files heal**: VIper's config reader unwraps a value the old editor quoted again, however many layers deep, so a `mods/*.toml` saved by an older launcher works without editing it.
+
 ## v0.2.26-beta.8 - 2026-12-12
 > VIper can now be installed from a small zip: install.bat downloads the launcher, checks it, adds a VIper shortcut and starts it, so browsers no longer hold back a bare viper.exe. Launchers installed this way report how far the install got (launcher started, game started, a crash) without any personal data.
 
