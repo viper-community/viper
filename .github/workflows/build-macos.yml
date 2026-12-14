@@ -1,0 +1,29 @@
+# Developer build only. No game files, WinMac checkout or signing credentials.
+name: Build VIper for macOS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@v2
+      - name: Build the Apple Silicon app
+        run: ./scripts/build-macos.sh
+      - name: Check the launcher and patcher without a game
+        run: |
+          cargo test --locked -p viper-play -p viper-patch
+          codesign --verify --deep --strict dist/VIper.app
+          dist/VIper.app/Contents/MacOS/viper --self-test
+          dist/VIper.app/Contents/MacOS/viper --self-test-ui 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: viper-macos-arm64
+          path: dist/viper-*-macos-arm64.zip
+          if-no-files-found: error

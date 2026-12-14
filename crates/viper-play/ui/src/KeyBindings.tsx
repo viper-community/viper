@@ -264,6 +264,7 @@ export interface BindingEntry {
 }
 
 export interface KeyBindingsProps {
+  winmac?: boolean;
   installedMods: InstalledModItem[];
   onSetKeybind: (modName: string, action: string, binding: string) => void;
   onResetKeybind: (modName: string, action: string) => void;
@@ -271,11 +272,15 @@ export interface KeyBindingsProps {
 }
 
 export function KeyBindings({
+  winmac = false,
   installedMods,
   onSetKeybind,
   onResetKeybind,
   onAutoAssign,
 }: KeyBindingsProps) {
+  const menuRange = winmac ? "F5–F7, F9, F11–F12" : "F5–F12";
+  const winmacKey = (chord: string) => winmac && /(?:^|\+)(?:F8|F10)$/i.test(chord);
+
   // Which `(modName, action)` is currently listening for a keypress
   const [capturing, setCapturing] = useState<{ modName: string; action: string } | null>(null);
   // A catalog key, translated at render.
@@ -371,8 +376,8 @@ export function KeyBindings({
     }
 
     const conflictList: { chord: string; entries: BindingEntry[] }[] = [];
-    for (const [, list] of usage.entries()) {
-      if (list.length > 1) {
+    for (const [key, list] of usage.entries()) {
+      if (list.length > 1 || winmacKey(key)) {
         const displayChord =
           list[0].chords.find((c) => usage.get(c.toLowerCase()) === list) ?? list[0].chords[0];
         conflictList.push({ chord: displayChord, entries: list });
@@ -386,7 +391,7 @@ export function KeyBindings({
       conflicts: conflictList,
     };
     // `lang` re-runs this on a language switch so the action labels follow.
-  }, [installedMods, lang]);
+  }, [installedMods, lang, winmac]);
 
   // Listen for keypress while capturing
   useEffect(() => {
@@ -438,7 +443,7 @@ export function KeyBindings({
 
   const hasConflictFor = (entry: BindingEntry): boolean => {
     if (!entry.enabled) return false;
-    return entry.chords.some((c) => (keyUsage.get(c.toLowerCase())?.length ?? 0) > 1);
+    return entry.chords.some((c) => winmacKey(c) || (keyUsage.get(c.toLowerCase())?.length ?? 0) > 1);
   };
 
   const matchesFilter = (entry: BindingEntry): boolean => {
@@ -515,7 +520,7 @@ export function KeyBindings({
             <option value="F2">F2</option>
             <option value="F3">F3</option>
             <option value="F4">F4</option>
-            {AUTO_ASSIGN_KEYS.map((k) => {
+            {AUTO_ASSIGN_KEYS.filter((k) => !winmacKey(k)).map((k) => {
               const owners = keyUsage.get(k.toLowerCase()) ?? [];
               return (
                 <option key={k} value={k}>
@@ -548,7 +553,7 @@ export function KeyBindings({
               entry.isDefaultTrainer && entry.isMenu
                 ? t("keys.row.resetToKeys", { keys: "F4, M" })
                 : entry.isMenu
-                  ? t("keys.row.resetToFree", { range: "F5–F12" })
+                  ? t("keys.row.resetToFree", { range: menuRange })
                   : t("keys.row.resetToUnbound")
             }
           >
@@ -565,7 +570,7 @@ export function KeyBindings({
         <div>
           <h2>{t("keys.title")}</h2>
           <p className="view-sub">
-            {tx("keys.subtitle", { trainerKeys: <strong>F4 / M</strong>, menuRange: <strong>F5–F12</strong> })}
+            {tx("keys.subtitle", { trainerKeys: <strong>F4 / M</strong>, menuRange: <strong>{menuRange}</strong> })}
           </p>
         </div>
         <div className="view-actions">
@@ -599,7 +604,10 @@ export function KeyBindings({
                 .map((c) =>
                   t("keys.conflict.item", {
                     key: c.chord,
-                    owners: joinList(c.entries.map((e) => t("keys.conflict.owner", { mod: e.modDisplayName, action: e.actionLabel }))),
+                    owners: joinList([
+                      ...(winmacKey(c.chord) ? ["WinMac"] : []),
+                      ...c.entries.map((e) => t("keys.conflict.owner", { mod: e.modDisplayName, action: e.actionLabel })),
+                    ]),
                   }),
                 )
                 .join(" · "),
@@ -617,19 +625,21 @@ export function KeyBindings({
           {keyTiles.map((keyLabel) => {
             const isF1 = keyLabel === "F1";
             const owners = isF1 ? [] : keyUsage.get(keyLabel.toLowerCase()) ?? [];
-            const isConflict = owners.length > 1;
+            const runtimeKey = winmacKey(keyLabel);
+            const reserved = isF1 || (runtimeKey && owners.length === 0);
+            const isConflict = owners.length > 1 || (runtimeKey && owners.length > 0);
             const isSelected = selectedKeyFilter?.toLowerCase() === keyLabel.toLowerCase();
             return (
               <button
                 key={keyLabel}
                 type="button"
-                className={`kb-tile ${isF1 ? "kb-tile-reserved" : ""} ${owners.length > 0 ? "kb-tile-used" : "kb-tile-free"} ${isConflict ? "kb-tile-conflict" : ""} ${isSelected ? "kb-tile-selected" : ""}`}
+                className={`kb-tile ${reserved ? "kb-tile-reserved" : ""} ${owners.length > 0 ? "kb-tile-used" : "kb-tile-free"} ${isConflict ? "kb-tile-conflict" : ""} ${isSelected ? "kb-tile-selected" : ""}`}
                 onClick={() =>
-                  !isF1 && setSelectedKeyFilter(isSelected ? null : keyLabel)
+                  !reserved && setSelectedKeyFilter(isSelected ? null : keyLabel)
                 }
-                disabled={isF1}
+                disabled={reserved}
                 title={
-                  isF1
+                  runtimeKey ? ["WinMac", ...owners.map((o) => o.modDisplayName)].join(" · ") : isF1
                     ? t("keys.map.f1Title")
                     : owners.length > 0
                       ? owners.map((o) => t("keys.map.ownerLine", { mod: o.modDisplayName, action: o.actionLabel })).join("\n")
@@ -638,7 +648,9 @@ export function KeyBindings({
               >
                 <span className="kb-tile-key">{keyLabel}</span>
                 <span className="kb-tile-desc">
-                  {isF1 ? (
+                  {runtimeKey ? (
+                    <><strong>WinMac</strong><span>{owners.map((o) => o.modDisplayName).join(", ")}</span></>
+                  ) : isF1 ? (
                     t("keys.map.f1Desc")
                   ) : owners.length === 0 ? (
                     t("keys.map.available")
@@ -676,7 +688,7 @@ export function KeyBindings({
         <section className="kb-section">
           <div className="kb-section-head">
             <h3>{t("keys.optional.title")}</h3>
-            <span className="kb-section-hint">{t("keys.optional.hint", { range: "F5–F12" })}</span>
+            <span className="kb-section-hint">{t("keys.optional.hint", { range: menuRange })}</span>
           </div>
           {customOtherEntries.length > 0 && (
             <div className="kb-list">{customOtherEntries.map(renderRow)}</div>

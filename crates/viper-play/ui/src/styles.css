@@ -4324,3 +4324,18 @@ button {
   white-space: pre-line;
   overflow-wrap: anywhere;
 }
+
+.winmac-paths {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: center;
+  justify-items: start;
+  gap: 14px 20px;
+  margin-top: 14px;
+}
+
+.winmac-paths code {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  opacity: 0.85;
+}

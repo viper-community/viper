@@ -2352,6 +2352,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
+ "toml 0.8.2",
  "viper-patch",
  "viper-rt",
  "windows 0.62.2",

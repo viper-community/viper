@@ -175,6 +175,9 @@ export interface DetectedSaveSource {
 const MANAGED_RUNTIME_PREFIX = "managed:";
 
 export interface LauncherState {
+  winmac?: string | null;
+  gameExe?: string | null;
+  running?: boolean;
   version: string;
   steps: StepItem[];
   progress: number;
@@ -1493,6 +1496,7 @@ function GameLanguagePicker({
 export default function App() {
   const isNative = typeof window !== "undefined" && Boolean(window.ipc);
   const [state, setState] = useState<LauncherState>(() => window.__VIPER_STATE__ ?? DEMO_STATE);
+  const mac = state.winmac !== undefined;
   // The language for this render (the catalogs are read through `t` below).
   setLanguage(resolveLanguage(state.language, state.detectedLanguage));
   const [tab, setTab] = useState<TabId>("play");
@@ -1619,7 +1623,8 @@ export default function App() {
   };
 
   const copyText = (key: string, text: string) => {
-    navigator.clipboard?.writeText(text).catch(() => {});
+    if (state.winmac !== undefined) send({ type: "copy_text", text });
+    else navigator.clipboard?.writeText(text).catch(() => {});
     setCopiedKey(key);
     setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 2000);
   };
@@ -1720,7 +1725,7 @@ export default function App() {
   const handleOpenTab = (next: TabId, focusVersion: string | null = null) => {
     setTab(next);
     setChangelogFocus(next === "changelog" ? focusVersion : null);
-    if (next === "marketplace" && isNative && state.storeMods.length === 0 && !state.storeLoading) {
+    if (next === "marketplace" && isNative && !(mac && state.offlineMode) && state.storeMods.length === 0 && !state.storeLoading) {
       send({ type: "store_refresh" });
     }
     if (next === "mymods" && isNative && state.devSignedIn) {
@@ -1730,7 +1735,7 @@ export default function App() {
       if (next === "installed") setSelectedMod(null);
       if (isNative) {
         send({ type: "mods_refresh" });
-        if (state.storeMods.length === 0 && !state.storeLoading) {
+        if (!(mac && state.offlineMode) && state.storeMods.length === 0 && !state.storeLoading) {
           send({ type: "store_refresh" });
         }
       }
@@ -2150,7 +2155,7 @@ export default function App() {
   }
   const activeLatestTag =
     activeRuntimeReleases[0]?.tag ?? activeManagedRuntime?.installedVersion ?? null;
-  const activeRuntimeTitle = isAutoRuntime
+  const activeRuntimeTitle = mac ? "WinMac" : isAutoRuntime
     ? t("app.runtime.autoTitle", { runtime: recRuntimeInfo.name })
     : activeManagedRuntime
       ? activeManagedRuntime.name
@@ -3018,7 +3023,7 @@ export default function App() {
 
         {drawerOpen && (
           <div className="drawer-footer">
-            <div className="victory-selector">
+            {!mac && <div className="victory-selector">
               <div className="victory-header">
                 <span className="victory-label">{t("app.runtime.label")}</span>
                 <span className="victory-version">{activeRuntimeBadge}</span>
@@ -3060,7 +3065,7 @@ export default function App() {
               {runtimeRec?.hint && (
                 <div className="runtime-detect-hint">{runtimeRec.hint}</div>
               )}
-            </div>
+            </div>}
 
             {state.betaVisible && (
               <label className="beta-toggle">
@@ -3076,7 +3081,7 @@ export default function App() {
               </label>
             )}
 
-            <label
+            {!mac && <label
               className="beta-toggle"
               title={t("app.drawer.console.title")}
             >
@@ -3089,7 +3094,7 @@ export default function App() {
                 <span className="toggle-thumb" />
               </span>
               <span className="toggle-text">{t("app.drawer.console")}</span>
-            </label>
+            </label>}
 
             <label
               className="beta-toggle"
@@ -3496,6 +3501,48 @@ export default function App() {
         {/* PLAY / LAUNCHER TAB */}
         {tab === "play" && (
           <div className="view play-view">
+            {mac ? (
+              <>
+                <section className="hero-banner">
+                  <div className="hero-left">
+                    <img className="hero-logo" src={viperLogo} alt={t("app.hero.logoAlt")} />
+                    <div className="hero-copy">
+                      <div className="hero-eyebrow">Apple Silicon · Metal</div>
+                      <h2>WinMac</h2>
+                      <p>{tn("app.hero.activeMods", state.installedMods.filter((m) => m.enabled && !m.native).length,
+                        { keys: "fn + F4", altKey: "M" })}</p>
+                    </div>
+                  </div>
+                  <div className="cta-stack">
+                    <button className="btn-play btn-play-lg" onClick={handlePlay}
+                      disabled={!state.choosing || !state.winmac || !state.gameDir}>
+                      {state.running ? "WinMac is running" : t("app.play.button")}
+                    </button>
+                    <button className="btn-secondary" onClick={handleNoMods}
+                      disabled={!state.choosing || !state.winmac || !state.gameDir}>{t("app.play.withoutMods")}</button>
+                  </div>
+                </section>
+                <section className="card winmac-paths">
+                  <button className="btn-secondary" disabled={state.running}
+                    onClick={() => send({ type: "pick_winmac" })}>Choose WinMac</button>
+                  <code>{state.winmac || "WinMac.app or the folder containing setup.sh"}</code>
+                  <button className="btn-ghost" disabled={state.running || !state.winmac}
+                    onClick={() => send({ type: "import_winmac" })}>Import WinMac settings</button>
+                  <span>Copy the game selection and switches from WinMac.app</span>
+                  <button className="btn-secondary" disabled={state.running}
+                    onClick={handlePickGameExe}>{t("app.gameDir.select")}</button>
+                  <code>{state.gameExe || t("app.gameDir.hint")}</code>
+                  <button className="btn-secondary" disabled={!state.gameDir}
+                    onClick={() => send({ type: "mods_folder" })}>{t("app.play.modsFolder")}</button>
+                  <button className="btn-ghost" onClick={() => send({ type: "open_log" })}>Open session log</button>
+                  <button className="btn-secondary" disabled={!state.activeSavesPath}
+                    onClick={handleOpenSavesFolder}>{t("app.saves.openFolder")}</button>
+                  <button className="btn-ghost" disabled={!state.activeSavesPath || state.running}
+                    onClick={handleBrowseImportSaves}>{t("app.saves.importFromFolder")}</button>
+                </section>
+              </>
+            ) : (
+              <>
             <section className="hero-banner">
               <div className="hero-left">
                 <img className="hero-logo" src={viperLogo} alt={t("app.hero.logoAlt")} />
@@ -4008,6 +4055,9 @@ export default function App() {
               )}
             </section>
 
+              </>
+            )}
+
             <section className="card" style={{ marginTop: 14 }}>
               <div className="card-head" style={{ flexWrap: "wrap", gap: 8 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
@@ -4046,7 +4096,7 @@ export default function App() {
                     type="text"
                     className="modal-input"
                     style={{ fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace", fontSize: 12 }}
-                    placeholder={t("app.common.example", { example: "--fps 60 --console series-s" })}
+                    placeholder={mac ? "Title arguments after --" : t("app.common.example", { example: "--fps 60 --console series-s" })}
                     value={customArgsDraft}
                     onChange={(e) => setCustomArgsDraft(e.target.value)}
                   />
@@ -4065,7 +4115,7 @@ export default function App() {
                       resize: "vertical",
                       lineHeight: 1.45,
                     }}
-                    placeholder={`# ${t("app.customRuntime.env.placeholder")}\nVICTORY_LOG=info\nDARNER_ALLOW_MODDED=1\nLARP_FRAME_RATE=60`}
+                    placeholder={mac ? "WINMAC_CONSOLE=series-s\nWINMAC_SETTINGS_MENU=1" : `# ${t("app.customRuntime.env.placeholder")}\nVICTORY_LOG=info\nDARNER_ALLOW_MODDED=1\nLARP_FRAME_RATE=60`}
                     value={customEnvDraft}
                     onChange={(e) => setCustomEnvDraft(e.target.value)}
                   />
@@ -4074,7 +4124,7 @@ export default function App() {
                   {tx("app.customRuntime.note", {
                     vars: (
                       <>
-                        <code>VICTORY_*</code> / <code>DARNER_*</code> / <code>LARP_*</code>
+                        {mac ? <code>WINMAC_*</code> : <><code>VICTORY_*</code> / <code>DARNER_*</code> / <code>LARP_*</code></>}
                       </>
                     ),
                   })}
@@ -4598,6 +4648,7 @@ export default function App() {
         {/* KEY BINDINGS TAB */}
         {tab === "keybinds" && (
           <KeyBindings
+            winmac={mac}
             installedMods={state.installedMods.filter((m) => !m.native)}
             onSetKeybind={handleSetKeybind}
             onResetKeybind={handleResetKeybind}

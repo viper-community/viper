@@ -23,6 +23,7 @@
 
 // No console window when double-clicked.
 #![cfg_attr(windows, windows_subsystem = "windows")]
+#![cfg_attr(target_os = "macos", recursion_limit = "256")]
 
 // Hint NVIDIA Optimus and AMD Switchable Graphics drivers to prefer the discrete GPU.
 // Exported from the PE image by build.rs on MSVC.
@@ -43,8 +44,10 @@ mod i18n;
 mod beta_logs;
 #[cfg(windows)]
 mod d3d12;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod dev_account;
+#[cfg(target_os = "macos")]
+mod macos;
 mod emulator;
 mod foxhound_profile;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -179,6 +182,10 @@ fn acquire_single_instance() -> bool {
 fn release_single_instance() {}
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    if let Some(code) = macos::entry() {
+        exit(code);
+    }
     #[cfg(windows)]
     d3d12::match_d3d12_core();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();

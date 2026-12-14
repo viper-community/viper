@@ -1,10 +1,8 @@
 //! The Mod Marketplace developer account behind the launcher's "My Mods" tab.
 //!
 //! The marketplace hands out a developer token (`vpr_` + 64 hex) on a developer's first upload. It
-//! is kept in the Windows Credential Manager (generic credential `VIper/marketplace-developer`),
-//! which encrypts it for the signed-in Windows user: it is not in the VIper folder, so it is not
-//! copied or shared with the game, and survives reinstalling VIper. To use it on another PC, show it
-//! in My Mods and paste it there.
+//! is kept in Windows Credential Manager or the macOS login Keychain, outside the game folder.
+//! To use it on another computer, show it in My Mods and paste it there.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -14,18 +12,24 @@ use serde_json::Value;
 
 /// The marketplace's developer API.
 pub const API: &str = "https://viper-mods.com/api/dev";
+#[cfg(windows)]
 const TARGET: &str = "VIper/marketplace-developer";
+
+#[cfg(target_os = "macos")]
+pub use crate::macos::keychain::save_token;
 
 /// Whether `t` looks like a developer token.
 pub fn is_token(t: &str) -> bool {
     t.len() == 68 && t.starts_with("vpr_") && t[4..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// The saved token, if any.
+#[cfg(windows)]
 pub fn load_token() -> Option<String> {
     use windows_sys::Win32::Security::Credentials::{CredFree, CredReadW, CREDENTIALW, CRED_TYPE_GENERIC};
     let target = wide(TARGET);
@@ -43,6 +47,7 @@ pub fn load_token() -> Option<String> {
 }
 
 /// Saves the token for this Windows user.
+#[cfg(windows)]
 pub fn save_token(token: &str) -> Result<(), String> {
     use windows_sys::Win32::Security::Credentials::{CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC};
     if !is_token(token) {
@@ -69,6 +74,7 @@ pub fn save_token(token: &str) -> Result<(), String> {
 }
 
 /// Forgets the saved token.
+#[cfg(windows)]
 pub fn clear_token() {
     use windows_sys::Win32::Security::Credentials::{CredDeleteW, CRED_TYPE_GENERIC};
     let target = wide(TARGET);

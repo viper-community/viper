@@ -33,6 +33,10 @@
 
 ## How To Install
 
+**macOS on Apple Silicon** — See [Build and launch with WinMac](docs/macos.md) for the experimental native launcher. It uses WinMac's Metal launch script and a separate modded copy. Build and gameplay verification are pending.
+
+### Windows
+
 1. **Download VIper** from **[viper-mods.com/download](https://viper-mods.com/download)** (or the [GitHub](https://github.com/viper-community/viper/releases) / [GitLab](https://gitlab.com/viper-mods-group/viper/-/releases) releases page) and extract the zip.
 2. **Double-click `install.bat`** *(no admin rights needed)*. It automatically detects your installed emulator(s) and drops VIper's ASI loader right into your runtime's `mods` folder (or `xinput1_4.dll` beside it) — **your original game files are never modified**.
 3. **Launch GTA VI normally** through your usual emulator — no separate launcher `.exe` required to play! Press **`F4`** or **`M`** (controller: **`View + D-pad down`**) in-game to open the VIper Trainer.

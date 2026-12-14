@@ -65,7 +65,9 @@ fn compiled_defaults(stem: &str) -> &'static [(&'static str, &'static str)] {
 fn auto_assign_candidates() -> impl Iterator<Item = Chord> {
     AUTO_ASSIGN_MODIFIERS
         .iter()
-        .flat_map(|m| AUTO_ASSIGN_KEYS.iter().filter_map(move |k| format!("{m}{k}").parse().ok()))
+        .flat_map(|m| AUTO_ASSIGN_KEYS.iter().filter_map(move |k| format!("{m}{k}").parse::<Chord>().ok()))
+        // WinMac reads the virtual key even when a modifier is held.
+        .filter(|c| !cfg!(target_os = "macos") || !matches!(c.key, Key::F8 | Key::F10))
 }
 
 /// Default menu binding for the built-in VIper Trainer (`viper_trainer`).
@@ -329,6 +331,14 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn winmac_mouse_release_and_settings_keys_are_never_auto_assigned() {
+        let keys: Vec<_> = auto_assign_candidates().collect();
+        assert_eq!(keys.len(), 6 * AUTO_ASSIGN_MODIFIERS.len());
+        assert!(keys.iter().all(|c| !matches!(c.key, Key::F8 | Key::F10)));
+    }
+
     #[test]
     fn full_pool_falls_back_to_free_modifier_chords() {
         let mods = tmp_mods("pool-full");
@@ -371,7 +381,10 @@ mod tests {
         let keys: Vec<String> = ensure_auto_assigned_menu_keys(&mods).into_iter().map(|(_, k)| k).collect();
         // F10 (compiled save_waypoint) and F12 (compiled take_screenshot) are skipped; F11 is
         // free because the player rebound go_waypoint.
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(keys, vec!["F6", "F7", "F8", "F9", "F11", "Shift+F5"]);
+        #[cfg(target_os = "macos")]
+        assert_eq!(keys, vec!["F6", "F7", "F9", "F11", "Shift+F5", "Shift+F6"]);
         assert_eq!(read_config(&mods.join("viper_waypoint.toml")).get("keys.menu"), Some("none"));
         assert_eq!(read_config(&mods.join("viper_screenshot_mod.toml")).get("keys.menu"), Some("F5"));
         let _ = std::fs::remove_dir_all(mods.parent().unwrap());

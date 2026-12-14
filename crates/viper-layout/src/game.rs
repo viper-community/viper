@@ -4450,13 +4450,13 @@ pub const SUPPORTED: Build = Build {
         VtableSlot {
             name: "UiMovieRtDrawCmd::Execute",
             vtable: UI_MOVIE_RT_DRAW_CMD_VTABLE,
-            slot: VT_UI_MOVIE_RT_EXECUTE,
+            slot: VT_UI_MOVIE_RT_EXECUTE * 8,
             target: UI_MOVIE_RT_DRAW_CMD_EXECUTE.rva,
         },
         VtableSlot {
             name: "UiRenderTargetDrawCmd::Execute",
             vtable: UI_RT_DRAW_CMD_VTABLE,
-            slot: VT_UI_RT_EXECUTE,
+            slot: VT_UI_RT_EXECUTE * 8,
             target: UI_RT_DRAW_CMD_EXECUTE.rva,
         },
         VtableSlot {
