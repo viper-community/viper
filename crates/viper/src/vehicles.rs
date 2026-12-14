@@ -100,6 +100,29 @@ impl<'g> Vehicle<'g> {
         Ok(unsafe { raw::call(&cmd::IS_VEHICLE_SEAT_FREE, &a, 1) }.bool())
     }
 
+    /// Whether the vehicle radio is switched on, even if playback is temporarily muted.
+    /// A vehicle with no radio reports false.
+    pub fn is_radio_on(&self) -> Result<bool> {
+        let mut a = Args::new();
+        a.handle(self.handle_checked()?).bool(true);
+        // SAFETY: (Handle, bool) -> bool. Skip the additional playback check.
+        Ok(unsafe { raw::call(&cmd::IS_VEHICLE_RADIO_ON, &a, 1) }.bool())
+    }
+
+    /// Switch the radio on or off without changing the selected station.
+    /// The game processes the request asynchronously. Check [Self::is_radio_on] on a later tick.
+    pub fn set_radio_on(&self, on: bool) -> Result<()> {
+        let mut a = Args::new();
+        a.handle(self.handle_checked()?).bool(true);
+        let command = if on { &cmd::TURN_VEHICLE_RADIO_ON } else { &cmd::TURN_VEHICLE_RADIO_OFF };
+        // SAFETY: (Handle, bool) -> bool. Use the shared owner instead of a current script.
+        if unsafe { raw::call(command, &a, 1) }.bool() {
+            Ok(())
+        } else {
+            Err(Error::Refused("the vehicle refused the radio power change"))
+        }
+    }
+
     /// Starts (`true`) or stops the engine. `instantly` skips the starter; with `stay_off` a
     /// stopped engine stays off when a driver gets in or tries to drive.
     pub fn set_engine_on(&self, on: bool, instantly: bool, stay_off: bool) -> Result<()> {

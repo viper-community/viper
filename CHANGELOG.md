@@ -6,6 +6,9 @@ Each release starts with a `> ` summary of at most 3 sentences: it is what the l
 update card shows (the publish script refuses a release without one). The bullets below
 it are the full details, shown under "Full changelog".
 
+## Unreleased
+- Mods can read and change vehicle radio power with `Vehicle::is_radio_on()` and `Vehicle::set_radio_on(bool)` while keeping the station selected.
+
 ## v0.3.13 - 2026-12-31
 > Fixes external + built-in VISE double-loading, shutdown races, and redundant reload loops in `viper_core.dll` via full PEB module + on-disk external VISE detection and fingerprint-gated reload.
 
