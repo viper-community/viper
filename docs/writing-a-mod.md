@@ -509,7 +509,9 @@ text (hashed with `viper::hash::joaat`) or as the hash itself.
 | Call | Returns |
 |---|---|
 | `audio::play_frontend(g, set, sound)`, `audio::sound_exists(g, set, sound)` | a sound of a sound set, played the way the game's menus and HUD play theirs (fire and forget); `Error::NotFound` if the game has no such sound |
-| `audio::radio_stations(g)`, `audio::player_radio_station(g)`, `station.set_locked(g, b)` | the radio wheel's stations, the player's, hiding one from the wheel |
+| `vehicle.is_radio_on()?`, `vehicle.set_radio_on(on)?` | Read or change radio power. The game applies changes asynchronously, so check again on a later tick. |
+| `audio::player_radio_station(g)`, `audio::player_radio_station_index(g)` | The selected station and wheel index can stay set while the radio is off. |
+| `audio::radio_stations(g)`, `station.set_locked(g, b)` | List stations or hide one from the wheel. |
 | `appearance::Outfit::of(g, &ped)`, `Outfit::new(g)`, `o.items(g)` | what a ped wears, as a list of `Item { hash, variant }` |
 | `o.add(g, item)`, `o.remove(g, hash)`, `o.set_variant(g, item)`, `o.release(g)` | edit it |
 | `o.apply(g, &ped, \|g, r\| ..)` | dresses the ped: the game streams the clothes in and changes the ped; the callback runs once it wears exactly the outfit |

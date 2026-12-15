@@ -81,14 +81,15 @@ pub fn radio_stations(_: &Game<'_>) -> Vec<RadioStation> {
         .collect()
 }
 
-/// The station the player listens to (`None` on foot or with the radio off).
+/// The player's selected station, if available. It can remain selected while the radio is off.
+/// Check [`Vehicle::is_radio_on`](crate::Vehicle::is_radio_on) for power.
 pub fn player_radio_station(_: &Game<'_>) -> Option<RadioStation> {
     // SAFETY: () -> u32.
     let h = unsafe { raw::call(&cmd::PLAYER_RADIO_STATION_NAME, &Args::new(), 1) }.u32();
     (h != 0).then_some(RadioStation(h))
 }
 
-/// The index of the player's station in [`radio_stations`] (`None` for none).
+/// The selected index in [`radio_stations`], if available, even when the radio is off.
 pub fn player_radio_station_index(_: &Game<'_>) -> Option<u32> {
     // SAFETY: () -> i32.
     let i = unsafe { raw::call(&cmd::PLAYER_RADIO_STATION_INDEX, &Args::new(), 1) }.i32();
