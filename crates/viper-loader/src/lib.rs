@@ -40,8 +40,14 @@ pub fn header_matches(build: &Build, header: &[u8]) -> bool {
 }
 
 /// `mov r64, gs:[0x58]` (the thread's TLS array on Windows): `65 48|4C 8B <mod 00, rm 100> 25 58 00
-/// 00 00`. Runtimes replace it in the game's code with a call into their own TLS emulation.
+/// 00 00`. Runtimes replace it in the game's code with a call into their own TLS emulation or an
+/// in-place native/scaled TLS load (LMB `LARP_TLS_KEEP_INDEX=1` / `LARP_TLS_ELIDE=1`).
 const TLS_READ_LEN: usize = 9;
+
+/// Maximum number of non-hook helper sites in `build.sites` that may carry a runtime-installed
+/// x86-64 detour (e.g. LMB's `LARP_TTAS_SPINFIX` at `LOCK_ENTER @ 0x4b40`). Hook sites
+/// (`input_dispatch`, `early_dispatch`), PE header fields, and vtable slots are NEVER relaxed.
+pub const MAX_RUNTIME_DETOURED_SITES: usize = 8;
 
 fn is_tls_read_prefix(b: &[u8]) -> bool {
     b.iter().enumerate().all(|(k, &x)| match k {
@@ -55,21 +61,126 @@ fn is_tls_read_prefix(b: &[u8]) -> bool {
     })
 }
 
-/// `call rel32; nop dword [rax+0]`: what Darner and VIctory leave in place of a TLS read.
-fn is_runtime_call_prefix(b: &[u8]) -> bool {
-    const NOP4: [u8; 4] = [0x0F, 0x1F, 0x40, 0x00];
-    b.iter().enumerate().all(|(k, &x)| match k {
-        0 => x == 0xE8,
-        1..=4 => true,
-        _ => x == NOP4[k - 5],
-    })
+/// 3-byte `mov r64, [r64]` TLS slot-0 dereference immediately following `mov r64, gs:[0x58]`
+/// (as in `ASSET_MANAGER` and `CURRENT_SCRIPT_READ`: `48 8B 00`).
+fn is_tls_slot0_deref(b: &[u8]) -> bool {
+    b.len() == 3
+        && matches!(b[0], 0x48 | 0x49 | 0x4C | 0x4D)
+        && b[1] == 0x8B
+        && (b[2] & 0xC0) == 0x00
+        && (b[2] & 0x07) != 0x04
+        && (b[2] & 0x07) != 0x05
+}
+
+/// Whether `b` is a sequence of standard x86-64 NOP instructions (`90`, `66 90`, `0F 1F ...`,
+/// `66 0F 1F ...`), or a prefix of one when truncated at the end of a site signature.
+fn is_x64_nop_sled(b: &[u8]) -> bool {
+    let mut i = 0;
+    while i < b.len() {
+        let rest = &b[i..];
+        if rest[0] == 0x90 {
+            i += 1;
+        } else if rest.starts_with(&[0x66, 0x90]) {
+            i += 2;
+        } else if rest.starts_with(&[0x0F, 0x1F, 0x00]) {
+            i += 3;
+        } else if rest.starts_with(&[0x0F, 0x1F, 0x40, 0x00]) {
+            i += 4;
+        } else if rest.starts_with(&[0x0F, 0x1F, 0x44, 0x00, 0x00]) {
+            i += 5;
+        } else if rest.starts_with(&[0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00]) {
+            i += 6;
+        } else if rest.starts_with(&[0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00]) {
+            i += 7;
+        } else if rest.starts_with(&[0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00]) {
+            i += 8;
+        } else if rest.starts_with(&[0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00]) {
+            i += 9;
+        } else {
+            // Allow a valid truncated NOP prefix only at the very end of the slice.
+            const NOPS: &[&[u8]] = &[
+                &[0x66, 0x90],
+                &[0x0F, 0x1F, 0x00],
+                &[0x0F, 0x1F, 0x40, 0x00],
+                &[0x0F, 0x1F, 0x44, 0x00, 0x00],
+                &[0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00],
+                &[0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00],
+                &[0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+                &[0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+            ];
+            return NOPS.iter().any(|n| rest.len() < n.len() && n.starts_with(rest));
+        }
+    }
+    true
+}
+
+/// What runtimes leave in place of a `mov r64, gs:[0x58]` TLS read (or its fused 12-byte
+/// `mov r64, gs:[0x58]; mov r64, [r64]` slot-0 dereference):
+/// - Darner / VIctory / stock LARP: `call rel32; <x64 nop padding>` (e.g. `E8 .. 0F 1F 40 00`).
+/// - LMB (`LARP_TLS_KEEP_INDEX=1` / `LARP_TLS_ELIDE=1`): in-place native/scaled GS TLS reads
+///   (`65 48|4C 8B ...`), REX.W `mov`/`lea`/`add` loads (`48|4C 8B|8D|03 ...`), or elided NOPs.
+fn is_runtime_tls_rewrite(b: &[u8]) -> bool {
+    if b.is_empty() {
+        return false;
+    }
+    // Classic `call rel32` followed by valid x64 NOP padding.
+    if b[0] == 0xE8 {
+        return b.len() <= 5 || is_x64_nop_sled(&b[5..]);
+    }
+    // LMB `LARP_TLS_ELIDE=1` pure NOP elision.
+    if is_x64_nop_sled(b) {
+        return true;
+    }
+    // LMB `LARP_TLS_KEEP_INDEX=1` / `scaled_native` / `slide_inlined` / `mixed_rewritten`:
+    // GS-prefixed native TLS read (`65 48|4C 8B|03 ...`) or REX.W `mov`/`lea`/`add`
+    // (`48|49|4C|4D 8B|8D|03 ...`). Never accepts JMP (`E9`/`EB`/`FF 25`) or INT3 (`CC`).
+    if b[0] == 0x65 {
+        return b.len() == 1
+            || (matches!(b[1], 0x48 | 0x49 | 0x4C | 0x4D)
+                && (b.len() == 2 || matches!(b[2], 0x8B | 0x03)));
+    }
+    if matches!(b[0], 0x48 | 0x49 | 0x4C | 0x4D) {
+        return b.len() >= 2 && matches!(b[1], 0x8B | 0x8D | 0x03);
+    }
+    false
+}
+
+/// Whether `b` begins with a standard x86-64 runtime detour/hook installed at a function's entry
+/// (e.g. LMB's `LARP_TTAS_SPINFIX` at `LOCK_ENTER @ 0x4b40`):
+/// - `E9 rel32` (5-byte relative JMP)
+/// - `FF 25 <disp32>` (6/14-byte indirect RIP-relative JMP)
+/// - `48|49 B8..BF <imm64> [41] FF E0..E7` (12/13-byte `mov r64, imm64; jmp r64`)
+/// - `E8 rel32` (5-byte relative CALL hook)
+/// - `EB rel8` (2-byte short JMP hotpatch)
+/// - `68 imm32 C3` (6-byte `push imm32; ret`)
+pub fn is_runtime_detour(b: &[u8]) -> bool {
+    if b.len() >= 5 && (b[0] == 0xE9 || b[0] == 0xE8) {
+        return true;
+    }
+    if b.len() >= 6 && b[0] == 0xFF && b[1] == 0x25 {
+        return true;
+    }
+    if b.len() >= 12 && b[0] == 0x48 && (0xB8..=0xBF).contains(&b[1]) && b[10] == 0xFF && (0xE0..=0xE7).contains(&b[11]) {
+        return true;
+    }
+    if b.len() >= 13 && b[0] == 0x49 && (0xB8..=0xBF).contains(&b[1]) && b[10] == 0x41 && b[11] == 0xFF && (0xE0..=0xE7).contains(&b[12]) {
+        return true;
+    }
+    if b.len() >= 6 && b[0] == 0x68 && b[5] == 0xC3 {
+        return true;
+    }
+    if b.len() >= 2 && b[0] == 0xEB {
+        return true;
+    }
+    false
 }
 
 /// Whether the code `got` is the code `want` as a runtime maps it: identical, except that a
-/// runtime may have rewritten each `mov r64, gs:[0x58]` (9 bytes) into `call <its TLS
-/// emulation>; nop dword [rax+0]` (9 bytes). The same holds in the game started from a patched
-/// executable; the runtime only ever calls the functions VIper pins, it never copies them. A
-/// signature that ends inside such an instruction compares the part it has.
+/// runtime may have rewritten each `mov r64, gs:[0x58]` (9 bytes, or 12 bytes when fused with
+/// `mov r64, [r64]`) into a call into its own TLS emulation or an in-place native/scaled TLS load
+/// (Darner, VIctory, LARP, LMB). The same holds in the game started from a patched executable; the
+/// runtime only ever calls the functions VIper pins, it never copies them. A signature that ends
+/// inside such an instruction compares the part it has.
 pub fn same_code(want: &[u8], got: &[u8]) -> bool {
     if want.len() != got.len() {
         return false;
@@ -80,10 +191,23 @@ pub fn same_code(want: &[u8], got: &[u8]) -> bool {
             i += 1;
             continue;
         }
-        // A rewritten TLS read that covers byte `i`, starting at or before it.
+        // Check a fused 12-byte `mov r64, gs:[0x58]; mov r64, [r64]` rewrite first (LMB
+        // `LARP_TLS_KEEP_INDEX=1` / `LARP_TLS_ELIDE=1` on `ASSET_MANAGER` / `CURRENT_SCRIPT_READ`).
+        const TLS_FUSED_LEN: usize = TLS_READ_LEN + 3;
+        for j in (i.saturating_sub(TLS_FUSED_LEN - 1)..=i).rev() {
+            if j + TLS_FUSED_LEN <= want.len()
+                && is_tls_read_prefix(&want[j..j + TLS_READ_LEN])
+                && is_tls_slot0_deref(&want[j + TLS_READ_LEN..j + TLS_FUSED_LEN])
+                && is_runtime_tls_rewrite(&got[j..j + TLS_FUSED_LEN])
+            {
+                i = j + TLS_FUSED_LEN;
+                continue 'outer;
+            }
+        }
+        // A rewritten 9-byte `mov r64, gs:[0x58]` TLS read that covers byte `i`.
         for j in (i.saturating_sub(TLS_READ_LEN - 1)..=i).rev() {
             let n = (want.len() - j).min(TLS_READ_LEN);
-            if is_tls_read_prefix(&want[j..j + n]) && is_runtime_call_prefix(&got[j..j + n]) {
+            if is_tls_read_prefix(&want[j..j + n]) && is_runtime_tls_rewrite(&got[j..j + n]) {
                 i = j + n;
                 continue 'outer;
             }
@@ -97,7 +221,15 @@ pub fn same_code(want: &[u8], got: &[u8]) -> bool {
 /// known site compared with [`same_code`], except the two hook sites, which must hold exactly the
 /// expected bytes (they are copied into the trampoline and overwritten). Each vtable slot holds its
 /// target relocated to `base`, or still at the preferred base when the runtime relocates later.
-pub fn verify_mapped(build: &Build, img: &dyn Image, base: u64) -> Result<(), Mismatch> {
+///
+/// Up to [`MAX_RUNTIME_DETOURED_SITES`] non-hook helper sites may carry a runtime-installed x86-64
+/// detour (e.g. LMB's `LARP_TTAS_SPINFIX` at `LOCK_ENTER @ 0x4b40`), reported via `on_detour`.
+pub fn verify_mapped_with_detours(
+    build: &Build,
+    img: &dyn Image,
+    base: u64,
+    on_detour: &mut dyn FnMut(Site),
+) -> Result<usize, Mismatch> {
     let header = img.read(0, 0x400).ok_or(Mismatch::Timestamp { found: 0 })?;
     if !header_matches(build, header) {
         let nt = u32::from_le_bytes(header[0x3C..0x40].try_into().unwrap()) as usize;
@@ -123,9 +255,14 @@ pub fn verify_mapped(build: &Build, img: &dyn Image, base: u64) -> Result<(), Mi
     if build.early_dispatch.is_known() && build.early_dispatch.kind != HookKind::Branch {
         return Err(Mismatch::HookShape(build.early_dispatch.site));
     }
+    let mut detoured = 0usize;
     for s in build.sites.iter().filter(|s| s.is_known()) {
         match img.read(s.rva, s.bytes.len()) {
             Some(b) if same_code(s.bytes, b) => {}
+            Some(b) if is_runtime_detour(b) && detoured < MAX_RUNTIME_DETOURED_SITES => {
+                detoured += 1;
+                on_detour(*s);
+            }
             _ => return Err(Mismatch::Site(*s)),
         }
     }
@@ -138,7 +275,12 @@ pub fn verify_mapped(build: &Build, img: &dyn Image, base: u64) -> Result<(), Mi
             return Err(Mismatch::VtableSlot { slot: *v, found });
         }
     }
-    Ok(())
+    Ok(detoured)
+}
+
+/// [`verify_mapped_with_detours`] ignoring the list of runtime-detoured non-hook sites.
+pub fn verify_mapped(build: &Build, img: &dyn Image, base: u64) -> Result<(), Mismatch> {
+    verify_mapped_with_detours(build, img, base, &mut |_| {}).map(|_| ())
 }
 
 /// Whether the import slot holds a bound function rather than what the file has there (the RVA

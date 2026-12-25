@@ -176,6 +176,90 @@ fn same_code_cases() {
 }
 
 #[test]
+fn accepts_lmb_tls_keep_index_and_tls_elide_rewrites() {
+    // LOCK_ENTER @ 0x4b40 ends with a 6-byte prefix of `mov rax, gs:[0x58]`.
+    let lock_enter: [u8; 24] = [
+        0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x69, 0x1C, 0x48, 0x8B, 0x19,
+        0x65, 0x48, 0x8B, 0x04, 0x25, 0x58,
+    ];
+    // LMB `LARP_TLS_KEEP_INDEX=1` (`scaled_native`): GS-prefixed native TLS load with different offset.
+    let mut scaled_native = lock_enter;
+    scaled_native[18..24].copy_from_slice(&[0x65, 0x48, 0x8B, 0x04, 0x25, 0x30]);
+    assert!(same_code(&lock_enter, &scaled_native), "LMB scaled_native GS TLS load");
+
+    // LMB `LARP_TLS_ELIDE=1`: NOP elision over the TLS read.
+    let mut elided = lock_enter;
+    elided[18..24].copy_from_slice(&[0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00]);
+    assert!(same_code(&lock_enter, &elided), "LMB elided NOP TLS read");
+
+    // Fused 12-byte `mov rax, gs:[0x58]; mov rax, [rax]` (ASSET_MANAGER / CURRENT_SCRIPT_READ).
+    let asset_mgr: [u8; 21] = [
+        0x56, 0x48, 0x83, 0xEC, 0x20, //
+        0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, // mov rax, gs:[0x58]
+        0x48, 0x8B, 0x00, // mov rax, [rax]
+        0x80, 0xB8, 0xF8, 0x07, // cmp byte ptr [rax+0x7f8], ...
+    ];
+    let mut fused_call = asset_mgr;
+    fused_call[5..17].copy_from_slice(&[0xE8, 0x11, 0x22, 0x33, 0x44, 0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00]);
+    assert!(same_code(&asset_mgr, &fused_call), "fused 12-byte call+nop7");
+
+    let mut fused_native = asset_mgr;
+    fused_native[5..17].copy_from_slice(&[0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x40]);
+    assert!(same_code(&asset_mgr, &fused_native), "fused 12-byte native scaled slot load");
+
+    // Arbitrary non-TLS corruption in the prologue is still rejected.
+    let mut corrupt = lock_enter;
+    corrupt[0] = 0xCC;
+    assert!(!same_code(&lock_enter, &corrupt));
+}
+
+#[test]
+fn verifies_runtime_detoured_helper_sites_up_to_limit_while_keeping_hooks_strict() {
+    let b = build();
+    // 5-byte relative JMP (`E9 rel32`) at a non-hook helper site (like LMB's `LARP_TTAS_SPINFIX` at `LOCK_ENTER`).
+    let mut m = mapped();
+    m.0[0x3000..0x3005].copy_from_slice(&[0xE9, 0x10, 0x20, 0x30, 0x00]);
+    let mut seen = Vec::new();
+    let count = verify_mapped_with_detours(&b, &m, BASE, &mut |s| seen.push(s.name)).unwrap();
+    assert_eq!(count, 2); // TLS_FN and TLS_CUT both live at 0x3000
+    assert_eq!(seen, ["TLS_FN", "TLS_CUT"]);
+
+    // 14-byte indirect JMP (`FF 25 00 00 00 00 <abs64>`) at a non-hook helper site.
+    let mut m2 = mapped();
+    m2.0[0x3000..0x3014].copy_from_slice(&[
+        0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90,
+        0x90, 0x90,
+    ]);
+    assert_eq!(verify_mapped(&b, &m2, BASE), Ok(()));
+
+    // 12-byte `mov rax, imm64; jmp rax` (`48 B8 <imm64> FF E0`).
+    let mut m3 = mapped();
+    m3.0[0x3000..0x300C].copy_from_slice(&[0x48, 0xB8, 1, 2, 3, 4, 5, 6, 7, 8, 0xFF, 0xE0]);
+    assert_eq!(verify_mapped(&b, &m3, BASE), Ok(()));
+
+    // Detour at `input_dispatch` or `early_dispatch` is STILL strictly rejected!
+    let mut m_hook = mapped();
+    m_hook.0[0x1230..0x1235].copy_from_slice(&[0xE9, 0x10, 0x20, 0x30, 0x00]);
+    assert_eq!(verify_mapped(&b, &m_hook, BASE), Err(Mismatch::Site(INPUT)));
+
+    // Exceeding `MAX_RUNTIME_DETOURED_SITES` is rejected.
+    static MANY: [Site; 9] = [
+        Site { name: "S0", rva: 0x3000, bytes: &TLS_FN_BYTES },
+        Site { name: "S1", rva: 0x3000, bytes: &TLS_FN_BYTES },
+        Site { name: "S2", rva: 0x3000, bytes: &TLS_FN_BYTES },
+        Site { name: "S3", rva: 0x3000, bytes: &TLS_FN_BYTES },
+        Site { name: "S4", rva: 0x3000, bytes: &TLS_FN_BYTES },
+        Site { name: "S5", rva: 0x3000, bytes: &TLS_FN_BYTES },
+        Site { name: "S6", rva: 0x3000, bytes: &TLS_FN_BYTES },
+        Site { name: "S7", rva: 0x3000, bytes: &TLS_FN_BYTES },
+        Site { name: "S8", rva: 0x3000, bytes: &TLS_FN_BYTES },
+    ];
+    let mut b_many = build();
+    b_many.sites = &MANY;
+    assert_eq!(verify_mapped(&b_many, &m, BASE), Err(Mismatch::Site(MANY[8])));
+}
+
+#[test]
 fn bound_slots() {
     assert!(!slot_is_bound(0x0679_85F6, 0x0B06_D000), "the name's RVA, as in the file");
     assert!(!slot_is_bound(0, 0x0B06_D000));
