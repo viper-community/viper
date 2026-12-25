@@ -1135,12 +1135,20 @@ fn run() -> u32 {
         loop {
             let img = Mapped::new(base, game::SIZE_OF_IMAGE as usize);
             let sites = site_ok(&img, &b.input_dispatch.site) && site_ok(&img, &b.early_dispatch.site);
+            let mut detoured: Vec<&'static str> = Vec::new();
             let check = if sites {
-                vl::verify_mapped(b, &img, base as u64).err()
+                vl::verify_mapped_with_detours(b, &img, base as u64, &mut |s| detoured.push(s.name)).err()
             } else {
                 None
             };
             if sites && check.is_none() {
+                if !detoured.is_empty() {
+                    log!(
+                        "tolerated {} runtime-detoured non-hook site(s): {}",
+                        detoured.len(),
+                        detoured.join(", ")
+                    );
+                }
                 break 'search (base, img, t1);
             }
             // A copy outside an image mapping: move to the image as soon as one appears.
