@@ -44,10 +44,12 @@ pub fn header_matches(build: &Build, header: &[u8]) -> bool {
 /// in-place native/scaled TLS load (LMB `LARP_TLS_KEEP_INDEX=1` / `LARP_TLS_ELIDE=1`).
 const TLS_READ_LEN: usize = 9;
 
-/// Maximum number of non-hook helper sites in `build.sites` that may carry a runtime-installed
-/// x86-64 detour (e.g. LMB's `LARP_TTAS_SPINFIX` at `LOCK_ENTER @ 0x4b40`). Hook sites
-/// (`input_dispatch`, `early_dispatch`), PE header fields, and vtable slots are NEVER relaxed.
-pub const MAX_RUNTIME_DETOURED_SITES: usize = 8;
+/// Maximum number of non-hook helper/native sites in `build.sites` that may carry a
+/// runtime- or mod-installed x86-64 detour (e.g. LMB's `LARP_TTAS_SPINFIX` at `LOCK_ENTER`,
+/// or native LARP mods loaded before `viper_asi.dll` hooking script natives like `PLAYER_PED_ID`).
+/// Hook sites (`input_dispatch`, `early_dispatch`), PE header fields, and vtable slots are NEVER
+/// relaxed.
+pub const MAX_RUNTIME_DETOURED_SITES: usize = 64;
 
 fn is_tls_read_prefix(b: &[u8]) -> bool {
     b.iter().enumerate().all(|(k, &x)| match k {
@@ -167,6 +169,10 @@ pub fn is_runtime_detour(b: &[u8]) -> bool {
         return true;
     }
     if b.len() >= 6 && b[0] == 0x68 && b[5] == 0xC3 {
+        return true;
+    }
+    // 14-byte `push lo32; mov dword ptr [rsp+4], hi32; ret` (also when site slice is 9..13 bytes)
+    if b.len() >= 9 && b[0] == 0x68 && b[5..9] == [0xC7, 0x44, 0x24, 0x04] && (b.len() < 14 || b[13] == 0xC3) {
         return true;
     }
     if b.len() >= 2 && b[0] == 0xEB {

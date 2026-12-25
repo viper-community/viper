@@ -243,20 +243,18 @@ fn verifies_runtime_detoured_helper_sites_up_to_limit_while_keeping_hooks_strict
     assert_eq!(verify_mapped(&b, &m_hook, BASE), Err(Mismatch::Site(INPUT)));
 
     // Exceeding `MAX_RUNTIME_DETOURED_SITES` is rejected.
-    static MANY: [Site; 9] = [
-        Site { name: "S0", rva: 0x3000, bytes: &TLS_FN_BYTES },
-        Site { name: "S1", rva: 0x3000, bytes: &TLS_FN_BYTES },
-        Site { name: "S2", rva: 0x3000, bytes: &TLS_FN_BYTES },
-        Site { name: "S3", rva: 0x3000, bytes: &TLS_FN_BYTES },
-        Site { name: "S4", rva: 0x3000, bytes: &TLS_FN_BYTES },
-        Site { name: "S5", rva: 0x3000, bytes: &TLS_FN_BYTES },
-        Site { name: "S6", rva: 0x3000, bytes: &TLS_FN_BYTES },
-        Site { name: "S7", rva: 0x3000, bytes: &TLS_FN_BYTES },
-        Site { name: "S8", rva: 0x3000, bytes: &TLS_FN_BYTES },
-    ];
+    static MANY: [Site; MAX_RUNTIME_DETOURED_SITES + 1] =
+        [Site { name: "S", rva: 0x3000, bytes: &TLS_FN_BYTES }; MAX_RUNTIME_DETOURED_SITES + 1];
     let mut b_many = build();
     b_many.sites = &MANY;
-    assert_eq!(verify_mapped(&b_many, &m, BASE), Err(Mismatch::Site(MANY[8])));
+    assert_eq!(verify_mapped(&b_many, &m, BASE), Err(Mismatch::Site(MANY[MAX_RUNTIME_DETOURED_SITES])));
+
+    // 14-byte `push lo32; mov [rsp+4], hi32; ret` detour is also recognized.
+    let mut m4 = mapped();
+    m4.0[0x3000..0x300E].copy_from_slice(&[
+        0x68, 0x78, 0x56, 0x34, 0x12, 0xC7, 0x44, 0x24, 0x04, 0xF0, 0xDE, 0xBC, 0x9A, 0xC3,
+    ]);
+    assert_eq!(verify_mapped(&b, &m4, BASE), Ok(()));
 }
 
 #[test]
