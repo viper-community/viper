@@ -35,6 +35,79 @@ const STATE_DISABLED: u8 = 1;
 const STATE_BUILTIN: u8 = 2;
 const STATE_EXTERNAL: u8 = 3;
 const STATE_FAILED: u8 = 4;
+const STATE_PENDING: u8 = 5;
+
+/// How long after the runtime binds the game's imports we wait before booting built-in
+/// `vise_core.dll`, giving external VISE loaders (e.g. VODKA's other `mods/*.dll` or an external
+/// injector / proxy worker thread) time to finish loading first.
+pub const SETTLE_AFTER_BOUND_MS: u64 = 1_500;
+/// Maximum time to wait for `slot_is_bound` before booting built-in `vise_core.dll` anyway
+/// (guards against runtimes that don't flip the tracked import slot).
+pub const MAX_WAIT_UNBOUND_MS: u64 = 5_000;
+
+/// Decision returned by [`DeferredViseBoot::poll`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeferredViseDecision {
+    /// No deferred boot is pending (already settled or not requested).
+    Done,
+    /// Keep waiting for imports to bind and the settle window to elapse.
+    Wait,
+    /// External VISE appeared during the settle window — yield and never boot built-in VISE.
+    YieldExternal,
+    /// Settle window elapsed with no external VISE detected — safe to boot built-in VISE now.
+    BootBuiltin,
+}
+
+/// Race-free state machine that defers booting built-in `<home>\vise\vise_core.dll` until after
+/// the runtime binds the game's imports and a short settle window elapses without an external VISE
+/// appearing in the process.
+#[derive(Clone, Copy, Debug)]
+pub struct DeferredViseBoot {
+    pending: bool,
+    first_poll_ms: Option<u64>,
+    bound_at_ms: Option<u64>,
+}
+
+impl DeferredViseBoot {
+    pub const fn new(pending: bool) -> Self {
+        Self {
+            pending,
+            first_poll_ms: None,
+            bound_at_ms: None,
+        }
+    }
+
+    pub const fn is_pending(&self) -> bool {
+        self.pending
+    }
+
+    pub fn poll(
+        &mut self,
+        now_ms: u64,
+        imports_bound: bool,
+        external_detected: bool,
+    ) -> DeferredViseDecision {
+        if !self.pending {
+            return DeferredViseDecision::Done;
+        }
+        if external_detected {
+            self.pending = false;
+            return DeferredViseDecision::YieldExternal;
+        }
+        let first = *self.first_poll_ms.get_or_insert(now_ms);
+        if imports_bound {
+            let bound_at = *self.bound_at_ms.get_or_insert(now_ms);
+            if now_ms.saturating_sub(bound_at) >= SETTLE_AFTER_BOUND_MS {
+                self.pending = false;
+                return DeferredViseDecision::BootBuiltin;
+            }
+        } else if now_ms.saturating_sub(first) >= MAX_WAIT_UNBOUND_MS {
+            self.pending = false;
+            return DeferredViseDecision::BootBuiltin;
+        }
+        DeferredViseDecision::Wait
+    }
+}
 
 static VISE_STATE: AtomicU8 = AtomicU8::new(STATE_NONE);
 static BUILTIN_MODULE: AtomicUsize = AtomicUsize::new(0);
@@ -46,6 +119,11 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(core::iter::once(0)).collect()
 }
 
+/// Marks external VISE as active (e.g. when detected during the post-bind settle window).
+pub fn mark_external() {
+    VISE_STATE.store(STATE_EXTERNAL, Ordering::Release);
+}
+
 /// Returns the current VISE state string for `StatusFile.vise_state`.
 #[allow(dead_code)]
 pub fn state_str() -> &'static str {
@@ -53,6 +131,7 @@ pub fn state_str() -> &'static str {
         STATE_BUILTIN => "builtin",
         STATE_EXTERNAL => "external",
         STATE_FAILED => "failed",
+        STATE_PENDING => "pending",
         _ => "disabled",
     }
 }
@@ -64,24 +143,59 @@ pub fn boot_marker_present(home: &str) -> bool {
 }
 
 /// Whether an external VISE (not booted by VIper) is already present in this process:
-/// either `vise_core.dll` is already loaded or `xinput1_4.dll` exports VISE's proxy API.
+/// - any known VISE core/loader module is already loaded in this process (in-process PEB check,
+///   zero disk probing so deselected external VISE files on disk never cause false positives), or
+/// - a loaded proxy DLL (`xinput1_4.dll`, `dinput8.dll`, `version.dll`, `winmm.dll`) exports
+///   VISE's proxy/bootstrap API without VIper's own `viper_xinput_get_suppress_mask`.
 pub fn detect_external_vise() -> bool {
     if BUILTIN_MODULE.load(Ordering::Acquire) != 0 {
         return false;
     }
-    let core_name = wide("vise_core.dll");
-    if unsafe { !GetModuleHandleW(core_name.as_ptr()).is_null() } {
-        return true;
-    }
-    let xinput_name = wide("xinput1_4.dll");
-    let xinput = unsafe { GetModuleHandleW(xinput_name.as_ptr()) };
-    if !xinput.is_null() {
-        let sym = unsafe { GetProcAddress(xinput, b"vise_xinput_get_suppress_mask\0".as_ptr()) };
-        if sym != 0 {
+    for module_name in ["vise_core.dll", "vise.dll", "vise_loader.dll", "vise_asi.dll"] {
+        let w = wide(module_name);
+        if unsafe { !GetModuleHandleW(w.as_ptr()).is_null() } {
             return true;
         }
     }
+    for proxy_name in ["xinput1_4.dll", "dinput8.dll", "version.dll", "winmm.dll"] {
+        let w = wide(proxy_name);
+        let h = unsafe { GetModuleHandleW(w.as_ptr()) };
+        if !h.is_null() {
+            let has_viper =
+                unsafe { GetProcAddress(h, b"viper_xinput_get_suppress_mask\0".as_ptr()) } != 0;
+            if has_viper {
+                continue;
+            }
+            let has_vise =
+                unsafe { GetProcAddress(h, b"vise_xinput_get_suppress_mask\0".as_ptr()) } != 0
+                    || unsafe { GetProcAddress(h, b"vise_core_bootstrap\0".as_ptr()) } != 0
+                    || unsafe { GetProcAddress(h, b"vise_core_reload_plugin\0".as_ptr()) } != 0;
+            if has_vise {
+                return true;
+            }
+        }
+    }
     false
+}
+
+/// Early probe called when the game image is verified (before imports bind).
+/// Returns `(initial_vise_state, defer_builtin_boot)`:
+/// - `("external", false)` if external VISE is already loaded,
+/// - `("disabled", false)` if `<home>\vise\.viper-boot` is not present,
+/// - `("pending", true)` to defer booting built-in `vise_core.dll` until after imports bind +
+///   [`SETTLE_AFTER_BOUND_MS`] so an external VISE loaded after `viper_asi.dll` always wins cleanly.
+pub fn probe_on_start(home: &str) -> (&'static str, bool) {
+    if detect_external_vise() {
+        VISE_STATE.store(STATE_EXTERNAL, Ordering::Release);
+        crate::log("vise: external VISE detected - built-in VISE disabled");
+        return ("external", false);
+    }
+    if !boot_marker_present(home) {
+        VISE_STATE.store(STATE_DISABLED, Ordering::Release);
+        return ("disabled", false);
+    }
+    VISE_STATE.store(STATE_PENDING, Ordering::Release);
+    ("pending", true)
 }
 
 /// Boots built-in `<home>\vise\vise_core.dll` if not already loaded.
@@ -212,4 +326,53 @@ fn trigger_reload(module: usize) -> bool {
     // SAFETY: `vise_core_reload_plugin(NULL)` queues a reload of all reloadable plugins.
     let reload_fn: ViseCoreReloadPluginFn = unsafe { core::mem::transmute(sym) };
     unsafe { reload_fn(core::ptr::null()) != 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_vise_boot_yields_when_external_vise_loads_after_imports_bind() {
+        // Replays draythianna.com's vodka-continued.exe timeline:
+        // +338 ms game found (imports unbound), +577 ms imports bind, +700 ms external VISE loads.
+        let mut d = DeferredViseBoot::new(true);
+        assert_eq!(d.poll(338, false, false), DeferredViseDecision::Wait);
+        assert_eq!(d.poll(577, true, false), DeferredViseDecision::Wait);
+        assert_eq!(d.poll(700, true, true), DeferredViseDecision::YieldExternal);
+        assert!(!d.is_pending());
+        assert_eq!(d.poll(3000, true, false), DeferredViseDecision::Done);
+    }
+
+    #[test]
+    fn deferred_vise_boot_boots_builtin_after_settle_window_when_no_external_vise() {
+        let mut d = DeferredViseBoot::new(true);
+        assert_eq!(d.poll(338, false, false), DeferredViseDecision::Wait);
+        assert_eq!(d.poll(577, true, false), DeferredViseDecision::Wait);
+        assert_eq!(
+            d.poll(577 + SETTLE_AFTER_BOUND_MS - 1, true, false),
+            DeferredViseDecision::Wait
+        );
+        assert_eq!(
+            d.poll(577 + SETTLE_AFTER_BOUND_MS, true, false),
+            DeferredViseDecision::BootBuiltin
+        );
+        assert!(!d.is_pending());
+        assert_eq!(d.poll(5000, true, false), DeferredViseDecision::Done);
+    }
+
+    #[test]
+    fn deferred_vise_boot_falls_back_if_imports_never_report_bound() {
+        let mut d = DeferredViseBoot::new(true);
+        assert_eq!(d.poll(100, false, false), DeferredViseDecision::Wait);
+        assert_eq!(
+            d.poll(100 + MAX_WAIT_UNBOUND_MS - 1, false, false),
+            DeferredViseDecision::Wait
+        );
+        assert_eq!(
+            d.poll(100 + MAX_WAIT_UNBOUND_MS, false, false),
+            DeferredViseDecision::BootBuiltin
+        );
+        assert!(!d.is_pending());
+    }
 }

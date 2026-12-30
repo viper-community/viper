@@ -1167,13 +1167,16 @@ fn run() -> u32 {
     };
     log!("{} checked: every signature matches ({} ms)", b.name, now_ms() - t1);
 
-    // Prepare per-mod key interception before VISE loads plugins, then bind again right after
-    // VISE finishes booting so newly loaded `.asi` plugins get their IATs/ViceHook wrapped.
+    // Prepare per-mod key interception before VISE loads plugins.
     keyremap::init(&s.home);
 
-    // Boot built-in VISE (or detect & yield to an external VISE like VODKA) right as the
-    // verified game image is ready, before the title executes.
-    st.vise_state = vise::maybe_boot_on_start(&s.home);
+    // Probe for an already-loaded external VISE (e.g. VODKA's `xinput1_4.dll` proxy) right as the
+    // verified game image is ready. Built-in `<home>\vise\vise_core.dll` boot is deferred until
+    // after the runtime binds the game's imports + settle window so an external VISE loaded after
+    // `viper_asi.dll` (e.g. `vodka-continued.exe`) always wins cleanly without double-booting.
+    let (vise_st, vise_defer) = vise::probe_on_start(&s.home);
+    st.vise_state = vise_st;
+    let mut deferred_vise = vise::DeferredViseBoot::new(vise_defer);
     keyremap::reload(&s.home);
 
     // 4. The code page.
@@ -1355,6 +1358,28 @@ fn run() -> u32 {
         if !bound_logged && vl::slot_is_bound(unsafe { core::ptr::read_volatile(imports[0] as *const u64) }, game::SIZE_OF_IMAGE) {
             bound_logged = true;
             log!("the runtime bound the game's imports ({} ms after the hooks)", now_ms() - t2);
+        }
+        if deferred_vise.is_pending() {
+            match deferred_vise.poll(now_ms(), bound_logged, vise::detect_external_vise()) {
+                vise::DeferredViseDecision::YieldExternal => {
+                    vise::mark_external();
+                    st.vise_state = "external";
+                    keyremap::reload(&s.home);
+                    log!("vise: external VISE detected before built-in boot - built-in VISE disabled");
+                    st.write(&status_dir);
+                }
+                vise::DeferredViseDecision::BootBuiltin => {
+                    st.vise_state = vise::maybe_boot_on_start(&s.home);
+                    keyremap::reload(&s.home);
+                    st.write(&status_dir);
+                }
+                vise::DeferredViseDecision::Wait | vise::DeferredViseDecision::Done => {}
+            }
+        } else if st.vise_state != "external" && vise::detect_external_vise() {
+            vise::mark_external();
+            st.vise_state = "external";
+            keyremap::reload(&s.home);
+            st.write(&status_dir);
         }
         for p in [Some(patches.0), patches.1].into_iter().flatten() {
             let now = unsafe { core::ptr::read_volatile(p.at as *const u64) };
