@@ -1173,7 +1173,7 @@ fn run() -> u32 {
 
     // Boot built-in VISE (or detect & yield to an external VISE like VODKA) right as the
     // verified game image is ready, before the title executes.
-    st.vise_state = vise::maybe_boot_on_start(&s.home);
+    st.vise_state = vise::maybe_boot_on_start(&s.home, &st.runtime_exe);
     keyremap::reload(&s.home);
 
     // 4. The code page.
@@ -1348,6 +1348,7 @@ fn run() -> u32 {
         unsafe { Sleep(20) };
         if now_ms() >= next_beat {
             next_beat = now_ms() + 5000;
+            let _ = vise::check_late_external_and_yield(&s.home);
             st.mods_loaded = hot::live_mods_snapshot().into_iter().map(|m| m.file).collect();
             st.vise_state = vise::state_str();
             st.write(&status_dir);
@@ -1382,6 +1383,7 @@ fn run() -> u32 {
     log!("hook sites unchanged for {} s; heartbeat every 5 s from now on", WATCH_MS / 1000);
     loop {
         unsafe { Sleep(5000) };
+        let _ = vise::check_late_external_and_yield(&s.home);
         st.mods_loaded = hot::live_mods_snapshot().into_iter().map(|m| m.file).collect();
         st.vise_state = vise::state_str();
         st.write(&status_dir);
