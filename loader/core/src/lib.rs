@@ -1170,11 +1170,11 @@ fn run() -> u32 {
     // Prepare per-mod key interception before VISE loads plugins.
     keyremap::init(&s.home);
 
-    // Probe for an already-loaded external VISE (e.g. VODKA's `xinput1_4.dll` proxy) right as the
-    // verified game image is ready. Built-in `<home>\vise\vise_core.dll` boot is deferred until
-    // after the runtime binds the game's imports + settle window so an external VISE loaded after
-    // `viper_asi.dll` (e.g. `vodka-continued.exe`) always wins cleanly without double-booting.
-    let (vise_st, vise_defer) = vise::probe_on_start(&s.home);
+    // Probe for external VISE (PEB + on-disk pre-flight check) right as the verified game image is
+    // ready. Built-in `<home>\vise\vise_core.dll` boot is deferred until after the runtime binds
+    // the game's imports + settle window so an external VISE loaded after `viper_asi.dll` (e.g.
+    // `vodka-continued.exe`) always wins cleanly without double-booting.
+    let (vise_st, vise_defer) = vise::probe_on_start(&s.home, &st.runtime_exe);
     st.vise_state = vise_st;
     let mut deferred_vise = vise::DeferredViseBoot::new(vise_defer);
     keyremap::reload(&s.home);
@@ -1351,6 +1351,7 @@ fn run() -> u32 {
         unsafe { Sleep(20) };
         if now_ms() >= next_beat {
             next_beat = now_ms() + 5000;
+            let _ = vise::check_late_external_and_yield(&s.home);
             st.mods_loaded = hot::live_mods_snapshot().into_iter().map(|m| m.file).collect();
             st.vise_state = vise::state_str();
             st.write(&status_dir);
@@ -1360,7 +1361,11 @@ fn run() -> u32 {
             log!("the runtime bound the game's imports ({} ms after the hooks)", now_ms() - t2);
         }
         if deferred_vise.is_pending() {
-            match deferred_vise.poll(now_ms(), bound_logged, vise::detect_external_vise()) {
+            match deferred_vise.poll(
+                now_ms(),
+                bound_logged,
+                vise::detect_external_vise(&s.home, &st.runtime_exe).is_some(),
+            ) {
                 vise::DeferredViseDecision::YieldExternal => {
                     vise::mark_external();
                     st.vise_state = "external";
@@ -1369,13 +1374,14 @@ fn run() -> u32 {
                     st.write(&status_dir);
                 }
                 vise::DeferredViseDecision::BootBuiltin => {
-                    st.vise_state = vise::maybe_boot_on_start(&s.home);
+                    st.vise_state = vise::maybe_boot_on_start(&s.home, &st.runtime_exe);
                     keyremap::reload(&s.home);
                     st.write(&status_dir);
                 }
                 vise::DeferredViseDecision::Wait | vise::DeferredViseDecision::Done => {}
             }
-        } else if st.vise_state != "external" && vise::detect_external_vise() {
+        } else if st.vise_state != "external" && vise::detect_external_vise(&s.home, &st.runtime_exe).is_some() {
+            let _ = vise::check_late_external_and_yield(&s.home);
             vise::mark_external();
             st.vise_state = "external";
             keyremap::reload(&s.home);
@@ -1407,6 +1413,7 @@ fn run() -> u32 {
     log!("hook sites unchanged for {} s; heartbeat every 5 s from now on", WATCH_MS / 1000);
     loop {
         unsafe { Sleep(5000) };
+        let _ = vise::check_late_external_and_yield(&s.home);
         st.mods_loaded = hot::live_mods_snapshot().into_iter().map(|m| m.file).collect();
         st.vise_state = vise::state_str();
         st.write(&status_dir);
