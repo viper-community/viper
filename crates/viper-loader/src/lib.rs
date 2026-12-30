@@ -791,3 +791,153 @@ mod beta_log_helper_tests {
         assert_eq!(&buf, b"0123456789abcdef");
     }
 }
+
+// =================================================================================================
+// External VISE detection helpers (shared with `loader/core/src/vise.rs`, allocation-free)
+// =================================================================================================
+
+/// UTF-16LE encoding of `"VISE_XINPUT_NO_BOOTSTRAP\0"` embedded in genuine VISE `xinput1_4.dll` proxies.
+const VISE_PROXY_UTF16_FLAG: [u8; 50] = [
+    b'V', 0, b'I', 0, b'S', 0, b'E', 0, b'_', 0, b'X', 0, b'I', 0, b'N', 0, b'P', 0, b'U', 0,
+    b'T', 0, b'_', 0, b'N', 0, b'O', 0, b'_', 0, b'B', 0, b'O', 0, b'O', 0, b'T', 0, b'S', 0,
+    b'T', 0, b'R', 0, b'A', 0, b'P', 0, 0, 0,
+];
+
+/// Whether `bytes` is a genuine external VISE `xinput1_4.dll` entry proxy (same signature check
+/// VODKA and `viper-patch::vise::is_vise_proxy` use).
+pub fn is_vise_proxy_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 64 || bytes.len() > 16 * 1024 * 1024 || &bytes[..2] != b"MZ" {
+        return false;
+    }
+    let bootstrap = b"vise_core_bootstrap\0";
+    let has_bootstrap = bytes.windows(bootstrap.len()).any(|w| w == bootstrap);
+    let has_flag = bytes
+        .windows(VISE_PROXY_UTF16_FLAG.len())
+        .any(|w| w == VISE_PROXY_UTF16_FLAG);
+    has_bootstrap && has_flag
+}
+
+/// Parses a VISE boolean environment flag (`VISE_XINPUT_NO_BOOTSTRAP`, `VISE_DISABLE_BOOTSTRAP`)
+/// matching `adapters/xinput1_4/proxy.cpp::is_env_flag_enabled`.
+pub fn vise_env_flag_enabled(val: Option<&str>) -> bool {
+    let Some(raw) = val else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    !(trimmed.eq_ignore_ascii_case("0")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("no"))
+}
+
+/// Returns the parent directory slice of a Windows path (without trailing separator, except drive
+/// roots like `C:\`).
+pub fn win_parent_dir(path: &str) -> &str {
+    let trimmed = path.trim_end_matches(|c| c == '\\' || c == '/');
+    let Some(sep) = trimmed.rfind(|c| c == '\\' || c == '/') else {
+        return "";
+    };
+    if sep == 2 && trimmed.as_bytes().get(1) == Some(&b':') {
+        &trimmed[..3]
+    } else {
+        &trimmed[..sep]
+    }
+}
+
+/// Strips optional Windows extended-length prefix (`\\?\` or `\??\`) and trailing separators.
+fn strip_win_path_decorations(path: &str) -> &str {
+    let p = path
+        .strip_prefix("\\\\?\\")
+        .or_else(|| path.strip_prefix("\\??\\"))
+        .unwrap_or(path);
+    let trimmed = p.trim_end_matches(|c| c == '\\' || c == '/');
+    if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+        // Keep drive root comparable whether caller passed `C:\` or `C:`.
+        trimmed
+    } else {
+        trimmed
+    }
+}
+
+/// Case-insensitive Windows path comparison normalizing `/` vs `\`, optional `\\?\` prefix, and
+/// trailing slashes.
+pub fn same_win_path(a: &str, b: &str) -> bool {
+    let a = strip_win_path_decorations(a).as_bytes();
+    let b = strip_win_path_decorations(b).as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).all(|(&ca, &cb)| {
+        let na = if ca == b'/' { b'\\' } else { ca.to_ascii_lowercase() };
+        let nb = if cb == b'/' { b'\\' } else { cb.to_ascii_lowercase() };
+        na == nb
+    })
+}
+
+/// Whether `base_name` is a known non-xinput external VISE host adapter DLL.
+pub fn is_known_external_vise_adapter(base_name: &str) -> bool {
+    base_name.eq_ignore_ascii_case("vise_kelvaroq_hook.dll")
+}
+
+#[cfg(test)]
+mod vise_helper_tests {
+    use super::*;
+
+    #[test]
+    fn detects_vise_proxy_signature_and_rejects_foreign_dlls() {
+        let mut proxy = vec![0u8; 128];
+        proxy[0] = b'M';
+        proxy[1] = b'Z';
+        proxy.extend_from_slice(b"vise_core_bootstrap\0");
+        proxy.extend_from_slice(&VISE_PROXY_UTF16_FLAG);
+        assert!(is_vise_proxy_bytes(&proxy));
+
+        // Missing UTF-16 flag (e.g. unrelated DLL) -> false
+        let mut foreign = vec![0u8; 128];
+        foreign[0] = b'M';
+        foreign[1] = b'Z';
+        foreign.extend_from_slice(b"vise_core_bootstrap\0");
+        assert!(!is_vise_proxy_bytes(&foreign));
+
+        // Not MZ -> false
+        let mut bad_hdr = proxy.clone();
+        bad_hdr[0] = b'X';
+        assert!(!is_vise_proxy_bytes(&bad_hdr));
+    }
+
+    #[test]
+    fn parses_vise_bootstrap_disable_env_flags() {
+        assert!(!vise_env_flag_enabled(None));
+        assert!(!vise_env_flag_enabled(Some("")));
+        assert!(!vise_env_flag_enabled(Some("   ")));
+        assert!(!vise_env_flag_enabled(Some("0")));
+        assert!(!vise_env_flag_enabled(Some("false")));
+        assert!(!vise_env_flag_enabled(Some("OFF")));
+        assert!(!vise_env_flag_enabled(Some("No")));
+        assert!(vise_env_flag_enabled(Some("1")));
+        assert!(vise_env_flag_enabled(Some("true")));
+        assert!(vise_env_flag_enabled(Some("yes")));
+    }
+
+    #[test]
+    fn normalizes_and_compares_windows_paths() {
+        assert!(same_win_path(
+            r"\\?\C:\AppData\Local\VIper\vise\vise_core.dll",
+            r"c:/appdata/local/viper/vise/vise_core.dll"
+        ));
+        assert!(!same_win_path(
+            r"C:\AppData\Local\VIper\vise\vise_core.dll",
+            r"C:\Games\GTA6\bin\vise_core.dll"
+        ));
+        assert_eq!(
+            win_parent_dir(r"C:\Games\GTA6\bin\vodka-continued.exe"),
+            r"C:\Games\GTA6\bin"
+        );
+        assert_eq!(win_parent_dir(r"C:\vodka.exe"), r"C:\");
+        assert!(is_known_external_vise_adapter("VISE_KELVAROQ_HOOK.DLL"));
+        assert!(!is_known_external_vise_adapter("viper_core.dll"));
+    }
+}
