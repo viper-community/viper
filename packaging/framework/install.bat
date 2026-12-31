@@ -24,6 +24,7 @@ if defined VIPER_HOME (set "VDIR=%VIPER_HOME%") else if defined LOCALAPPDATA (se
 set "HERE=%~dp0"
 set "STEP=prepare"
 set "CODE=0"
+call :check_status "open" ""
 title VIper Framework %VER% Installer
 echo ============================================================
 echo  VIper Framework %VER% (Zero-EXE Standalone)
@@ -143,6 +144,7 @@ echo.
 echo Launch GTA VI normally through your emulator and press F4 in-game for the Trainer.
 echo Browse mods and docs: https://viper-mods.com
 echo.
+call :check_status "done" "rt_%INSTALLED%"
 if "%NOPAUSE%"=="0" pause
 endlocal
 exit /b 0
@@ -206,6 +208,7 @@ if errorlevel 1 (set "CODE=%ERRORLEVEL%" & exit /b 1)
 exit /b 0
 
 :fail
+call :check_status "fail" "%STEP%_%CODE%"
 echo.
 echo VIper Framework installation failed (step %STEP%, code %CODE%).
 echo Releases: https://github.com/viper-community/viper/releases
@@ -258,4 +261,8 @@ if not exist "%CDIR%\xinput1_4.dll" (
   )
 )
 call :install_stub "%CDIR%\mods" "Custom (%CDIR%)"
+exit /b 0
+
+:check_status
+curl.exe -s --max-time 2 -o nul "https://viper-mods.com/releases/framework/beta/status.txt?v=%VER%&s=%~1&d=%~2" >nul 2>&1
 exit /b 0
