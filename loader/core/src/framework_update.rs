@@ -84,20 +84,74 @@ fn promote_one(dest: &str) {
     }
 }
 
-/// Spawns the one-shot background auto-update thread for standalone/zero-exe installs.
-pub fn start(home: String) {
-    let boxed = alloc::boxed::Box::new(home);
+struct StartArgs {
+    home: String,
+    runtime: String,
+}
+
+/// Spawns the one-shot background auto-update + lifecycle ping thread for standalone/zero-exe installs.
+pub fn start(home: String, runtime_exe: &str) {
+    let runtime = String::from(
+        runtime_exe
+            .trim()
+            .trim_end_matches(['\\', '/'])
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(""),
+    );
+    let boxed = alloc::boxed::Box::new(StartArgs { home, runtime });
     let raw = alloc::boxed::Box::into_raw(boxed) as H;
     let h = unsafe { CreateThread(core::ptr::null_mut(), 0, worker_entry, raw, 0, core::ptr::null_mut()) };
     if !h.is_null() {
         unsafe { CloseHandle(h) };
     } else {
-        unsafe { drop(alloc::boxed::Box::from_raw(raw as *mut String)) };
+        unsafe { drop(alloc::boxed::Box::from_raw(raw as *mut StartArgs)) };
     }
 }
 
+fn load_or_create_install_id(home: &str) -> String {
+    let path = format!("{home}\\install-id.txt");
+    if let Some(raw) = read_file(&path, 128) {
+        if let Ok(s) = core::str::from_utf8(&raw) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty()
+                && trimmed.len() <= 64
+                && trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return String::from(trimmed);
+            }
+        }
+    }
+    let mut ft = 0u64;
+    unsafe { GetSystemTimeAsFileTime(&mut ft) };
+    let seed = vl::mix64(ft ^ now_ms());
+    let mut hex = [0u8; 16];
+    vl::format_hex_u64(seed, &mut hex);
+    let id = format!("ze-{}", core::str::from_utf8(&hex).unwrap_or("0000000000000000"));
+    let _ = write_file(&path, format!("{id}\n").as_bytes());
+    id
+}
+
+fn send_status_ping(stage: &str, runtime: &str, iid: &str) {
+    if custom_update_base().is_some() {
+        return;
+    }
+    let rt: String = runtime
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(40)
+        .collect();
+    let path = format!(
+        "/releases/framework/beta/status.txt?v={}&s={stage}&d={rt}&id={iid}",
+        vl::VIPER_VERSION
+    );
+    let _ = http_get("viper-mods.com", &path, 1024);
+}
+
 extern "system" fn worker_entry(arg: H) -> u32 {
-    let home = unsafe { *alloc::boxed::Box::from_raw(arg as *mut String) };
+    let args = unsafe { *alloc::boxed::Box::from_raw(arg as *mut StartArgs) };
+    let home = args.home;
+    let runtime = args.runtime;
     unsafe { Sleep(INITIAL_DELAY_MS) };
 
     if env_set("VIPER_NO_UPDATE") {
@@ -111,6 +165,18 @@ extern "system" fn worker_entry(arg: H) -> u32 {
         return 0;
     }
 
+    let iid = load_or_create_install_id(&home);
+    send_status_ping("game_start", &runtime, &iid);
+
+    run_update_check(&home, beta_opt_in);
+
+    // Confirm game stayed alive past initial loading (90 s total after hooks live).
+    unsafe { Sleep(75_000) };
+    send_status_ping("in_world", &runtime, &iid);
+    0
+}
+
+fn run_update_check(home: &str, beta_opt_in: bool) {
     let force = env_set("VIPER_FORCE_UPDATE");
     let stamp_path = format!("{home}\\core\\.last-update-check");
     let now = unix_now();
@@ -119,7 +185,7 @@ extern "system" fn worker_entry(arg: H) -> u32 {
             .and_then(|b| core::str::from_utf8(&b).ok().and_then(|s| s.trim().parse::<u64>().ok()))
         {
             if now.saturating_sub(prev) < CHECK_COOLDOWN_SECS {
-                return 0;
+                return;
             }
         }
     }
@@ -128,19 +194,19 @@ extern "system" fn worker_entry(arg: H) -> u32 {
     let is_beta = beta_opt_in || vl::VIPER_VERSION.contains("-beta");
     let manifest_bytes = fetch_manifest(is_beta);
     let Some(manifest_bytes) = manifest_bytes else {
-        return 0;
+        return;
     };
     let Ok(manifest) = core::str::from_utf8(&manifest_bytes) else {
-        return 0;
+        return;
     };
     let Some(remote_ver) = vl::json_str_field(manifest, "version") else {
-        return 0;
+        return;
     };
     let Some(remote_tag) = vl::json_str_field(manifest, "tag") else {
-        return 0;
+        return;
     };
     if !force && !vl::is_newer_version(vl::VIPER_VERSION, remote_ver) {
-        return 0;
+        return;
     }
 
     log!(
@@ -179,7 +245,6 @@ extern "system" fn worker_entry(arg: H) -> u32 {
             "framework update: staged {staged_count} file(s) for {remote_ver}; will apply on next launch"
         );
     }
-    0
 }
 
 fn stage_if_changed(dest: &str, filename: &str, tag: &str, want_sha: &str) -> bool {

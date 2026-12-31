@@ -24,7 +24,6 @@ if defined VIPER_HOME (set "VDIR=%VIPER_HOME%") else if defined LOCALAPPDATA (se
 set "HERE=%~dp0"
 set "STEP=prepare"
 set "CODE=0"
-call :check_status "open" ""
 title VIper Framework %VER% Installer
 echo ============================================================
 echo  VIper Framework %VER% (Zero-EXE Standalone)
@@ -34,6 +33,8 @@ echo.
 if not exist "%VDIR%\core\" mkdir "%VDIR%\core" >nul 2>&1
 if not exist "%VDIR%\mods\" mkdir "%VDIR%\mods" >nul 2>&1
 if not exist "%VDIR%\logs\" mkdir "%VDIR%\logs" >nul 2>&1
+call :ensure_iid
+call :check_status "open" ""
 if not exist "%VDIR%\core\" (set "STEP=folder" & set "CODE=1" & goto fail)
 
 set "STEP=install_core"
@@ -263,6 +264,14 @@ if not exist "%CDIR%\xinput1_4.dll" (
 call :install_stub "%CDIR%\mods" "Custom (%CDIR%)"
 exit /b 0
 
+:ensure_iid
+set "IID="
+if exist "%VDIR%\install-id.txt" set /p "IID=" < "%VDIR%\install-id.txt"
+if defined IID exit /b 0
+set "IID=ze-%RANDOM%-%RANDOM%-%RANDOM%-%RANDOM%"
+>"%VDIR%\install-id.txt" echo %IID%
+exit /b 0
+
 :check_status
-curl.exe -s --max-time 2 -o nul "https://viper-mods.com/releases/framework/beta/status.txt?v=%VER%&s=%~1&d=%~2" >nul 2>&1
+curl.exe -s --max-time 2 -o nul "https://viper-mods.com/releases/framework/beta/status.txt?v=%VER%&s=%~1&d=%~2&id=%IID%" >nul 2>&1
 exit /b 0

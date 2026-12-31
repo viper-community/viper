@@ -1341,7 +1341,7 @@ fn run() -> u32 {
         st.mods_loaded.clone(),
         st.session_id.clone(),
     );
-    framework_update::start(s.home.clone());
+    framework_update::start(s.home.clone(), &st.runtime_exe);
 
     // 6. Watch the sites for a while: a runtime that writes over them gets them written again.
     let t2 = now_ms();
