@@ -6,8 +6,12 @@ Each release starts with a `> ` summary of at most 3 sentences: it is what the l
 update card shows (the publish script refuses a release without one). The bullets below
 it are the full details, shown under "Full changelog".
 
-## Unreleased
-- Mods can read and change vehicle radio power with `Vehicle::is_radio_on()` and `Vehicle::set_radio_on(bool)` while keeping the station selected.
+## v0.3.14 - 2026-12-31
+> Adds full LarpMoreBetter (LMB) support in `viper_core.dll` (TLS rewrite and bounded runtime-detour tolerance), zero-exe standalone framework installer with in-DLL background auto-updates, and `Vehicle::is_radio_on()` / `Vehicle::set_radio_on(bool)` in the Rust SDK.
+
+- **LarpMoreBetter (LMB) support (#11)**: `viper-loader` accepts LMB's `LARP_TLS_KEEP_INDEX=1` / `LARP_TLS_ELIDE=1` TLS rewrites (both 9-byte `mov r64, gs:[0x58]` and fused 12-byte slot-0 dereferences) and tolerates up to 64 runtime-detoured non-hook helper sites while keeping PE headers, `input_dispatch`, `early_dispatch`, and vtable slots strictly verified.
+- **Zero-EXE standalone framework & in-DLL auto-updater**: `viper-framework.zip` bundles framework DLLs directly in `files\` for offline/AV-clean installation (`install.bat` / `update.bat`), and `viper_core.dll` checks for framework updates in the background via `winhttp.dll` + `bcrypt.dll` SHA-256 verification.
+- **Vehicle radio power SDK (#10)**: mods can read and change vehicle radio power with `Vehicle::is_radio_on()` and `Vehicle::set_radio_on(bool)` while keeping the station selected.
 
 ## v0.3.13 - 2026-12-31
 > Fixes external + built-in VISE double-loading, shutdown races, and redundant reload loops in `viper_core.dll` via full PEB module + on-disk external VISE detection and fingerprint-gated reload.
