@@ -6,6 +6,13 @@ Each release starts with a `> ` summary of at most 3 sentences: it is what the l
 update card shows (the publish script refuses a release without one). The bullets below
 it are the full details, shown under "Full changelog".
 
+## v0.3.13 - 2026-12-31
+> Fixes external + built-in VISE double-loading, shutdown races, and redundant reload loops in `viper_core.dll` via full PEB module + on-disk external VISE detection and fingerprint-gated reload.
+
+- **PEB + on-disk external VISE detection**: walks the full `InLoadOrderModuleList` and checks the runtime folder on disk so VIper yields cleanly to external VISE installations without double-loading.
+- **Late-load shutdown guard**: detects external VISE loaded after `viper_core.dll` initializes and cleanly yields instead of thrashing.
+- **Fingerprint-gated reload**: `apply_changes()` skips redundant reloads when the active mod configuration fingerprint is unchanged.
+
 ## v0.3.12 - 2026-12-16
 > VIper Framework and VIper Mod Manager are now separate repositories, adding a `version.dll` proxy fallback for `xinput1_4.dll` conflicts, portable framework discovery, and a standalone `viper-framework.zip` installer.
 
