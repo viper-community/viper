@@ -9,6 +9,8 @@ model_wait_ms = 5000
 [keys]
 # The trainer menu (both F4 and M open the VIper Trainer by default).
 menu = "F4, M"
+# Auto Drive (single-tap: waypoint or mission marker fallback; double-tap within 450 ms: active mission marker).
+auto_drive = "Home"
 # Optional quick-action hotkeys (unbound by default so F5–F12 stay free for other mods).
 # Rebind any action here or in VIper Launcher -> Key Bindings: "F5", "Ctrl+Shift+K", "Numpad1", or "none".
 spawn_vehicle = "none"
@@ -31,9 +33,12 @@ teleport_waypoint = "none"
 # cheat, which counts as a cheat used.
 # vehicle = "Banshee"
 # The ped and prop models spawn_companion and spawn_prop use (64-bit model hashes). Without them the
-# trainer copies the nearest ped (or the player) and the nearest prop.
+# trainer copies the nearest ped (or the player) and the nearest prop. A prop can only be placed
+# while one of the same model is loaded nearby (props don't stream in on request).
 # companion = "0x95460BFDB3907738"
 # prop = "0x..."
 # Weapons to give (comma-separated names) and the ammo for each.
 # e.g. weapons = "0x63701876, 0x77080f3e" (names or 32-bit hashes)
 ammo = 250
+# Allow Auto Drive to fall back to active mission markers when no manual waypoint is set.
+auto_drive_mission_markers = true

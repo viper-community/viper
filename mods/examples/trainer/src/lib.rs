@@ -1,10 +1,16 @@
 //! VIper Pro Trainer v2.
 //!
 //! Categorised menu (F4 or M): Player, Vehicles, Weapons, Character, Teleport, World,
-//! Debug. Navigation: arrows or numpad (move), PageUp/PageDown (page), Enter,
-//! Escape/Backspace.
+//! Debug. Navigation: arrows or numpad (move), Left/Right (change a value), PageUp/PageDown
+//! (page), Enter, Escape/Backspace.
 //!
-//! Hotkeys: F4 or M opens the trainer menu. Simple quick actions (`spawn_vehicle`,
+//! Every row has a stable id, and the handler works on ids. The menu remembers the player's
+//! toggles and values (`remember.<page>.<row>` in the mod's store) and hands them back after a
+//! restart; any row can be put on a key from the open menu. Each row carries its status
+//! (Verified / Experimental / Unavailable) from live measurements: see README.md.
+//!
+//! Hotkeys: F4 or M opens the trainer menu; Home starts or ends Auto Drive to the map waypoint
+//! (`auto_drive`). Simple quick actions (`spawn_vehicle`,
 //! `give_weapons`, `clear_wanted`, `never_wanted`, `invincible`, `spawn_companion`,
 //! `spawn_prop`, `inspect`, `look`, `teleport_waypoint`) are unbound by default so
 //! F5–F12 stay free for other mods, and can be bound in VIper Launcher -> Key Bindings
@@ -14,44 +20,59 @@
 //! * `vehicle`: vehicle to spawn with `spawn_vehicle`, by display name or 64-bit model hash.
 //!   Default: nearest vehicle, or the first loadable vehicle-cheat model.
 //! * `companion` / `prop`: 64-bit ped/object model hashes for `spawn_companion` / `spawn_prop`.
-//!   Default: nearest ped (or player) / nearest prop.
+//!   Default: nearest ped (or player) / the nearest prop whose model is loaded.
 //! * `weapons`: comma-separated weapon names or 32-bit hashes for `give_weapons`; `ammo` (default 250).
 //!   Default: equips the first pistol.
 //!
 //! **Multiplayer.** While a multiplayer session says its server has cheats off
 //! (`viper::host::cheats_allowed()` is `false`), the cheat pages (Player, Vehicles, Weapons,
-//! Character, Teleport, World) and the quick actions but `inspect` / `look` refuse with a notice,
-//! the saved toggles are not auto-loaded, and the toggles and helpers already running (invincible,
-//! proofs, infinite ammo, flight...) are switched off once. Debug and Settings stay open.
+//! Character, Teleport, World) and the quick actions but `inspect` / `look` refuse with a notice
+//! (a changed toggle or value goes back), remembered values are not applied, and the toggles and
+//! helpers already running (invincible, proofs, infinite ammo, flight...) are switched off once.
+//! Debug stays open.
 //!
 //! Every native/API used here is verified in this repository. Unverified natives
 //! (SET_ENTITY_VISIBLE, collision/freeze/undriveable/doors-locked) are NOT invented;
 //! where the SDK has no exact native we use the verified substitutes (alpha reset,
 //! repair, engine-on, flip-upright) and log the limitation.
 
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
 
+mod autodrive;
+mod mission_markers;
+mod smart_autodrive;
+mod char_extras;
+mod data;
+mod extender_menu;
+mod sandbox_props;
+mod story_flow;
+mod veh_extras;
+mod weapon_repair;
+mod world_extras;
+
 use alloc::format;
 use alloc::rc::Rc;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use viper::appearance::{Item, Outfit};
 use viper::commands;
-use viper::menu::{self, Event, Menu, MenuHandler, Page, Row};
+use viper::menu::{self, Event, Menu, MenuHandler, Page, Row, RowValue, Status};
 use viper::vehicle::CHEAT_TABLE;
 use viper::{
-    catalog, CriminalStatus, DamageType, Error, Game, Key, Mod, Model, Relationship,
-    RelationshipGroup, RelationshipLevel, Result, ScriptHandle, TaskId, TaskKind, Vec3,
+    catalog, CriminalStatus, DamageType, Error, Game, Key, Mod, Model, RelationshipLevel, Result, ScriptHandle, TaskId, Vec3,
     VehicleModel, Weapon, WeaponModel,
 };
 use viper::__private::rt::command::{self as raw, Args, Handle};
 use viper::__private::rt::link::game_addr;
 use viper::i18n::Strings;
+
+/// The trainer's package version from `Cargo.toml` (shown in the menu `Version` row).
+const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The trainer's in-game text, one table per language the menu can draw (`i18n/*.toml`).
 static TR: Strings = Strings::new(&[
@@ -147,25 +168,17 @@ const ATTR_STAMINA_REGEN: i32 = 25; // PA_StaminaRegeneration (0..100)
 const ATTR_MELEE_STAMINA_REGEN: i32 = 26; // PA_MeleeStaminaRegeneration (0..100)
 const ATTR_SPECIAL_ABILITY_REGEN: i32 = 27; // PA_SpecialAbilityRegeneration (0..100)
 
-// Verified GTA VI 1.0.2.1 ePedAttribute (id, max_val) pairs for Max All Stats.
-const MAX_PED_ATTRIBUTES: &[(i32, i32)] = &[
-    (0, 25),   // PA_Health (max 25)
-    (1, 10),   // PA_Stamina (max 10)
-    (2, 25),   // PA_MeleeStamina (max 25)
-    (3, 100),  // PA_SpecialAbility (0..100)
-    (19, 10),  // MTR_Strength (max 10)
-    (20, 10),  // MTR_Grit (max 10)
-    (24, 100), // PA_HealthRegeneration (0..100)
-    (25, 100), // PA_StaminaRegeneration (0..100)
-    (26, 100), // PA_MeleeStaminaRegeneration (0..100)
-    (27, 100), // PA_SpecialAbilityRegeneration (0..100)
-    (29, 100), // SA_BodyMuscle (0..100)
-    (30, 100), // PA_HealthMax (0..100)
-    (31, 100), // PA_StaminaMax (0..100)
-    (32, 100), // PA_MeleeStaminaMax (0..100)
-    (33, 100), // PA_SpecialAbilityMax (0..100)
-    (35, 100), // PA_ShootingSkill (0..100)
-];
+/// The attributes Max All Stats raises (ePedAttribute ids): health, stamina, melee stamina and focus
+/// (0..3), strength and grit (19, 20), the four regeneration rates (24..27), body muscle (29), the four
+/// maximum bars (30..33) and shooting skill (35).
+const MAX_PED_ATTRIBUTES: &[i32] = &[0, 1, 2, 3, 19, 20, 24, 25, 26, 27, 29, 30, 31, 32, 33, 35];
+/// The highest rank of every attribute in [`MAX_PED_ATTRIBUTES`].
+///
+/// Evidence: measured 2026-12-12 on the headless game (Jason's save). Writing 1000 through
+/// SET_CHAR_ATTRIBUTE_POINTS read back as rank 100 for every one of them (the game clamps), health
+/// rank 75 -> 100 took the max health 150 -> 200 and max stamina went 40.8 -> 68.0. The values the
+/// row wrote before (25 for health, 10 for stamina) were below the save's own ranks and lowered them.
+const MAX_ATTRIBUTE_RANK: i32 = 100;
 
 #[derive(Default)]
 struct StatsNatives {
@@ -342,11 +355,11 @@ fn max_all_stats(g: &Game<'_>, natives: &mut StatsNatives) -> Result<()> {
     let ped_handle = me.entity().handle()?;
     let char_stat_id = natives.current_char_stat_id();
 
-    for &(attr, max_val) in MAX_PED_ATTRIBUTES {
+    for &attr in MAX_PED_ATTRIBUTES {
         if let Some(cid) = char_stat_id {
-            natives.set_char_attr_pts(cid, attr, max_val);
+            natives.set_char_attr_pts(cid, attr, MAX_ATTRIBUTE_RANK);
         } else {
-            natives.set_attr_base_rank(ped_handle, attr, max_val);
+            natives.set_attr_base_rank(ped_handle, attr, MAX_ATTRIBUTE_RANK);
         }
     }
 
@@ -407,26 +420,15 @@ fn start_no_hunger_task(g: &Game<'_>, natives: Rc<RefCell<StatsNatives>>) -> Tas
     })
 }
 
-/// Low-level GTA VI 1.0.2.1 inventory currency slot bindings for bank account top-up
-/// (verified in `bank-balance-editor` v0.1.1).
+/// Low-level GTA VI 1.0.2.1 inventory bindings for the cash wallet: its cap (the `CURRENCY_CASH` item
+/// definition's wallet limit) and taking cash out of the wallet slot (Set Wallet Cash).
 mod bank {
     use core::ptr;
     use viper::{Error, Result};
 
     const CURRENCY_CASH: u32 = 0x7C40_7083;
 
-    const SLOT_BANK_PRIMARY: u32 = 0x545A_A73A;
-    const SLOT_BANK_SECONDARY: u32 = 0x0606_76CB;
-    const SLOT_BANK_ALT: u32 = 0x3CC9_BCDC;
-    const SLOT_BANK_ALT2: u32 = 0x54A4_FBDB;
     const SLOT_WALLET_CASH: u32 = 0x96F2_DE61;
-
-    const BANK_SLOTS: [u32; 4] = [
-        SLOT_BANK_PRIMARY,
-        SLOT_BANK_SECONDARY,
-        SLOT_BANK_ALT,
-        SLOT_BANK_ALT2,
-    ];
 
     const RVA_LOCAL_PLAYER_PED: usize = 0x0AB5_6E38;
     const RVA_INVENTORY_GET: usize = 0x050A_B0D0;
@@ -434,10 +436,6 @@ mod bank {
     const RVA_INV_IS_UNIFIED_CURRENCY: usize = 0x00B7_CB20;
     const RVA_SLOT_REGISTRY_FIND: usize = 0x0333_8D40;
     const RVA_INV_BEGIN_TXN: usize = 0x02EC_2410;
-    const RVA_INV_FIND_PLACEMENTS_ADD: usize = 0x008F_8C70;
-    const RVA_INV_ADD_OP_CTOR: usize = 0x02EB_A520;
-    const RVA_INV_TXN_ADD: usize = 0x015A_4F20;
-    const RVA_INV_ADD_OP_DTOR: usize = 0x00BF_E920;
     const RVA_INV_SUBMIT_TXN: usize = 0x00DA_ABA0;
     // Withdrawal path, same as `bank-balance-editor`'s `remove_currency_from_slot`.
     const RVA_INV_FIND_PLACEMENTS_REMOVE: usize = 0x02EC_22C0;
@@ -450,12 +448,10 @@ mod bank {
     const REMOVE_OP_HASH: usize = 0x30;
     const RVA_GAME_FREE: usize = 0x04D9_C130;
     const RVA_INV_TXN_NONE: usize = 0x0AB3_CD80;
-    const RVA_ZERO_GUID: usize = 0x0ABB_6900;
 
     const ENTITY_ID_OFFSET: usize = 0x9C;
     const INV_TXN_OBJECT_OFFSET: usize = 0x198;
     const TXN_OP_COUNT_OFFSET: usize = 0x16C;
-    const ITEM_ADD_REASON: u32 = 0xBC94_03C8;
 
     #[inline]
     fn plausible(p: usize) -> bool {
@@ -533,13 +529,7 @@ mod bank {
     }
 
     #[repr(C, align(16))]
-    struct AddOpBuf([u8; 0x240]);
-
-    #[repr(C, align(16))]
     struct RemoveOpBuf([u8; REMOVE_OP_SIZE]);
-
-    #[repr(C, align(16))]
-    struct Guid16([u8; 16]);
 
     // Item definition registry (same as `bank-balance-editor` v0.1.2: `ItemDef_Find` returns the
     // `CURRENCY_CASH` record; its per-location limit table is `{i64 max, u32 location}` x count).
@@ -641,128 +631,9 @@ mod bank {
         }
     }
 
-    pub fn read_bank_balance(inv: usize) -> i64 {
-        if is_unified_currency(inv) {
-            return read_slot_balance(inv, SLOT_WALLET_CASH);
-        }
-        let mut total: i64 = 0;
-        for &slot in &BANK_SLOTS {
-            total = total.saturating_add(read_slot_balance(inv, slot));
-        }
-        total
-    }
-
     unsafe fn resolve_txn_obj(inv: usize) -> usize {
         let q = ptr::read_unaligned((inv + INV_TXN_OBJECT_OFFSET) as *const usize);
         if plausible(q) { q } else { inv }
-    }
-
-    fn add_currency_to_slot(inv: usize, slot_hash: u32, amount: i64) -> Result<i64> {
-        if amount <= 0 {
-            return Err(Error::InvalidArgument("amount must be > 0"));
-        }
-        if !plausible(inv) {
-            return Err(Error::NoInventory);
-        }
-        unsafe {
-            let txn_obj = resolve_txn_obj(inv);
-            let find_slot: extern "C" fn(u32) -> usize =
-                core::mem::transmute(addr(RVA_SLOT_REGISTRY_FIND));
-            let slot_ptr = find_slot(slot_hash);
-            if !plausible(slot_ptr) {
-                return Err(Error::NotFound);
-            }
-
-            let begin_txn: extern "C" fn(usize, u32, u8) -> usize =
-                core::mem::transmute(addr(RVA_INV_BEGIN_TXN));
-            let mut txn = begin_txn(txn_obj, ITEM_ADD_REASON, 0);
-            if !plausible(txn) {
-                return Err(Error::Refused("failed to begin inventory transaction"));
-            }
-
-            let mut placements = PlacementVec::new();
-            placements.init_inline();
-
-            let find_add: extern "C" fn(usize, u32, i64, *mut PlacementVec, usize, usize) -> u8 =
-                core::mem::transmute(addr(RVA_INV_FIND_PLACEMENTS_ADD));
-            let ok = find_add(txn_obj, CURRENCY_CASH, amount, &mut placements, slot_ptr, 0);
-
-            let mut queued_amount: i64 = 0;
-            if ok != 0 && placements.count > 0 && !placements.data.is_null() {
-                let add_op_ctor: extern "C" fn(
-                    *mut u8,
-                    u32,
-                    i64,
-                    *const Placement,
-                    u32,
-                    u8,
-                    u32,
-                    *const Guid16,
-                    u64,
-                    u8,
-                ) = core::mem::transmute(addr(RVA_INV_ADD_OP_CTOR));
-                let txn_add: extern "C" fn(usize, *mut u8, u8) -> u8 =
-                    core::mem::transmute(addr(RVA_INV_TXN_ADD));
-                let add_op_dtor: extern "C" fn(*mut u8) =
-                    core::mem::transmute(addr(RVA_INV_ADD_OP_DTOR));
-
-                let zero_guid = Guid16(ptr::read_unaligned(addr(RVA_ZERO_GUID) as *const [u8; 16]));
-                let n = placements.count as usize;
-                for i in 0..n {
-                    let p = placements.data.add(i);
-                    let entry = *p;
-                    if entry.slot_id == 0
-                        || entry.key_lo == 0
-                        || entry.key_hi == 0
-                        || entry.amount <= 0
-                    {
-                        continue;
-                    }
-                    let mut op = AddOpBuf([0u8; 0x240]);
-                    add_op_ctor(
-                        op.0.as_mut_ptr(),
-                        CURRENCY_CASH,
-                        entry.amount,
-                        p,
-                        entry.slot_id,
-                        0,
-                        ITEM_ADD_REASON,
-                        &zero_guid,
-                        0,
-                        1,
-                    );
-                    if txn_add(txn, op.0.as_mut_ptr(), 0) != 0 {
-                        queued_amount = queued_amount.saturating_add(entry.amount);
-                    }
-                    add_op_dtor(op.0.as_mut_ptr());
-                }
-            }
-
-            let op_count = ptr::read_unaligned((txn + TXN_OP_COUNT_OFFSET) as *const u32);
-            let none_id = ptr::read_unaligned(addr(RVA_INV_TXN_NONE) as *const u32);
-            let mut out_txn_id = none_id;
-
-            if op_count > 0 {
-                let submit: extern "C" fn(usize, *mut u32, *mut usize) =
-                    core::mem::transmute(addr(RVA_INV_SUBMIT_TXN));
-                submit(txn_obj, &mut out_txn_id, &mut txn);
-            } else {
-                let vtbl = ptr::read_unaligned(txn as *const usize);
-                if plausible(vtbl) {
-                    let dtor: extern "C" fn(usize, u32) =
-                        core::mem::transmute(ptr::read_unaligned((vtbl + 0x18) as *const usize));
-                    dtor(txn, 1);
-                }
-            }
-
-            placements.cleanup();
-
-            if op_count > 0 && out_txn_id != none_id {
-                Ok(queued_amount)
-            } else {
-                Err(Error::Refused("slot refused currency deposit"))
-            }
-        }
     }
 
     /// Queues one inventory transaction taking up to `amount` of `CURRENCY_CASH` out of
@@ -864,46 +735,12 @@ mod bank {
         }
         remove_currency_from_slot(inv, SLOT_WALLET_CASH, amount.min(in_wallet))
     }
-
-    pub fn add_currency_to_bank(inv: usize, amount: i64) -> Result<i64> {
-        if amount <= 0 {
-            return Err(Error::InvalidArgument("amount must be > 0"));
-        }
-        if is_unified_currency(inv) {
-            return add_currency_to_slot(inv, SLOT_WALLET_CASH, amount);
-        }
-        let mut remaining = amount;
-        let mut added: i64 = 0;
-        let mut last_err = Error::Refused("slot refused currency deposit");
-        for &slot in &BANK_SLOTS {
-            if remaining <= 0 {
-                break;
-            }
-            match add_currency_to_slot(inv, slot, remaining) {
-                Ok(n) if n > 0 => {
-                    added = added.saturating_add(n);
-                    remaining = remaining.saturating_sub(n);
-                }
-                Ok(_) => {}
-                Err(e) => last_err = e,
-            }
-        }
-        if added > 0 {
-            Ok(added)
-        } else {
-            Err(last_err)
-        }
-    }
 }
-
-const AUTO_BANK_TARGET: i64 = 999_999_999;
 
 /// Pocket cash caps offered on the Money page; the first is the game's own. The same list as
 /// `bank-balance-editor`'s, so with both mods loaded neither touches a value it doesn't know, and
 /// the periodic re-apply only ever raises the cap: the higher choice of the two wins, no fight.
 const POCKET_CAPS: [i64; 5] = [bank::GAME_WALLET_CAP, 100_000, 1_000_000, 10_000_000, 100_000_000];
-/// Store key holding the chosen cap (kept on its own, not tied to Auto-Load).
-const POCKET_CAP_KEY: &str = "trainer.pocket_cash_cap";
 /// How often the chosen cap is re-applied (the item data can be reloaded, e.g. on a save load).
 const POCKET_CAP_REAPPLY_MS: u64 = 5_000;
 /// After this many re-applies in a row that found another mod's lower raised cap (an older
@@ -956,13 +793,12 @@ impl PocketCap {
         }
     }
 
-    /// The player picked `cap` on the Money page: apply it now (lowering is allowed here; a mod
-    /// holding a higher cap raises it again on its next re-apply) and save it.
-    fn choose(&self, g: &Game<'_>, cap: i64) -> Result<()> {
+    /// The player picked `cap` on the Money page (the menu remembers the choice): apply it now
+    /// (lowering is allowed here; a mod holding a higher cap raises it again on its next re-apply).
+    fn choose(&self, cap: i64) -> Result<()> {
         self.chosen.set(cap);
         self.fights.set(0);
         self.yielded.set(false);
-        let _ = g.store().set(POCKET_CAP_KEY, cap);
         let before = bank::set_wallet_cap(cap, &POCKET_CAPS)?;
         if before != cap {
             viper::log!("trainer: pocket cash cap {before} -> {cap}");
@@ -970,11 +806,8 @@ impl PocketCap {
         Ok(())
     }
 
-    /// Loads the saved choice and starts the re-apply task.
+    /// Starts the re-apply task (the menu hands the remembered choice to [`PocketCap::choose`]).
     fn start(self: &Rc<Self>, g: &Game<'_>) {
-        let saved = g.store().get_i64(POCKET_CAP_KEY).unwrap_or(bank::GAME_WALLET_CAP);
-        self.chosen.set(if POCKET_CAPS.contains(&saved) { saved } else { bank::GAME_WALLET_CAP });
-        self.keep();
         let me = Rc::clone(self);
         g.every(POCKET_CAP_REAPPLY_MS, move |_| {
             me.keep();
@@ -989,12 +822,6 @@ impl PocketCap {
             let _ = bank::set_wallet_cap(bank::GAME_WALLET_CAP, &POCKET_CAPS);
         }
     }
-}
-
-/// The cap after `cur` in [`POCKET_CAPS`] (wrapping back to the game's).
-fn next_pocket_cap(cur: i64) -> i64 {
-    let i = POCKET_CAPS.iter().position(|&c| c == cur).unwrap_or(0);
-    POCKET_CAPS[(i + 1) % POCKET_CAPS.len()]
 }
 
 fn pocket_cap_label(cap: i64) -> String {
@@ -1052,9 +879,16 @@ fn fill_wallet(g: &Game<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Presets on the Money page's "Set Wallet Cash" page; `None` is half of the current pocket cash cap.
-const WALLET_SET_PRESETS: [Option<u32>; 6] =
-    [Some(0), Some(10_000), Some(100_000), Some(1_000_000), Some(10_000_000), None];
+/// Presets on the Money page's "Set Wallet Cash" page: (row id, amount); `None` is half of the
+/// current pocket cash cap.
+const WALLET_SET_PRESETS: [(&str, Option<u32>); 6] = [
+    ("wallet_0", Some(0)),
+    ("wallet_10k", Some(10_000)),
+    ("wallet_100k", Some(100_000)),
+    ("wallet_1m", Some(1_000_000)),
+    ("wallet_10m", Some(10_000_000)),
+    ("wallet_half", None),
+];
 
 fn wallet_preset_amount(preset: Option<u32>) -> i64 {
     preset.map_or(current_wallet_cap() / 2, i64::from)
@@ -1067,7 +901,7 @@ fn wallet_preset_label(preset: Option<u32>) -> String {
     }
 }
 
-fn dollars_i64(amount: i64) -> String {
+pub(crate) fn dollars_i64(amount: i64) -> String {
     dollars(amount.clamp(0, u32::MAX as i64) as u32)
 }
 
@@ -1092,7 +926,7 @@ fn set_wallet_step(g: &Game<'_>, target: i64) -> Result<Option<i64>> {
 /// Sets the cash wallet to exactly `target` (at most the current pocket cash cap), adding or
 /// removing cash. Transactions land on a later frame, so each further step waits until the
 /// previous one has changed the balance (never queues twice on a stale read).
-fn set_wallet_cash(g: &Game<'_>, target: i64) -> Result<()> {
+pub(crate) fn set_wallet_cash(g: &Game<'_>, target: i64) -> Result<()> {
     let cap = current_wallet_cap();
     let target = target.clamp(0, cap);
     let label = dollars_i64(target);
@@ -1147,32 +981,15 @@ fn set_wallet_cash(g: &Game<'_>, target: i64) -> Result<()> {
     Ok(())
 }
 
-/// Keeps both the player's cash wallet (at the pocket cash cap) and bank account ($999,999,999)
-/// topped up. Bank deposits are throttled with a cooldown so async inventory transactions settle
-/// cleanly and never spam the transaction queue.
+/// Keeps the player's cash wallet filled to the pocket cash cap.
+///
+/// Wallet only: on the save tested 2026-12-12 every bank slot refused a deposit made the way the
+/// wallet and stash deposits are (stash 2,480 -> 2,580 and wallet 0 -> 1,000 landed; the primary and
+/// alternative bank slots refused even $100, the secondary one isn't registered).
 fn start_auto_money_task(g: &Game<'_>) -> TaskId {
-    let bank_cooldown = Rc::new(Cell::new(0u32));
-    let top_up = |g: &Game<'_>, cooldown: &Cell<u32>| {
+    let _ = fill_wallet_step(g);
+    g.every(2000, |g| {
         let _ = fill_wallet_step(g);
-        let cd = cooldown.get();
-        if cd > 0 {
-            cooldown.set(cd - 1);
-            return;
-        }
-        if let Some(inv) = bank::active_inventory() {
-            let cur = bank::read_bank_balance(inv);
-            if cur < AUTO_BANK_TARGET {
-                let delta = AUTO_BANK_TARGET - cur;
-                match bank::add_currency_to_bank(inv, delta) {
-                    Ok(n) if n > 0 => cooldown.set(1),
-                    _ => cooldown.set(4),
-                }
-            }
-        }
-    };
-    top_up(g, &bank_cooldown);
-    g.every(2000, move |g| {
-        top_up(g, &bank_cooldown);
         Ok(viper::Flow::Continue)
     })
 }
@@ -1208,7 +1025,7 @@ const JASON_DEFAULT_OUTFIT: &[(u32, u32)] = &[
     (0x6550_0366, 0x44E2_1C90),
 ];
 
-fn restore_default_body_outfit(g: &Game<'_>) -> Result<()> {
+pub(crate) fn restore_default_body_outfit(g: &Game<'_>) -> Result<()> {
     let me = g.player()?;
     let model = me.model()?;
     let (name, items): (&'static str, &[(u32, u32)]) = if model == LUCIA_MODEL {
@@ -1237,12 +1054,14 @@ fn restore_default_body_outfit(g: &Game<'_>) -> Result<()> {
     })
 }
 
-#[derive(Clone, Default)]
+/// How the relationship tier is held (the task in `Trainer::relationship_task` keeps it).
+#[derive(Clone, Copy, Default)]
 enum RelationshipMode {
     #[default]
     Natural,
     Locked(RelationshipLevel),
-    PreventDecrease(Rc<Cell<RelationshipLevel>>),
+    /// Raised freely, never lowered.
+    PreventDecrease,
 }
 
 const SPAWN_DISTANCE_M: f32 = 6.0;
@@ -1255,18 +1074,21 @@ const COPY_RADIUS_M: f32 = 80.0;
 const MENU_AMMO: u32 = 250;
 const CLEAR_RADIUS: f32 = 60.0;
 const INSPECT_RADIUS: f32 = 60.0;
-const SLOW: f32 = 0.3;
 const FAST_RUN: f32 = 1.5;
 const POWER_PERCENT: f32 = 50.0;
+/// The engine pull multiplier More Power holds while on.
+const POWER_MULTIPLIER: f32 = 2.0;
 const BOOST_SPEED: f32 = 50.0;
 const MODEL_WAIT_MS: u64 = 6000;
 
-// Verified character model hashes (from the upstream trainer example and player_ped docs).
+// Character model hashes, verified in our playtests (see docs on player_ped).
 const JASON: Model = Model::from_hash(0xFBF1_DAE4_1545_B75D);
 
 // A known-safe on-foot spot recorded in viper.log from the verified playtest.
 const SAFE_SPOT: Vec3 = Vec3 { x: -2340.3, y: -5543.8, z: 3.0 };
 
+// Page ids (what `Event`s carry) and page keys (stable names: remembered values and rows on keys
+// are stored under them, so they never change between versions or languages).
 const MAIN: u32 = 0;
 const PLAYER: u32 = 1;
 const VEHICLES: u32 = 2;
@@ -1275,75 +1097,76 @@ const VEH_LIST: u32 = 4;
 const WEAPONS: u32 = 5;
 const WEAP_CAT: u32 = 6;
 const CHARACTER: u32 = 7;
-/// Characters & Warp: other characters nearby to warp to or take control of (from #8).
-const WARP_PEDS: u32 = 19;
-const CONTROL_PEDS: u32 = 20;
-/// Radius searched for other characters, and how many are listed.
-const CHAR_SEARCH_RADIUS: f32 = 500.0;
-const CHAR_LIST_LIMIT: usize = 25;
 const TELEPORT: u32 = 8;
 const TP_PRESETS: u32 = 9;
 const WORLD: u32 = 10;
-const WEATHER: u32 = 11;
 const INSPECTOR: u32 = 12;
-const TP_SLOT_BASE: u32 = 200;
-const PROPS: u32 = 130;
 const MONEY: u32 = 14;
 const SAVED_VEHS: u32 = 15;
-const SETTINGS: u32 = 16;
-const CLOCK_SPEED: u32 = 17;
-const VEH_SLOT_BASE: u32 = 220;
-
-/// Clock speed presets: (text key, ms per game minute).
-const CLOCK_PRESETS: [(&str, Option<u32>); 6] = [
-    ("clock.preset_default", None),
-    ("clock.preset_real", Some(60_000)),
-    ("clock.preset_2x", Some(30_000)),
-    ("clock.preset_4x", Some(15_000)),
-    ("clock.preset_fast", Some(2_000)),
-    ("clock.preset_very_fast", Some(500)),
-];
-/// Amounts offered on the Money page. The wallet holds at most the pocket cash cap ($20,000 in the
-/// game; larger gifts are cut to fit); "Fill wallet" gives what is missing up to the cap.
-const MONEY_AMOUNTS: [u32; 3] = [1_000, 5_000, 10_000];
-const FILL_WALLET: u32 = 10_000_000;
-/// The Money page's rows after the gifts: Fill wallet (3), Auto-Fill (4), Pocket Cash Cap (5),
-/// Set Wallet Cash (6).
-const MONEY_ROW_POCKET_CAP: usize = 5;
-const MONEY_ROW_SET_WALLET: usize = 6;
 /// The "Set Wallet Cash" page (one row per [`WALLET_SET_PRESETS`] entry).
 const WALLET_SET: u32 = 18;
+/// Characters & Warp: other characters nearby to warp to or take control of.
+const WARP_PEDS: u32 = 19;
+const CONTROL_PEDS: u32 = 20;
+const PROPS: u32 = 130;
+const SANDBOX_HUB: u32 = 399;
+/// A teleport slot's page is `TP_SLOT_BASE + slot`, a garage slot's `VEH_SLOT_BASE + slot`.
+const TP_SLOT_BASE: u32 = 200;
+const VEH_SLOT_BASE: u32 = 220;
+
+/// Radius searched for other characters, and how many are listed.
+const CHAR_SEARCH_RADIUS: f32 = 500.0;
+const CHAR_LIST_LIMIT: usize = 25;
+/// Props listed on World → Props: the models of the objects within this radius, at most this many.
+const PROP_SEARCH_RADIUS: f32 = 80.0;
+const PROP_LIST_LIMIT: usize = 40;
+
+/// The eight teleport and garage slots: row ids on the Teleport and Garage pages, and the keys of
+/// each slot's own page.
+const SLOT_IDS: [&str; 8] = ["slot1", "slot2", "slot3", "slot4", "slot5", "slot6", "slot7", "slot8"];
+const SPOT_PAGE_KEYS: [&str; 8] = ["spot1", "spot2", "spot3", "spot4", "spot5", "spot6", "spot7", "spot8"];
+const GARAGE_PAGE_KEYS: [&str; 8] = ["garage1", "garage2", "garage3", "garage4", "garage5", "garage6", "garage7", "garage8"];
+
+/// Clock speed choices on the World page: ms per game minute (`None` = the game's own speed).
+const CLOCK_PRESETS: [Option<u32>; 6] = [None, Some(60_000), Some(30_000), Some(15_000), Some(2_000), Some(500)];
+/// Game speed (slow motion) range: 1.0 is normal.
+const GAME_SPEED_MIN: f64 = 0.1;
+const GAME_SPEED_STEP: f64 = 0.1;
+/// Gifts on the Money page: (row id, amount). The wallet holds at most the pocket cash cap ($20,000
+/// in the game; larger gifts are cut to fit); "Fill wallet" gives what is missing up to the cap.
+const MONEY_GIFTS: [(&str, u32); 3] = [("give_1k", 1_000), ("give_5k", 5_000), ("give_10k", 10_000)];
+const FILL_WALLET: u32 = 10_000_000;
 
 /// Times of day on the World page: (text key, hour).
 const TIMES: [(&str, u32); 4] = [("world.morning", 8), ("world.noon", 12), ("world.evening", 19), ("world.night", 0)];
-/// Vehicle categories (text keys), in [`vehicle_category`]'s order.
-const VEH_GROUPS: [&str; 13] = [
-    "vehicle_group.all",
-    "vehicle_group.sports",
-    "vehicle_group.muscle",
-    "vehicle_group.super",
-    "vehicle_group.sedans",
-    "vehicle_group.suvs",
-    "vehicle_group.motorcycles",
-    "vehicle_group.bicycles",
-    "vehicle_group.boats",
-    "vehicle_group.aircraft",
-    "vehicle_group.emergency",
-    "vehicle_group.trucks",
-    "vehicle_group.misc",
+/// Vehicle categories: (row id, text key), in [`vehicle_category`]'s order.
+const VEH_GROUPS: [(&str, &str); 13] = [
+    ("all", "vehicle_group.all"),
+    ("sports", "vehicle_group.sports"),
+    ("muscle", "vehicle_group.muscle"),
+    ("super", "vehicle_group.super"),
+    ("sedans", "vehicle_group.sedans"),
+    ("suvs", "vehicle_group.suvs"),
+    ("motorcycles", "vehicle_group.motorcycles"),
+    ("bicycles", "vehicle_group.bicycles"),
+    ("boats", "vehicle_group.boats"),
+    ("aircraft", "vehicle_group.aircraft"),
+    ("emergency", "vehicle_group.emergency"),
+    ("trucks", "vehicle_group.trucks"),
+    ("misc", "vehicle_group.misc"),
 ];
-/// Weapon categories (text keys), in [`weapon_group_index`]'s order.
-const WEAP_GROUPS: [&str; 10] = [
-    "weapon_group.all",
-    "weapon_group.melee",
-    "weapon_group.pistols",
-    "weapon_group.smgs",
-    "weapon_group.shotguns",
-    "weapon_group.rifles",
-    "weapon_group.snipers",
-    "weapon_group.heavy",
-    "weapon_group.throwables",
-    "weapon_group.misc",
+/// Weapon categories: (row id, text key), in [`weapon_group_index`]'s order.
+const WEAP_GROUPS: [(&str, &str); 10] = [
+    ("all", "weapon_group.all"),
+    ("melee", "weapon_group.melee"),
+    ("pistols", "weapon_group.pistols"),
+    ("smgs", "weapon_group.smgs"),
+    ("shotguns", "weapon_group.shotguns"),
+    ("rifles", "weapon_group.rifles"),
+    ("snipers", "weapon_group.snipers"),
+    ("heavy", "weapon_group.heavy"),
+    ("throwables", "weapon_group.throwables"),
+    ("misc", "weapon_group.misc"),
 ];
 // Only the protagonist hash that rendered visibly in the verified playtest remains.
 // Lucia/Mandy were removed: they switched but rendered invisible without a
@@ -1355,91 +1178,86 @@ const CHARACTERS: [(&str, Model); 1] = [("Jason", JASON)];
 #[cfg(not(viper_bundle))]
 viper::register!(register);
 
-#[cfg(not(viper_bundle))]
-viper::buttons! {
-    menu {
-        name: "Open Trainer Menu",
-        description: "Open or close the VIper Pro Trainer menu",
-        defaults: ["F4", "M"],
-        primary: true,
-    },
-    spawn_vehicle {
-        name: "Spawn Vehicle",
-        description: "Spawn your configured or nearest vehicle",
-    },
-    fix_vehicle {
-        name: "Fix Vehicle",
-        description: "Repair and clean your current vehicle",
-    },
-    give_weapons {
-        name: "Give Weapons",
-        description: "Equip your configured weapons or a pistol",
-    },
-    clear_wanted {
-        name: "Clear Wanted Level",
-        description: "Immediately clear police wanted stars",
-    },
-    invincible {
-        name: "Toggle Invincibility",
-        description: "Toggle god mode on or off",
-    },
-    never_wanted {
-        name: "Toggle Never Wanted",
-        description: "Toggle immunity to police wanted levels",
-    },
-    teleport_waypoint {
-        name: "Teleport to Waypoint",
-        description: "Teleport to the active map waypoint",
-    },
-    spawn_companion {
-        name: "Spawn Companion",
-        description: "Spawn a companion ped in front of you",
-    },
-    spawn_prop {
-        name: "Spawn Prop",
-        description: "Place a prop on the ground ahead of you",
-    },
-    max_all_stats {
-        name: "Max All Stats",
-        description: "Maximize all player attributes and skills",
-    },
-    inspect {
-        name: "Inspect Nearby Entities",
-        description: "Log nearby peds, vehicles, and props",
-    },
-    look {
-        name: "Look Diagnostics",
-        description: "Log player position, heading, and camera state",
-    },
-}
-
 /// The notice shown when a multiplayer server has cheats off.
 fn cheats_off() -> String {
     TR.t("cheats.off")
 }
 
-/// `true` (after a notice) when cheats are denied: a multiplayer server without cheats.
-fn cheats_blocked(g: &Game<'_>) -> bool {
+/// When the cheats-off notice was last shown (game ms), so a burst of refused rows says it once.
+static CHEATS_NOTICE_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// `true` (after a notice, at most one every 5 s) when cheats are denied: a multiplayer server
+/// without cheats.
+pub(crate) fn cheats_blocked(g: &Game<'_>) -> bool {
     if viper::host::cheats_allowed() {
         return false;
     }
-    let _ = g.notify(&cheats_off());
+    let now = g.now_ms();
+    let last = CHEATS_NOTICE_AT.load(Ordering::Relaxed);
+    if last == 0 || now.saturating_sub(last) >= 5_000 {
+        CHEATS_NOTICE_AT.store(now.max(1), Ordering::Relaxed);
+        let _ = g.notify(&cheats_off());
+    }
     true
 }
 
-/// Whether a menu event is a cheat (refused while cheats are denied): the main page's cheat
-/// categories and anything done on their pages. Debug, Settings and closing stay allowed.
-fn is_cheat_event(event: &Event) -> bool {
-    let free = |page: u32| matches!(page, INSPECTOR | SETTINGS);
+/// Whether a menu event is a cheat (refused while cheats are denied): the main page's categories
+/// but Debug and Extender (read-only profiler), and anything done on their pages.
+fn is_cheat_event(event: &Event, menu: &Menu) -> bool {
     match *event {
-        Event::Selected { page: MAIN, row } => row <= MAIN_LAST_CHEAT_ROW,
-        Event::Selected { page, .. } | Event::Toggled { page, .. } | Event::Side { page, .. } => page != MAIN && !free(page),
+        Event::Selected { page: MAIN, .. } => {
+            !matches!(
+                event.row_id(menu),
+                Some("debug" | "extender" | "auto_load" | "unlock_exp" | "save_settings" | "version")
+            )
+        }
+        Event::Selected { page, .. }
+        | Event::Toggled { page, .. }
+        | Event::Changed { page, .. }
+        | Event::Side { page, .. }
+        | Event::Search { page, .. } => {
+            page != MAIN && page != INSPECTOR && !extender_menu::is_readonly_page(page)
+        }
         _ => false,
     }
 }
 
-/// The last cheat category on the main page (Player..World); Debug and Settings follow.
-const MAIN_LAST_CHEAT_ROW: usize = 5;
+/// Whether Auto-Load on Startup is enabled (`menu.auto_load` in `store.txt`, defaults to `true`).
+fn auto_load_enabled(g: &Game<'_>) -> bool {
+    !matches!(
+        g.store().get("menu.auto_load").as_deref(),
+        Some("0" | "false" | "FALSE" | "off" | "OFF")
+    )
+}
+
+/// Whether Experimental (EXP) rows are unlocked in the mod's store (`menu.experimental = 1`).
+fn experimental_unlocked(g: &Game<'_>) -> bool {
+    g.store().get("menu.experimental").as_deref() == Some("1")
+}
+
+/// Number of remembered trainer settings currently stored (`remember.*` keys in `store.txt`).
+fn count_remembered_settings(g: &Game<'_>) -> usize {
+    g.store().keys().iter().filter(|k| k.starts_with("remember.")).count()
+}
+
+/// Whether a migrated `<page>.<id>` key refers to a `Status::Experimental` row.
+fn is_migrated_exp_key(page_and_id: &str) -> bool {
+    matches!(
+        page_and_id,
+        "player.infinite_ammo"
+            | "player.infinite_stamina"
+            | "player.fast_run"
+            | "player.bulletproof"
+            | "player.everyone_ignores"
+            | "player.infinite_focus"
+            | "weapons.max_accuracy"
+            | "world.weather"
+            | "world.skip_checkpoint"
+            | "world.clock_hud"
+            | "world.clock_24h"
+            | "auto_drive.smart_mode"
+    )
+}
 
 pub fn register(m: &mut Mod) {
     m.author("VIper").description("Pro trainer: vehicles, weapons, character, teleport, world, tools");
@@ -1464,6 +1282,9 @@ pub fn register(m: &mut Mod) {
         None => Vec::new(),
     };
     let ammo = m.setting_u64("ammo").map_or(MENU_AMMO, |a| a.min(9999) as u32);
+    if let Some(on) = m.setting_bool("auto_drive_mission_markers") {
+        autodrive::set_mission_markers(on);
+    }
     let configured_companion = m.setting("companion").and_then(parse_hash);
     let configured_prop = m.setting("prop").and_then(parse_hash);
 
@@ -1554,58 +1375,31 @@ pub fn register(m: &mut Mod) {
         if cheats_blocked(g) {
             return Ok(());
         }
-        let me = g.player()?;
-        let at = me.ahead(COMPANION_DISTANCE_M)?;
-        let model = match configured_companion {
-            Some(m) => m,
-            None => g
-                .peds_near(at, COPY_RADIUS_M)
-                .first()
-                .and_then(|p| p.model().ok())
-                .or_else(|| me.model().ok())
-                .ok_or(Error::NotFound)?,
-        };
-        g.sequence("viper/companion")
-            .require(MODEL_WAIT_MS, move |g| g.request_model(model).unwrap_or(false))
-            .then(move |g| {
-                let me = g.player()?;
-                let heading = me.heading()? + core::f32::consts::PI;
-                let ped = g.spawn_ped(model, me.ahead(COMPANION_DISTANCE_M)?, heading)?;
-                let _ = ped.reset_alpha();
-                let _ = g.notify(&TR.t("character.companion_spawned"));
-                Ok(())
-            })
-            .start();
-        Ok(())
+        spawn_companion(g, configured_companion)
     });
 
     m.action("spawn_prop", Key::None, move |g| {
         if cheats_blocked(g) {
             return Ok(());
         }
-        let me = g.player()?;
-        let model = match configured_prop {
-            Some(m) => m,
-            None => g
-                .objects_near(me.ahead(PROP_DISTANCE_M)?, COPY_RADIUS_M)
-                .iter()
-                .find_map(|o| o.model().ok().filter(|m| m.hash() != 0))
-                .ok_or(Error::NotFound)?,
-        };
-        g.sequence("viper/prop")
-            .require(MODEL_WAIT_MS, move |g| g.request_model(model).unwrap_or(false))
-            .then(move |g| {
-                let me = g.player()?;
-                g.spawn_object_on_ground(model, me.ahead(PROP_DISTANCE_M)?, me.heading()?)?;
-                let _ = g.notify(&TR.t("character.prop_placed"));
-                Ok(())
-            })
-            .start();
-        Ok(())
+        spawn_prop(g, configured_prop)
     });
 
     m.action("inspect", Key::None, inspect);
     m.action("look", Key::None, look);
+    m.action("auto_drive", Key::Home, |g| {
+        if cheats_blocked(g) {
+            return Ok(());
+        }
+        match autodrive::on_hotkey(g) {
+            Ok(()) => viper::log!("auto drive key: active={}", autodrive::active()),
+            Err(e) => {
+                viper::log!("auto drive key: refused: {}", error_text(&e));
+                let _ = g.notify(&format!("Auto Drive: {}", error_text(&e)));
+            }
+        }
+        Ok(())
+    });
     m.action("teleport_waypoint", Key::None, |g| {
         if cheats_blocked(g) {
             return Ok(());
@@ -1615,7 +1409,7 @@ pub fn register(m: &mut Mod) {
         }
         Ok(())
     });
-    let trainer = Rc::new(RefCell::new(Trainer::default()));
+    let trainer = Rc::new(RefCell::new(Trainer { companion: configured_companion, prop: configured_prop, ..Trainer::default() }));
     let max_stats_natives = Rc::clone(&trainer.borrow().stats_natives);
     m.action("max_all_stats", Key::None, move |g| {
         if cheats_blocked(g) {
@@ -1625,25 +1419,24 @@ pub fn register(m: &mut Mod) {
     });
     let pocket_cap = Rc::clone(&trainer.borrow().pocket_cap);
     let pocket_cap_unload = Rc::clone(&pocket_cap);
-    m.on_unload(move |_| {
+    let unload_trainer = trainer.clone();
+    m.on_unload(move |g| {
+        unload_trainer.borrow_mut().stand_down(g);
+        unload_trainer.borrow_mut().story_flow.stand_down(g);
         pocket_cap_unload.restore();
         Ok(())
     });
-    let autoload_trainer = trainer.clone();
+    let stand_down_trainer = trainer.clone();
     m.on_start(move |g| {
+        migrate_saved_settings(g);
         pocket_cap.start(g);
-        let st = autoload_trainer.clone();
-        g.every(1000, move |g| {
-            if g.player().is_err() {
-                return Ok(viper::Flow::Continue);
-            }
-            if g.store().get_bool("trainer.autoload").unwrap_or(false) && viper::host::cheats_allowed() {
-                st.borrow_mut().apply_saved_settings(g);
-            }
-            Ok(viper::Flow::Stop)
-        });
+        {
+            let mut tr = stand_down_trainer.borrow_mut();
+            tr.story_flow.start_save_guard(g);
+            tr.extender.load_saved(g);
+        }
         // Joining a multiplayer server without cheats: what is running goes off, once.
-        let st = autoload_trainer.clone();
+        let st = stand_down_trainer.clone();
         let mut was_allowed = true;
         g.every(1000, move |g| {
             let allowed = viper::host::cheats_allowed();
@@ -1657,6 +1450,103 @@ pub fn register(m: &mut Mod) {
         Ok(())
     });
     m.menu([Key::F4, Key::M], SharedTrainer(trainer));
+}
+
+/// The settings the trainer's old Settings page saved (`trainer.save.*`, applied at start when
+/// `trainer.autoload` was on): (old key, page key, row id) of each toggle.
+const OLD_SAVED_TOGGLES: [(&str, &str, &str); 15] = [
+    ("trainer.save.invincible", "player", "invincible"),
+    ("trainer.save.stamina", "player", "infinite_stamina"),
+    ("trainer.save.fast_run", "player", "fast_run"),
+    ("trainer.save.never_wanted", "player", "never_wanted"),
+    ("trainer.save.inf_ammo", "player", "infinite_ammo"),
+    ("trainer.save.everyone_ignores", "player", "everyone_ignores"),
+    ("trainer.save.infinite_focus", "player", "infinite_focus"),
+    ("trainer.save.no_hunger", "player", "no_hunger"),
+    ("trainer.save.max_accuracy", "weapons", "max_accuracy"),
+    ("trainer.save.auto_money", "money", "auto_fill"),
+    ("trainer.save.traffic_ram", "vehicles", "traffic_ram"),
+    ("trainer.save.auto_repair", "vehicles", "auto_repair"),
+    ("trainer.save.warp_spawned", "vehicles", "warp"),
+    ("trainer.save.clock_hud", "world", "clock_hud"),
+    ("trainer.save.clock_hud_24h", "world", "clock_24h"),
+];
+/// Every key the old Settings page and Pocket Cash Cap wrote.
+const OLD_SAVE_KEYS: [&str; 3] = ["trainer.autoload", "trainer.pocket_cash_cap", "trainer.save."];
+/// How the menu reaches each page the old settings move to: `nav.<page key>` = the submenu row ids
+/// from the first page, joined by the menu's separator (U+001F).
+const MIGRATED_PAGE_PATHS: [(&str, &str); 6] = [
+    ("main", ""),
+    ("player", "player"),
+    ("money", "player\u{1f}money"),
+    ("vehicles", "vehicles"),
+    ("weapons", "weapons"),
+    ("world", "world"),
+];
+
+/// Moves the settings saved by older versions (Settings → Save Current Settings with Auto-Load on,
+/// and the Pocket Cash Cap) into the menu's remembered values, once, so a player keeps them: VIper
+/// hands remembered values back to the menu shortly after the start. The old keys are removed.
+fn migrate_saved_settings(g: &Game<'_>) {
+    let s = g.store();
+    let keys = s.keys();
+    let old: Vec<&String> = keys
+        .iter()
+        .filter(|k| OLD_SAVE_KEYS.iter().any(|o| if o.ends_with('.') { k.starts_with(o) } else { k.as_str() == *o }))
+        .collect();
+    if old.is_empty() {
+        return;
+    }
+    let mut moved: Vec<(String, String)> = Vec::new();
+    if s.get_bool("trainer.autoload").unwrap_or(false) {
+        for (key, page, id) in OLD_SAVED_TOGGLES {
+            if s.get_bool(key).unwrap_or(false) {
+                moved.push((format!("{page}.{id}"), String::from("1")));
+            }
+        }
+        if let Some(ms) = s.get_i64("trainer.save.clock_minute_ms") {
+            if let Some(i) = CLOCK_PRESETS.iter().position(|&p| p.map(i64::from) == Some(ms)) {
+                moved.push((String::from("world.clock_speed"), format!("{i}")));
+            }
+        }
+        let relationship = s.get("trainer.save.relationship_mode").and_then(|m| match m.split_once(':') {
+            Some(("lock", n)) => n.parse::<usize>().ok().filter(|n| (1..=RelationshipLevel::ALL.len()).contains(n)).map(|n| n + 1),
+            Some(("floor", _)) => Some(1),
+            _ => None,
+        });
+        if let Some(i) = relationship {
+            moved.push((String::from("player.relationship"), format!("{i}")));
+        }
+        if let Some(n) = s.get_i64("trainer.save.criminal_lock").filter(|n| (1..=CriminalStatus::ALL.len() as i64).contains(n)) {
+            moved.push((String::from("player.criminal"), format!("{n}")));
+        }
+    }
+    if let Some(i) = s.get_i64("trainer.pocket_cash_cap").and_then(|c| POCKET_CAPS.iter().position(|&p| p == c)).filter(|&i| i > 0) {
+        moved.push((String::from("money.pocket_cap"), format!("{i}")));
+    }
+    let mut migrated_exp = false;
+    for (id, value) in &moved {
+        let _ = s.set(&format!("remember.{id}"), value.as_str());
+        if is_migrated_exp_key(id) {
+            migrated_exp = true;
+        }
+        let page = id.split('.').next().unwrap_or_default();
+        for (pk, path) in MIGRATED_PAGE_PATHS {
+            let needed = pk == page || pk == "main" || (pk == "player" && page == "money");
+            let nav = format!("nav.{pk}");
+            if needed && s.get(&nav).is_none() {
+                let _ = s.set(&nav, path);
+            }
+        }
+    }
+    if migrated_exp {
+        let _ = s.set("menu.experimental", "1");
+    }
+    for k in old {
+        let _ = s.remove(k);
+    }
+    let _ = s.save();
+    viper::log!("trainer: moved {} saved setting(s) from the old Settings page into the menu's remembered values", moved.len());
 }
 
 /// The `vehicle` setting in `viper.toml`.
@@ -1696,25 +1586,114 @@ fn set_never_wanted_state(on: bool) {
     NEVER_WANTED.store(on, Ordering::Relaxed);
 }
 
-/// Multi-tick vehicle spawn: stream the model, create, then let physics settle for a few
-/// ticks before alpha repair / engine-on / optional warp-in. Tracks the exact spawned
-/// vehicle by script handle so nearby traffic is never mistaken for it.
+/// A model's bounding box (`min`, `max`, in its own axes: x right, y forward, z up), from its
+/// archetype (`+ARCH_BOX_MIN` / `+ARCH_BOX_MAX`, float4 each); `None` for an unknown model.
+fn model_box(model: Model) -> Option<(Vec3, Vec3)> {
+    const ARCH_BOX_MIN: usize = 0x30;
+    const ARCH_BOX_MAX: usize = 0x40;
+    let arch = viper::__private::rt::engine::archetype_ptr(model.hash());
+    if arch == 0 {
+        return None;
+    }
+    // SAFETY: the game's own archetype for the model, read only.
+    let (min, max) = unsafe {
+        let r = |o: usize| viper::__private::rt::engine::rd::<[f32; 4]>(arch + o);
+        (r(ARCH_BOX_MIN), r(ARCH_BOX_MAX))
+    };
+    let (min, max) = (Vec3::new(min[0], min[1], min[2]), Vec3::new(max[0], max[1], max[2]));
+    let sane = |v: Vec3| v.is_finite() && v.x.abs() < 200.0 && v.y.abs() < 200.0 && v.z.abs() < 200.0;
+    (sane(min) && sane(max) && max.y > min.y).then_some((min, max))
+}
+
+/// Clear space kept between the player (or the car the player drives) and a spawned vehicle (m).
+const SPAWN_CLEARANCE_M: f32 = 2.5;
+
+/// Where a new vehicle of `model` goes, facing `heading`: straight ahead of the player, far enough
+/// that its tail (its bounding box, so a jet's or a big plane's too) stays `SPAWN_CLEARANCE_M`
+/// clear of the player, or of the nose of the car the player drives, and at least `min_ahead` out;
+/// with its wheels on the ground there. As GTA V trainers do with `GET_MODEL_DIMENSIONS`.
+fn spawn_spot(me: &viper::Player<'_>, model: Model, heading: f32, min_ahead: f32) -> Result<Vec3> {
+    let here = me.position()?;
+    let (back, below) = model_box(model).map_or((2.5, 0.0), |(min, _)| (-min.y.min(0.0), -min.z.min(0.0)));
+    // The player's own extent forward: half a step on foot, the nose of their car when driving.
+    let own = match me.vehicle()? {
+        Some(car) => car.model().ok().and_then(model_box).map_or(3.0, |(_, max)| max.y.max(0.0)),
+        None => 0.5,
+    };
+    let ahead = (own + SPAWN_CLEARANCE_M + back).max(min_ahead);
+    let forward = viper::__private::rt::math::forward(heading);
+    let mut at = here + forward * ahead;
+    if let Some(z) = viper::__private::rt::engine::ground_z(Vec3::new(at.x, at.y, here.z + 3.0)) {
+        if (here.z - z).abs() < 6.0 {
+            at.z = z + below + 0.3;
+        }
+    }
+    viper::log!("spawn spot for {model}: {ahead:.1} m ahead (tail {back:.1} m, own {own:.1} m), z {:.1}", at.z);
+    Ok(at)
+}
+
+/// The first steps of every spawn: has the game build `model` ahead of the player, clear of them
+/// ([`spawn_spot`]; at least `ahead_m`, or `ahead_driving_m` while driving) the way its own scripts do, so the vehicle has working lights
+/// and can be entered, and waits until it is built. `spawned` gets its handle, `driving` whether the
+/// player was driving.
+pub(crate) fn request_ahead<'g, 'r>(
+    seq: viper::Sequence<'g, 'r>,
+    model: Model,
+    ahead_m: f32,
+    ahead_driving_m: f32,
+    spawned: Rc<Cell<Option<ScriptHandle>>>,
+    driving: Rc<Cell<bool>>,
+) -> viper::Sequence<'g, 'r> {
+    let request: Rc<Cell<Option<viper::VehicleRequest>>> = Rc::new(Cell::new(None));
+    let request_in = Rc::clone(&request);
+    seq.then(move |g| {
+        let me = g.player()?;
+        let is_driving = me.vehicle()?.is_some();
+        driving.set(is_driving);
+        let heading = me.heading()?;
+        let at = spawn_spot(&me, model, heading, if is_driving { ahead_driving_m } else { ahead_m })?;
+        request_in.set(Some(g.request_vehicle(model, at, heading)?));
+        Ok(())
+    })
+    .require(viper::VEHICLE_REQUEST_TIMEOUT_MS + 1000, move |g| {
+        let Some(r) = request.get() else { return true };
+        match g.requested_vehicle(&r) {
+            Ok(None) => false,
+            Ok(Some(car)) => {
+                spawned.set(car.entity().handle().ok());
+                let parts = car.parts().map_or(0, |p| p.len());
+                viper::log!("built {model} at {:#x}: lights component {}", car.address(), if parts > 0 { "yes" } else { "no" });
+                true
+            }
+            Err(e) => {
+                viper::log!("the game did not build {model}: {e:?}");
+                request.set(None);
+                true
+            }
+        }
+    })
+}
+
+/// Multi-tick vehicle spawn: the game builds the vehicle, then physics settles for a few ticks
+/// before alpha repair / engine-on / optional warp-in. Tracks the exact spawned vehicle by script
+/// handle so nearby traffic is never mistaken for it.
 fn spawn_vehicle(g: &Game<'_>, model: Model, warp: bool) -> Result<()> {
     let spawned: Rc<Cell<Option<ScriptHandle>>> = Rc::new(Cell::new(None));
     let spawned_in = Rc::clone(&spawned);
     let driving: Rc<Cell<bool>> = Rc::new(Cell::new(false));
-    let driving_in = Rc::clone(&driving);
-    g.sequence("viper/spawn_vehicle")
-        .then(move |g| {
-            let me = g.player()?;
-            let driving = me.vehicle()?.is_some();
-            driving_in.set(driving);
-            let at = me.ahead(if driving { SPAWN_DISTANCE_DRIVING_M } else { SPAWN_DISTANCE_M })?;
-            let heading = me.heading()?;
-            let car = g.spawn_vehicle(model, at, heading)?;
-            spawned_in.set(car.entity().handle().ok());
+    let seq = request_ahead(
+        g.sequence("viper/spawn_vehicle"),
+        model,
+        SPAWN_DISTANCE_M,
+        SPAWN_DISTANCE_DRIVING_M,
+        Rc::clone(&spawned),
+        Rc::clone(&driving),
+    );
+    seq.then(move |g| {
+            let car = spawned_in.get().and_then(|h| g.vehicle_from_handle(h)).ok_or(Error::NotFound)?;
             let _ = car.reset_alpha();
             let _ = car.repair();
+            let _ = car.unlock_no_key();
             let _ = car.set_engine_on(true, true, false);
             viper::log!("spawned {model}: waiting for physics before seating");
             Ok(())
@@ -1729,7 +1708,7 @@ fn spawn_vehicle(g: &Game<'_>, model: Model, warp: bool) -> Result<()> {
             let _ = car.flip_upright();
             let _ = car.reset_alpha();
             let _ = car.set_engine_on(true, true, false);
-            let _ = car.set_invincible(false);
+            let _ = car.unlock_no_key();
             // `enter` waits until the vehicle has settled in the world and never retries a failed
             // seat (issue #7); in a vehicle already, the new one is only placed.
             if warp && !driving.get() {
@@ -1796,30 +1775,36 @@ fn with_vehicle<T>(g: &Game<'_>, f: impl FnOnce(&viper::Vehicle<'_>) -> Result<T
     f(&v)
 }
 
-fn vehicle_quick(g: &Game<'_>, action: u32) -> Result<()> {
+/// The Vehicles page's one-press actions.
+enum VehicleQuick {
+    RepairWash,
+    Flip,
+    Boost,
+}
+
+fn vehicle_quick(g: &Game<'_>, action: VehicleQuick) -> Result<()> {
     with_vehicle(g, |car| match action {
-        0 => {
+        VehicleQuick::RepairWash => {
             let _ = car.repair();
             let _ = car.set_dirt(0.0);
             let _ = car.reset_alpha();
             let _ = g.notify(&TR.t("vehicles.repaired_washed"));
             Ok(())
         }
-        1 => {
+        VehicleQuick::Flip => {
             car.flip_upright()?;
             let _ = g.notify(&TR.t("vehicles.flipped"));
             Ok(())
         }
-        2 => {
+        VehicleQuick::Boost => {
             car.boost(BOOST_SPEED)?;
             let _ = g.notify(&TR.t("vehicles.boosted"));
             Ok(())
         }
-        _ => Err(Error::InvalidArgument("unknown vehicle action")),
     })
 }
 
-fn sqrt_f32(x: f32) -> f32 {
+pub(crate) fn sqrt_f32(x: f32) -> f32 {
     if x <= 0.0 {
         return 0.0;
     }
@@ -1829,7 +1814,7 @@ fn sqrt_f32(x: f32) -> f32 {
     0.5 * (y + x / y)
 }
 
-/// Flings nearby traffic vehicles out of the player's driving path (inspired by maa's Traffic Ram).
+/// Flings nearby traffic vehicles out of the player's driving path.
 fn traffic_ram_tick(g: &Game<'_>) -> Result<()> {
     let me = g.player()?;
     let Some(my_car) = me.vehicle()? else {
@@ -1898,6 +1883,29 @@ fn auto_repair_clean_tick(g: &Game<'_>) -> Result<()> {
     let _ = car.set_dirt(0.0);
     let _ = car.reset_alpha();
     Ok(())
+}
+
+/// More Power: every tick the player's vehicle gets [`POWER_MULTIPLIER`] times the engine pull
+/// (the game drops it after each frame), and each vehicle they get into has its top speed raised by
+/// [`POWER_PERCENT`] once.
+///
+/// Evidence: SET_VEHICLE_CHEAT_POWER_INCREASE and MODIFY_VEHICLE_TOP_SPEED. Verified 2026-12-12,
+/// headless A/B on the airport runway, full throttle for 18 s: 57.3 m/s peak and 724 m, against
+/// 47.0 m/s and 641 m with the old once-only top speed and 35.1 m/s and 544 m stock.
+fn start_power_task(g: &Game<'_>) -> TaskId {
+    let mut boosted: Option<ScriptHandle> = None;
+    g.every(1, move |g| {
+        let me = g.player()?;
+        let Some(car) = me.vehicle()? else {
+            return Ok(viper::Flow::Continue);
+        };
+        let _ = car.set_cheat_power(POWER_MULTIPLIER);
+        let h = car.entity().handle().ok();
+        if h != boosted && car.set_power_percent(POWER_PERCENT).is_ok() {
+            boosted = h;
+        }
+        Ok(viper::Flow::Continue)
+    })
 }
 
 /// Smooth 3D vehicle flight (keyboard & controller):
@@ -1991,7 +1999,7 @@ fn delete_current_vehicle(g: &Game<'_>) -> Result<()> {
                 let _ = g.notify(&TR.t("vehicles.step_out"));
                 return Ok(());
             }
-            // Wait briefly after exit so the ped's exit task and camera release all references
+            // Wait briefly after exit so the ped's exit task and camera let go of the vehicle
             // to the CVehicle before deleting it (prevents a same-tick use-after-free crash).
             g.after(500, move |g| {
                 let Some(v) = g.vehicle_from_handle(handle) else {
@@ -2070,31 +2078,18 @@ fn schedule_draw_weapon(g: &Game<'_>, weapon: Weapon, label: String, ammo: u32, 
     });
 }
 
+/// Everyone Ignores Player: only the player's own flags (everyone and the police ignore them, no
+/// wanted level). Nobody else's relationship group or relationships are touched.
+///
+/// Evidence: SET_EVERYONE_IGNORE_PLAYER via [`viper::Player::set_ignored_by_everyone`]. Verified
+/// 2026-12-12, headless A/B: with the old tick (which also moved peds and rewrote every group's
+/// relationship to the player) 29 of 29 peds within 100 m ended up in the player's group after 6 s
+/// (0 of 31 before); with this one, 0 of 15 before and after.
 fn everyone_ignores_tick(g: &Game<'_>) -> Result<()> {
     let me = g.player()?;
     let _ = me.set_ignored_by_everyone(true);
     let _ = me.set_ignored_by_police(true);
     let _ = me.clear_wanted_level();
-    let _ = me.set_relationship_group(RelationshipGroup::PLAYER);
-    for group in g.relationship_groups() {
-        if group != RelationshipGroup::PLAYER {
-            let _ = g.set_relationship_both(group, RelationshipGroup::PLAYER, Relationship::Companion);
-        }
-    }
-    if let Ok(pos) = me.position() {
-        for ped in g.peds_near(pos, 100.0) {
-            if !ped.is_alive() {
-                continue;
-            }
-            let _ = ped.set_relationship_group(RelationshipGroup::PLAYER);
-            let aggro = ped.task_of(TaskKind::FIGHT).is_ok_and(|t| t.status(g).is_active())
-                || ped.task_of(TaskKind::SHOOT).is_ok_and(|t| t.status(g).is_active())
-                || ped.task_of(TaskKind::FLEE).is_ok_and(|t| t.status(g).is_active());
-            if aggro {
-                let _ = ped.clear_tasks();
-            }
-        }
-    }
     Ok(())
 }
 
@@ -2434,7 +2429,7 @@ fn vehicle_group_index(label: &str) -> usize {
 /// Multi-tick, failure-safe character switch. The player is never left invisible:
 /// the model must be loaded before the switch, alpha is reset after, and a failed
 /// load aborts the sequence without touching the current ped.
-fn switch_character(g: &Game<'_>, model: Model, name: String) -> Result<()> {
+pub(crate) fn switch_character(g: &Game<'_>, model: Model, name: String) -> Result<()> {
     let first = name.clone();
     g.sequence("viper/character")
         .require(MODEL_WAIT_MS, move |g| match g.request_model(model) {
@@ -2492,85 +2487,56 @@ fn switch_to_nearest_visible(g: &Game<'_>) -> Result<()> {
     switch_character(g, model, TR.t("character.nearest_visible_name"))
 }
 
-fn waypoint_teleport(g: &Game<'_>) -> Result<()> {
-    let (x, y) = g.waypoint().ok_or(Error::Refused("no waypoint on the map"))?;
-    let at = Vec3::new(x, y, 0.0);
-    let was_invincible = Rc::new(Cell::new(false));
-    let was_invincible_in = Rc::clone(&was_invincible);
-    g.sequence("viper/waypoint_teleport")
-        .then(move |g| {
-            g.request_collision_at(at)?;
-            g.set_streaming_focus(Some(at), 2000)?;
-            Ok(())
-        })
-        .wait(500)
-        .then(move |g| {
-            let me = g.player()?;
-            let already = me.is_invincible().unwrap_or(false);
-            was_invincible_in.set(already);
-            if !already {
-                let _ = me.set_invincible(true);
-            }
-            if let Some(car) = me.vehicle()? {
-                // Best effort for a driving teleport: move the vehicle high and let it settle.
-                let high = Vec3::new(at.x, at.y, me.position()?.z + 8.0);
-                let _ = car.set_position(high);
-            } else {
-                me.teleport_to_waypoint()?;
-            }
-            Ok(())
-        })
-        .wait(1200)
-        .then(move |g| {
-            let me = g.player()?;
-            if !was_invincible.get() {
-                let _ = me.set_invincible(false);
-            }
-            let _ = me.reset_alpha();
-            let _ = g.notify(&TR.t("teleport.waypoint_done"));
-            Ok(())
-        })
-        .start();
-    Ok(())
+/// Whether the player may take control of `ped`: only the world's own ambient people
+/// ([`viper::Entity::is_ambient`]: population types 1 to 5, no script owner). Mission and script
+/// characters are left alone: becoming one can break the scene that owns it.
+///
+/// Evidence: the population type read of [`viper::Entity::is_ambient`]. Verified 2026-12-12,
+/// headless: 42 of the 42 peds within 120 m of the Key Lento house passed, and taking over the
+/// nearest one worked (the player became that ped, alive, 5 s later).
+fn is_controllable(ped: &viper::Ped<'_>) -> bool {
+    ped.entity().is_ambient().unwrap_or(false)
 }
 
-fn teleport_to(g: &Game<'_>, at: Vec3, label: &str) -> Result<()> {
-    let label = label.to_string();
-    let was_invincible = Rc::new(Cell::new(false));
-    let was_invincible_in = Rc::clone(&was_invincible);
-    g.sequence("viper/teleport")
-        .then(move |g| {
-            g.request_collision_at(at)?;
-            g.set_streaming_focus(Some(at), 1500)?;
-            Ok(())
-        })
-        .wait(400)
-        .then(move |g| {
-            let me = g.player()?;
-            let already = me.is_invincible().unwrap_or(false);
-            was_invincible_in.set(already);
-            if !already {
-                let _ = me.set_invincible(true);
-            }
-            if let Some(car) = me.vehicle()? {
-                let high = Vec3::new(at.x, at.y, at.z + 2.0);
-                let _ = car.set_position(high);
-            } else {
-                me.teleport(Vec3::new(at.x, at.y, at.z + 1.0))?;
-            }
-            Ok(())
-        })
-        .wait(900)
-        .then(move |g| {
-            let me = g.player()?;
-            if !was_invincible.get() {
-                let _ = me.set_invincible(false);
-            }
-            let _ = me.reset_alpha();
-            let _ = g.notify(&TR.f("teleport.done", &[("place", label.as_str())]));
-            Ok(())
-        })
-        .start();
+fn waypoint_teleport(g: &Game<'_>) -> Result<()> {
+    let (x, y) = g.waypoint().ok_or(Error::Refused("no waypoint on the map"))?;
+    land_with_notice(g, Vec3::new(x, y, 0.0), None, TR.t("teleport.waypoint_done"))
+}
+
+pub(crate) fn teleport_to(g: &Game<'_>, at: Vec3, label: &str) -> Result<()> {
+    land_with_notice(g, at, Some(at.z), TR.f("teleport.done", &[("place", label)]))
+}
+
+/// Teleports the player (with their vehicle) to `at`: onto the ground there, or to the exact spot
+/// `exact` height, invincible meanwhile, and shows `done` once they have landed.
+fn land_with_notice(g: &Game<'_>, at: Vec3, exact: Option<f32>, done: String) -> Result<()> {
+    g.request_collision_at(Vec3::new(at.x, at.y, exact.unwrap_or(0.0)))?;
+    g.set_streaming_focus(Some(at), 12_000)?;
+    let me = g.player()?;
+    let was_invincible = me.is_invincible().unwrap_or(false);
+    if !was_invincible {
+        let _ = me.set_invincible(true);
+    }
+    match exact {
+        Some(z) => me.teleport_to_spot(Vec3::new(at.x, at.y, z))?,
+        None => me.teleport_to_ground(at.x, at.y)?,
+    }
+    g.every(250, move |g| {
+        let Some(outcome) = g.teleport_outcome() else {
+            return Ok(viper::Flow::Continue);
+        };
+        let me = g.player()?;
+        if !was_invincible {
+            let _ = me.set_invincible(false);
+        }
+        let _ = me.reset_alpha();
+        let _ = g.set_streaming_focus(None, 0);
+        let _ = g.notify(&match outcome {
+            viper::TeleportOutcome::Landed { .. } => done.clone(),
+            _ => TR.t("teleport.returned"),
+        });
+        Ok(viper::Flow::Stop)
+    });
     Ok(())
 }
 
@@ -2586,7 +2552,7 @@ fn slot_rows(g: &Game<'_>) -> Vec<Row> {
             Some(p) => TR.f("teleport.slot_saved", &[("slot", &slot), ("x", &coord(p.x)), ("y", &coord(p.y)), ("z", &coord(p.z))]),
             None => TR.f("teleport.slot_empty", &[("slot", &slot)]),
         };
-        rows.push(Row::submenu(label));
+        rows.push(Row::submenu(label).id(SLOT_IDS[i]));
     }
     rows
 }
@@ -2616,7 +2582,7 @@ fn veh_slot_rows(g: &Game<'_>) -> Vec<Row> {
             }
             None => TR.f("garage.row_empty", &[("slot", &slot)]),
         };
-        rows.push(Row::submenu(label));
+        rows.push(Row::submenu(label).id(SLOT_IDS[i]));
     }
     rows
 }
@@ -2736,10 +2702,17 @@ struct Trainer {
     listed_weapons: Vec<WeaponModel>,
     weapon_cat: usize,
     vehicle_cat: usize,
-    weather: Vec<u32>,
+    /// The weather types on the World page's Weather row (after "Natural").
+    weather: Vec<(u32, &'static str)>,
     warp_spawned: bool,
+    /// The prop models listed on World → Props.
     props: Vec<Model>,
-    active_slot: usize,
+    /// `[mod]` settings: the companion and prop models the Character rows and hotkeys spawn.
+    companion: Option<Model>,
+    prop: Option<Model>,
+    /// Freeze time as the player set it (the game's clock pause flag also holds while a clock speed
+    /// is set, so it can't tell).
+    freeze_time: bool,
     skip_checkpoint: bool,
     skip_task: Option<TaskId>,
     relationship_mode: RelationshipMode,
@@ -2757,6 +2730,10 @@ struct Trainer {
     auto_repair_task: Option<TaskId>,
     vehicle_flight: bool,
     vehicle_flight_task: Option<TaskId>,
+    /// More power: the cheat power held every tick and the top speed raised once on each vehicle
+    /// the player drives.
+    power: bool,
+    power_task: Option<TaskId>,
     everyone_ignores: bool,
     everyone_ignores_task: Option<TaskId>,
     infinite_focus: bool,
@@ -2768,6 +2745,23 @@ struct Trainer {
     clock_hud: bool,
     clock_hud_24h: bool,
     clock_hud_task: Option<TaskId>,
+    speed_hud: bool,
+    speed_hud_task: Option<TaskId>,
+    speed_hud_sub: Rc<RefCell<Option<viper::Subtitle>>>,
+    veh_extras: veh_extras::VehExtras,
+    story_flow: story_flow::StoryFlowState,
+    world_extras: world_extras::WorldExtras,
+    char_extras: char_extras::CharExtras,
+    sandbox_props: sandbox_props::SandboxPropsState,
+    extender: extender_menu::ExtenderMenuState,
+}
+
+/// Cancels the task in `slot` (if any) and keeps `next` there.
+fn replace_task(g: &Game<'_>, slot: &mut Option<TaskId>, next: Option<TaskId>) {
+    if let Some(id) = slot.take() {
+        g.cancel(id);
+    }
+    *slot = next;
 }
 
 fn format_game_clock(hour: u32, minute: u32, use_24h: bool) -> String {
@@ -2783,6 +2777,49 @@ fn format_game_clock(hour: u32, minute: u32, use_24h: bool) -> String {
         };
         TR.f(key, &[("hour", &format!("{h12}")), ("minute", &minute)])
     }
+}
+
+fn format_speed_engine_hud(speed_mps: f32, engine_on: bool) -> String {
+    let s = if speed_mps.is_finite() && speed_mps > 0.0 { speed_mps } else { 0.0 };
+    let mph = (s * 2.236_936_3 + 0.5) as u32;
+    let kmh = (s * 3.6 + 0.5) as u32;
+    format!("{mph} MPH  |  {kmh} KM/H  |  Engine: {}", if engine_on { "ON" } else { "OFF" })
+}
+
+fn clear_speed_hud_subtitle(g: &Game<'_>, slot: &RefCell<Option<viper::Subtitle>>) {
+    if let Some(prev) = slot.borrow_mut().take() {
+        g.remove_subtitle(prev);
+    }
+}
+
+fn start_speed_hud_task(g: &Game<'_>, slot: Rc<RefCell<Option<viper::Subtitle>>>) -> TaskId {
+    let last_text: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
+    let ticks_since_draw = Rc::new(Cell::new(0u32));
+    g.every(200, move |g| {
+        let player = g.player().ok();
+        let vehicle = player.as_ref().and_then(|p| p.vehicle().ok().flatten());
+        let Some(v) = vehicle else {
+            clear_speed_hud_subtitle(g, &slot);
+            last_text.borrow_mut().clear();
+            ticks_since_draw.set(0);
+            return Ok(viper::Flow::Continue);
+        };
+        let speed = v.speed().unwrap_or(0.0);
+        let engine_on = v.is_engine_on().unwrap_or(false);
+        let text = format_speed_engine_hud(speed, engine_on);
+        let ticks = ticks_since_draw.get().saturating_add(1);
+        if *last_text.borrow() != text || ticks >= 8 {
+            clear_speed_hud_subtitle(g, &slot);
+            if let Ok(sub) = g.subtitle(&text, 2500) {
+                *slot.borrow_mut() = Some(sub);
+            }
+            *last_text.borrow_mut() = text;
+            ticks_since_draw.set(0);
+        } else {
+            ticks_since_draw.set(ticks);
+        }
+        Ok(viper::Flow::Continue)
+    })
 }
 
 fn start_clock_hud_task(g: &Game<'_>, use_24h: bool) -> TaskId {
@@ -2810,9 +2847,109 @@ fn start_clock_hud_task(g: &Game<'_>, use_24h: bool) -> TaskId {
     })
 }
 
+/// A clock speed choice as the World page shows it ("Default", "1:1 Real Time", "2s/min").
+fn clock_speed_label(ms: Option<u32>) -> String {
+    match ms {
+        None => TR.t("world.clock_speed_default"),
+        Some(60_000) => TR.t("world.clock_speed_real"),
+        Some(ms) if ms % 1000 == 0 => TR.f("world.clock_speed_secs", &[("seconds", &format!("{}", ms / 1000))]),
+        Some(ms) => TR.f("world.clock_speed_secs", &[("seconds", &format!("{}.{}", ms / 1000, (ms % 1000) / 100))]),
+    }
+}
+
+/// The relationship choices on the Player page, in order: natural, keep from dropping, then held
+/// at each tier.
+fn relationship_options() -> Vec<String> {
+    let mut v = alloc::vec![TR.t("relationship.natural"), TR.t("relationship.prevent")];
+    v.extend(RelationshipLevel::ALL.iter().map(|&l| relationship_label(l)));
+    v
+}
+
+/// The criminal profile choices: natural, then held at each tier.
+fn criminal_options() -> Vec<String> {
+    let mut v = alloc::vec![TR.t("criminal.natural")];
+    v.extend(CriminalStatus::ALL.iter().map(|&c| criminal_label(c)));
+    v
+}
+
+/// The prop models of the objects near `at`, nearest first, each once, that can be placed again:
+/// props don't stream through model requests, so only a model whose data is in memory (an object
+/// of it in the world with its drawable) can be spawned.
+fn nearby_prop_models(g: &Game<'_>, at: Vec3, limit: usize) -> Vec<(Model, f32)> {
+    let mut out: Vec<(Model, f32)> = Vec::new();
+    for o in g.objects_near(at, PROP_SEARCH_RADIUS) {
+        let Ok(model) = o.model() else { continue };
+        if model.hash() == 0 || out.iter().any(|(m, _)| *m == model) {
+            continue;
+        }
+        if viper::__private::rt::engine::object_model_in_use(model.hash()).is_none() {
+            continue;
+        }
+        let dist = o.position().map_or(0.0, |p| p.distance(at));
+        out.push((model, dist));
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+/// Places a prop 2 m in front of the player: `model`, or the nearest prop model that can be placed.
+///
+/// Evidence: the old path waited for a model request that never reports a prop loaded ("condition
+/// did not hold within 6000 ms" on 2026-12-12); props are placed straight from the loaded model now.
+fn spawn_prop(g: &Game<'_>, model: Option<Model>) -> Result<()> {
+    let me = g.player()?;
+    let at = me.ahead(PROP_DISTANCE_M)?;
+    let heading = me.heading()?;
+    let candidates: Vec<Model> = match model {
+        Some(m) => alloc::vec![m],
+        None => nearby_prop_models(g, at, 8).into_iter().map(|(m, _)| m).collect(),
+    };
+    for m in candidates {
+        match g.spawn_object_on_ground(m, at, heading) {
+            Ok(_) => {
+                let _ = g.notify(&TR.t("character.prop_placed"));
+                return Ok(());
+            }
+            Err(Error::ModelNotLoaded) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let _ = g.notify(&TR.t("character.prop_not_loaded"));
+    Ok(())
+}
+
+/// Spawns a companion 3 m in front of the player: `model`, or the nearest ped's (else the player's).
+pub(crate) fn spawn_companion(g: &Game<'_>, model: Option<Model>) -> Result<()> {
+    let me = g.player()?;
+    let at = me.ahead(COMPANION_DISTANCE_M)?;
+    let model = match model {
+        Some(m) => m,
+        None => g
+            .peds_near(at, COPY_RADIUS_M)
+            .first()
+            .and_then(|p| p.model().ok())
+            .or_else(|| me.model().ok())
+            .ok_or(Error::NotFound)?,
+    };
+    g.sequence("viper/companion")
+        .require(MODEL_WAIT_MS, move |g| g.request_model(model).unwrap_or(false))
+        .then(move |g| {
+            let me = g.player()?;
+            let heading = me.heading()? + core::f32::consts::PI;
+            let ped = g.spawn_ped(model, me.ahead(COMPANION_DISTANCE_M)?, heading)?;
+            let _ = ped.reset_alpha();
+            let _ = g.notify(&TR.t("character.companion_spawned"));
+            Ok(())
+        })
+        .start();
+    Ok(())
+}
+
 impl Trainer {
     /// Other characters near the player: story characters (Jason, Lucia, Mandy) anywhere loaded,
-    /// then the nearest others within `CHAR_SEARCH_RADIUS` (from #8).
+    /// then the nearest others within `CHAR_SEARCH_RADIUS`.
     fn nearby_characters_page(&mut self, g: &Game<'_>, page_id: u32, title: &str) -> Result<Page> {
         let me = g.player()?;
         let here = me.position()?;
@@ -2821,6 +2958,9 @@ impl Trainer {
         for p in g.peds() {
             let addr = p.entity().address();
             if addr == my_addr {
+                continue;
+            }
+            if page_id == CONTROL_PEDS && !is_controllable(&p) {
                 continue;
             }
             let Ok(pos) = p.position() else { continue };
@@ -2835,122 +2975,65 @@ impl Trainer {
         found.truncate(CHAR_LIST_LIMIT);
         self.listed_peds = found.iter().map(|c| c.2).collect();
         let rows = if found.is_empty() {
-            alloc::vec![Row::action(TR.t("character.none_nearby"))]
+            alloc::vec![Row::action(TR.t("character.none_nearby")).id("none")]
         } else {
             found
                 .into_iter()
                 .map(|(_, dist, _, name)| Row::action(name).detail(TR.f("character.distance", &[("meters", &format!("{dist:.0}"))])))
                 .collect()
         };
-        Ok(Page::new(page_id, title, rows))
+        let key = if page_id == WARP_PEDS { "warp" } else { "control" };
+        Ok(Page::new(page_id, title, rows).key(key))
     }
 
-    fn main_page() -> Page {
+    fn main_page(g: &Game<'_>) -> Page {
+        let auto_load = auto_load_enabled(g);
+        let exp_unlocked = experimental_unlocked(g);
+        let saved_count = count_remembered_settings(g);
+        let save_detail = if saved_count == 0 {
+            String::from("auto-saved")
+        } else {
+            format!("{saved_count} saved")
+        };
         Page::new(
             MAIN,
             TR.t("main.title"),
             alloc::vec![
-                Row::submenu(TR.t("player.title")).description(TR.t("main.player_desc")),
-                Row::submenu(TR.t("vehicles.title")).description(TR.t("main.vehicles_desc")),
-                Row::submenu(TR.t("weapons.title")).description(TR.t("main.weapons_desc")),
-                Row::submenu(TR.t("character.title")).description(TR.t("main.character_desc")),
-                Row::submenu(TR.t("teleport.title")).description(TR.t("main.teleport_desc")),
-                Row::submenu(TR.t("world.title")).description(TR.t("main.world_desc")),
-                Row::submenu(TR.t("debug.title")).description(TR.t("main.debug_desc")),
-                Row::submenu(TR.t("settings.title")).description(TR.t("main.settings_desc")),
+                Row::submenu(TR.t("player.title")).id("player").description(TR.t("main.player_desc")),
+                Row::submenu(TR.t("vehicles.title")).id("vehicles").description(TR.t("main.vehicles_desc")),
+                Row::submenu(TR.t("weapons.title")).id("weapons").description(TR.t("main.weapons_desc")),
+                Row::submenu(TR.t("character.title")).id("character").description(TR.t("main.character_desc")),
+                Row::submenu(TR.t("teleport.title")).id("teleport").description(TR.t("main.teleport_desc")),
+                Row::submenu(TR.t("world.title")).id("world").description(TR.t("main.world_desc")),
+                Row::submenu("Story Flow & Save Guard")
+                    .id("story_flow")
+                    .description("266 Story Flow nodes, 105 Script Stages, Active Node Pass/Skip & Save Protection."),
+                Row::submenu("Sandbox Toys & Prop Sets")
+                    .id("sandbox_props")
+                    .description("17 Sandbox Toys, 4,774 Human-Scale Props & Persistent Saved Prop Sets."),
+                Row::submenu("Extender, Scripts & Profiler")
+                    .id("extender")
+                    .description("In-Game Luau Script Manager, VFS Manager & Live Performance Profiler."),
+                Row::submenu(TR.t("debug.title")).id("debug").description(TR.t("main.debug_desc")),
+                Row::toggle("Auto-Load on Startup", auto_load)
+                    .id("auto_load")
+                    .no_remember()
+                    .description("Automatically restore saved trainer toggles & EXP settings on startup."),
+                Row::toggle("Unlock Experimental (EXP)", exp_unlocked)
+                    .id("unlock_exp")
+                    .no_remember()
+                    .description("Unlock Experimental (EXP) toggles & allow them to auto-load on startup."),
+                Row::action("Save Settings Now")
+                    .id("save_settings")
+                    .detail(save_detail)
+                    .description("Toggles auto-save to store.txt; press to force-save all settings immediately."),
+                Row::action("Version")
+                    .id("version")
+                    .detail(format!("v{MOD_VERSION}"))
+                    .description("Currently loaded VIper Pro Trainer build version."),
             ],
         )
-    }
-
-    fn settings_page(&self, g: &Game<'_>) -> Page {
-        let autoload = g.store().get_bool("trainer.autoload").unwrap_or(false);
-        Page::new(
-            SETTINGS,
-            TR.t("settings.title"),
-            alloc::vec![
-                Row::toggle(TR.t("settings.autoload"), autoload).description(TR.t("settings.autoload_desc")),
-                Row::action(TR.t("settings.save")).description(TR.t("settings.save_desc")),
-                Row::action(TR.t("settings.clear")).description(TR.t("settings.clear_desc")),
-            ],
-        )
-    }
-
-    fn save_settings(&self, g: &Game<'_>) {
-        let s = g.store();
-        let _ = s.set("trainer.autoload", "true");
-        if let Ok(me) = g.player() {
-            let _ = s.set("trainer.save.invincible", me.is_invincible().unwrap_or(false));
-            let _ = s.set("trainer.save.stamina", me.has_infinite_stamina().unwrap_or(false));
-            let _ = s.set("trainer.save.fast_run", me.run_speed() > 1.0);
-            let _ = s.set("trainer.save.never_wanted", never_wanted_state());
-            let _ = s.set("trainer.save.no_ragdoll", !me.can_ragdoll().unwrap_or(true));
-            let _ = s.set("trainer.save.inf_ammo", me.has_infinite_ammo());
-        }
-        let _ = s.set("trainer.save.max_accuracy", self.max_accuracy);
-        let _ = s.set("trainer.save.auto_money", self.auto_money);
-        let _ = s.set("trainer.save.traffic_ram", self.traffic_ram);
-        let _ = s.set("trainer.save.auto_repair", self.auto_repair_clean);
-        let _ = s.set("trainer.save.warp_spawned", self.warp_spawned);
-        let _ = s.set("trainer.save.everyone_ignores", self.everyone_ignores);
-        let _ = s.set("trainer.save.infinite_focus", self.infinite_focus);
-        let _ = s.set("trainer.save.no_hunger", self.no_hunger);
-        let _ = s.set("trainer.save.clock_hud", self.clock_hud);
-        let _ = s.set("trainer.save.clock_hud_24h", self.clock_hud_24h);
-        match self.clock_minute_ms {
-            Some(ms) => {
-                let _ = s.set("trainer.save.clock_minute_ms", ms as i64);
-            }
-            None => {
-                let _ = s.remove("trainer.save.clock_minute_ms");
-            }
-        }
-        match &self.relationship_mode {
-            RelationshipMode::Natural => {
-                let _ = s.remove("trainer.save.relationship_mode");
-            }
-            RelationshipMode::Locked(lvl) => {
-                let _ = s.set("trainer.save.relationship_mode", format!("lock:{}", lvl.level()));
-            }
-            RelationshipMode::PreventDecrease(floor) => {
-                let _ = s.set("trainer.save.relationship_mode", format!("floor:{}", floor.get().level()));
-            }
-        }
-        match self.fixed_criminal {
-            Some(c) => {
-                let _ = s.set("trainer.save.criminal_lock", c.level() as i64);
-            }
-            None => {
-                let _ = s.remove("trainer.save.criminal_lock");
-            }
-        }
-    }
-
-    fn clear_saved_settings(&self, g: &Game<'_>) {
-        let s = g.store();
-        let _ = s.set("trainer.autoload", "false");
-        for k in [
-            "trainer.save.invincible",
-            "trainer.save.stamina",
-            "trainer.save.fast_run",
-            "trainer.save.never_wanted",
-            "trainer.save.no_ragdoll",
-            "trainer.save.inf_ammo",
-            "trainer.save.max_accuracy",
-            "trainer.save.auto_money",
-            "trainer.save.traffic_ram",
-            "trainer.save.auto_repair",
-            "trainer.save.warp_spawned",
-            "trainer.save.everyone_ignores",
-            "trainer.save.infinite_focus",
-            "trainer.save.no_hunger",
-            "trainer.save.clock_hud",
-            "trainer.save.clock_hud_24h",
-            "trainer.save.clock_minute_ms",
-            "trainer.save.relationship_mode",
-            "trainer.save.criminal_lock",
-        ] {
-            let _ = s.remove(k);
-        }
+        .key("main")
     }
 
     /// Switches off every cheat that keeps running (a multiplayer server without cheats): the
@@ -2961,10 +3044,10 @@ impl Trainer {
             let _ = me.set_infinite_ammo(false);
             let _ = me.set_infinite_stamina(false);
             let _ = me.set_run_speed(1.0);
+            let _ = me.set_vehicle_invincible(false);
             for d in [DamageType::BULLET, DamageType::FIRE, DamageType::EXPLOSION, DamageType::FALL] {
                 let _ = me.set_proof(d, false);
             }
-            let _ = me.set_can_ragdoll(true);
             if never_wanted_state() {
                 let _ = me.never_wanted(false);
                 set_never_wanted_state(false);
@@ -2980,6 +3063,7 @@ impl Trainer {
             &mut self.traffic_ram_task,
             &mut self.auto_repair_task,
             &mut self.vehicle_flight_task,
+            &mut self.power_task,
             &mut self.everyone_ignores_task,
             &mut self.infinite_focus_task,
             &mut self.no_hunger_task,
@@ -2993,278 +3077,129 @@ impl Trainer {
         self.traffic_ram = false;
         self.auto_repair_clean = false;
         self.vehicle_flight = false;
+        self.power = false;
         self.everyone_ignores = false;
         self.infinite_focus = false;
         self.no_hunger = false;
+        self.veh_extras.stand_down(g);
+        self.world_extras.stand_down(g);
+        self.sandbox_props.stand_down(g);
         viper::log!("trainer: cheats denied by the multiplayer server; toggles switched off");
     }
 
-    fn apply_saved_settings(&mut self, g: &Game<'_>) {
-        let s = g.store();
-        let mut applied = 0usize;
-        if let Ok(me) = g.player() {
-            if s.get_bool("trainer.save.invincible").unwrap_or(false) {
-                let _ = me.set_invincible(true);
-                applied += 1;
-            }
-            if s.get_bool("trainer.save.stamina").unwrap_or(false) {
-                let _ = me.set_infinite_stamina(true);
-                applied += 1;
-            }
-            if s.get_bool("trainer.save.fast_run").unwrap_or(false) {
-                let _ = me.set_run_speed(FAST_RUN);
-                applied += 1;
-            }
-            if s.get_bool("trainer.save.never_wanted").unwrap_or(false) {
-                let _ = me.never_wanted(true);
-                set_never_wanted_state(true);
-                applied += 1;
-            }
-            if s.get_bool("trainer.save.no_ragdoll").unwrap_or(false) {
-                let _ = me.set_can_ragdoll(false);
-                applied += 1;
-            }
-            if s.get_bool("trainer.save.inf_ammo").unwrap_or(false) {
-                let _ = me.set_infinite_ammo(true);
-                applied += 1;
-            }
-        }
-        if s.get_bool("trainer.save.max_accuracy").unwrap_or(false) {
-            self.max_accuracy = true;
-            if let Some(id) = self.max_accuracy_task.take() {
-                g.cancel(id);
-            }
-            self.max_accuracy_task = Some(g.every(2000, |g| {
-                if let Ok(me) = g.player() {
-                    let _ = me.set_accuracy(100);
-                }
-                Ok(viper::Flow::Continue)
-            }));
-            applied += 1;
-        }
-        if s.get_bool("trainer.save.infinite_focus").unwrap_or(false) {
-            self.infinite_focus = true;
-            if let Some(id) = self.infinite_focus_task.take() {
-                g.cancel(id);
-            }
-            self.infinite_focus_task =
-                Some(start_infinite_focus_task(g, Rc::clone(&self.stats_natives)));
-            applied += 1;
-        }
-        if s.get_bool("trainer.save.no_hunger").unwrap_or(false) {
-            self.no_hunger = true;
-            if let Some(id) = self.no_hunger_task.take() {
-                g.cancel(id);
-            }
-            self.no_hunger_task =
-                Some(start_no_hunger_task(g, Rc::clone(&self.stats_natives)));
-            applied += 1;
-        }
-        if s.get_bool("trainer.save.auto_money").unwrap_or(false) {
-            self.auto_money = true;
-            if let Some(id) = self.auto_money_task.take() {
-                g.cancel(id);
-            }
-            self.auto_money_task = Some(start_auto_money_task(g));
-            applied += 1;
-        }
-        if s.get_bool("trainer.save.traffic_ram").unwrap_or(false) {
-            self.traffic_ram = true;
-            if let Some(id) = self.traffic_ram_task.take() {
-                g.cancel(id);
-            }
-            self.traffic_ram_task = Some(g.every(33, |g| {
-                let _ = traffic_ram_tick(g);
-                Ok(viper::Flow::Continue)
-            }));
-            applied += 1;
-        }
-        if s.get_bool("trainer.save.auto_repair").unwrap_or(false) {
-            self.auto_repair_clean = true;
-            if let Some(id) = self.auto_repair_task.take() {
-                g.cancel(id);
-            }
-            self.auto_repair_task = Some(g.every(500, |g| {
-                let _ = auto_repair_clean_tick(g);
-                Ok(viper::Flow::Continue)
-            }));
-            applied += 1;
-        }
-        if s.get_bool("trainer.save.warp_spawned").unwrap_or(false) {
-            self.warp_spawned = true;
-            applied += 1;
-        }
-        if s.get_bool("trainer.save.everyone_ignores").unwrap_or(false) {
-            self.everyone_ignores = true;
-            if let Some(id) = self.everyone_ignores_task.take() {
-                g.cancel(id);
-            }
-            let _ = everyone_ignores_tick(g);
-            self.everyone_ignores_task = Some(g.every(250, |g| {
-                let _ = everyone_ignores_tick(g);
-                Ok(viper::Flow::Continue)
-            }));
-            applied += 1;
-        }
-        if let Some(ms) = s.get_i64("trainer.save.clock_minute_ms").filter(|&v| v > 0 && v <= 3_600_000) {
-            let ms = ms as u32;
-            self.clock_minute_ms = Some(ms);
-            let _ = g.set_minute_length(ms);
-            applied += 1;
-        }
-        if s.get_bool("trainer.save.clock_hud_24h").unwrap_or(false) {
-            self.clock_hud_24h = true;
-        }
-        if s.get_bool("trainer.save.clock_hud").unwrap_or(false) {
-            self.clock_hud = true;
-            if let Some(id) = self.clock_hud_task.take() {
-                g.cancel(id);
-            }
-            self.clock_hud_task = Some(start_clock_hud_task(g, self.clock_hud_24h));
-            applied += 1;
-        }
-        if let Some(mode_str) = s.get("trainer.save.relationship_mode") {
-            if let Some(id) = self.relationship_task.take() {
-                g.cancel(id);
-            }
-            if let Some(rest) = mode_str.strip_prefix("lock:") {
-                if let Ok(lvl_num) = rest.parse::<usize>() {
-                    if let Some(&level) = lvl_num.checked_sub(1).and_then(|i| RelationshipLevel::ALL.get(i)) {
-                        let _ = g.set_relationship_level(level);
-                        self.relationship_mode = RelationshipMode::Locked(level);
-                        self.relationship_task = Some(g.every(2000, move |g| {
-                            let _ = g.set_relationship_level(level);
-                            Ok(viper::Flow::Continue)
-                        }));
-                        applied += 1;
-                    }
-                }
-            } else if let Some(rest) = mode_str.strip_prefix("floor:") {
-                if let Ok(lvl_num) = rest.parse::<usize>() {
-                    if let Some(&saved_floor) = lvl_num.checked_sub(1).and_then(|i| RelationshipLevel::ALL.get(i)) {
-                        let cur = g.relationship_level().unwrap_or(saved_floor);
-                        let start = if cur.level() > saved_floor.level() { cur } else { saved_floor };
-                        let floor = Rc::new(Cell::new(start));
-                        let floor_task = floor.clone();
-                        self.relationship_mode = RelationshipMode::PreventDecrease(floor);
-                        self.relationship_task = Some(g.every(2000, move |g| {
-                            if let Ok(now) = g.relationship_level() {
-                                if now.level() > floor_task.get().level() {
-                                    floor_task.set(now);
-                                } else if now.level() < floor_task.get().level() {
-                                    let _ = g.set_relationship_level(floor_task.get());
-                                }
-                            }
-                            Ok(viper::Flow::Continue)
-                        }));
-                        applied += 1;
-                    }
-                }
-            }
-        }
-        if let Some(lvl_num) = s.get_i64("trainer.save.criminal_lock").filter(|&v| v >= 1) {
-            if let Some(&status) = CriminalStatus::ALL.get((lvl_num - 1) as usize) {
-                if let Some(id) = self.criminal_task.take() {
-                    g.cancel(id);
-                }
-                let _ = g.set_criminal_status(status);
-                self.fixed_criminal = Some(status);
-                self.criminal_task = Some(g.every(2000, move |g| {
-                    let _ = g.set_criminal_status(status);
-                    Ok(viper::Flow::Continue)
-                }));
-                applied += 1;
-            }
-        }
-        if applied > 0 {
-            viper::log!("trainer autoload: restored {applied} saved setting(s)");
-            let _ = g.notify(&TR.n("settings.autoloaded", applied as u64, &[]));
+    fn relationship_index(&self) -> usize {
+        match &self.relationship_mode {
+            RelationshipMode::Natural => 0,
+            RelationshipMode::PreventDecrease => 1,
+            RelationshipMode::Locked(l) => 1 + l.level() as usize,
         }
     }
 
     fn player_page(&self, g: &Game<'_>) -> Result<Page> {
         let me = g.player()?;
-        let rel: String = match &self.relationship_mode {
-            RelationshipMode::Natural => TR.t("player.status_natural"),
-            RelationshipMode::Locked(r) => TR.f("player.status_locked", &[("level", &relationship_label(*r))]),
-            RelationshipMode::PreventDecrease(f) => TR.f("player.status_no_drop", &[("level", &relationship_label(f.get()))]),
-        };
-        let crim: String = self.fixed_criminal.map_or_else(
-            || TR.t("player.status_natural"),
-            |c| TR.f("player.status_locked", &[("level", &criminal_label(c))]),
-        );
         let cash: String = me.cash().map_or(String::from("-"), dollars);
+        let crim = self.fixed_criminal.map_or(0, |c| c.level() as usize);
         Ok(Page::new(
             PLAYER,
             TR.t("player.title"),
             alloc::vec![
-                Row::action(TR.t("player.heal")).description(TR.t("player.heal_desc")),
-                Row::toggle(TR.t("player.invincible"), me.is_invincible()?).description(TR.t("player.invincible_desc")),
-                Row::toggle(TR.t("player.never_wanted"), never_wanted_state()).description(TR.t("player.never_wanted_desc")),
-                Row::toggle(TR.t("player.infinite_ammo"), me.has_infinite_ammo()).description(TR.t("player.infinite_ammo_desc")),
-                Row::toggle(TR.t("player.infinite_stamina"), me.has_infinite_stamina()?).description(TR.t("player.infinite_stamina_desc")),
-                Row::toggle(TR.t("player.fast_run"), me.run_speed() > 1.0).description(TR.t("player.fast_run_desc")),
-                Row::toggle(TR.t("player.bulletproof"), me.is_proof(DamageType::BULLET)?),
-                Row::toggle(TR.t("player.fireproof"), me.is_proof(DamageType::FIRE)?),
-                Row::toggle(TR.t("player.explosion_proof"), me.is_proof(DamageType::EXPLOSION)?),
-                Row::toggle(TR.t("player.no_fall_damage"), me.is_proof(DamageType::FALL)?),
-                Row::toggle(TR.t("player.no_ragdoll"), !me.can_ragdoll()?),
-                Row::action(TR.t("player.clear_wanted")).description(TR.t("player.clear_wanted_desc")),
-                Row::submenu(TR.t("player.relationship")).detail(rel).description(TR.t("player.relationship_desc")),
-                Row::submenu(TR.t("player.criminal")).detail(crim).description(TR.t("player.criminal_desc")),
-                Row::submenu(TR.t("money.title")).detail(cash).description(TR.t("player.money_desc")),
-                Row::toggle(TR.t("player.everyone_ignores"), self.everyone_ignores).description(TR.t("player.everyone_ignores_desc")),
-                Row::action(TR.t("player.restore_body")).description(TR.t("player.restore_body_desc")),
-                Row::action(TR.t("player.max_stats")).description(TR.t("player.max_stats_desc")),
-                Row::toggle(TR.t("player.infinite_focus"), self.infinite_focus).description(TR.t("player.infinite_focus_desc")),
-                Row::toggle(TR.t("player.no_hunger"), self.no_hunger).description(TR.t("player.no_hunger_desc")),
+                Row::action(TR.t("player.heal")).id("heal").description(TR.t("player.heal_desc")),
+                Row::toggle(TR.t("player.invincible"), me.is_invincible()?).id("invincible").description(TR.t("player.invincible_desc")),
+                Row::toggle(TR.t("player.never_wanted"), never_wanted_state()).id("never_wanted").description(TR.t("player.never_wanted_desc")),
+                Row::int(TR.t("player.wanted_level"), i64::from(me.wanted_level().unwrap_or(0)), 0, 5, 1)
+                    .id("wanted_level")
+                    .no_remember()
+                    .description(TR.t("player.wanted_level_desc")),
+                Row::action(TR.t("player.clear_wanted")).id("clear_wanted").description(TR.t("player.clear_wanted_desc")),
+                Row::toggle(TR.t("player.infinite_ammo"), me.has_infinite_ammo())
+                    .id("infinite_ammo")
+                    .status(Status::Experimental)
+                    .description(TR.t("player.infinite_ammo_desc")),
+                Row::toggle(TR.t("player.infinite_stamina"), me.has_infinite_stamina()?)
+                    .id("infinite_stamina")
+                    .status(Status::Experimental)
+                    .description(TR.t("player.infinite_stamina_desc")),
+                Row::toggle(TR.t("player.fast_run"), me.run_speed() > 1.0)
+                    .id("fast_run")
+                    .status(Status::Experimental)
+                    .description(TR.t("player.fast_run_desc")),
+                Row::toggle(TR.t("player.bulletproof"), me.is_proof(DamageType::BULLET)?).id("bulletproof").status(Status::Experimental),
+                Row::toggle(TR.t("player.fireproof"), me.is_proof(DamageType::FIRE)?).id("fireproof"),
+                Row::toggle(TR.t("player.explosion_proof"), me.is_proof(DamageType::EXPLOSION)?).id("explosion_proof"),
+                Row::toggle(TR.t("player.no_fall_damage"), me.is_proof(DamageType::FALL)?).id("no_fall_damage"),
+                Row::toggle(TR.t("player.no_ragdoll"), false)
+                    .id("no_ragdoll")
+                    .status(Status::Unavailable)
+                    .description(TR.t("player.no_ragdoll_unavailable")),
+                Row::list(TR.t("player.relationship"), relationship_options(), self.relationship_index())
+                    .id("relationship")
+                    .wrap(false)
+                    .description(TR.t("player.relationship_desc")),
+                Row::list(TR.t("player.criminal"), criminal_options(), crim)
+                    .id("criminal")
+                    .wrap(false)
+                    .description(TR.t("player.criminal_desc")),
+                Row::submenu(TR.t("money.title")).id("money").detail(cash).description(TR.t("player.money_desc")),
+                Row::toggle(TR.t("player.everyone_ignores"), self.everyone_ignores)
+                    .id("everyone_ignores")
+                    .status(Status::Experimental)
+                    .description(TR.t("player.everyone_ignores_desc")),
+                Row::action(TR.t("player.restore_body"))
+                    .id("restore_body")
+                    .status(Status::Experimental)
+                    .description(TR.t("player.restore_body_desc")),
+                Row::action(TR.t("player.max_stats")).id("max_stats").description(TR.t("player.max_stats_desc")),
+                Row::toggle(TR.t("player.infinite_focus"), self.infinite_focus)
+                    .id("infinite_focus")
+                    .status(Status::Experimental)
+                    .description(TR.t("player.infinite_focus_desc")),
+                Row::toggle(TR.t("player.no_hunger"), self.no_hunger).id("no_hunger").description(TR.t("player.no_hunger_desc")),
+                Row::submenu("Training & Fitness (8 Skills)")
+                    .id("training_fitness")
+                    .description("Set Stamina, Strength, Lung Capacity, Driving, Flying, Shooting, Stealth & Mental State (0-100)."),
             ],
-        ))
+        )
+        .key("player"))
     }
 
     fn money_page(&self, g: &Game<'_>) -> Page {
         let have = g.player().ok().and_then(|p| p.cash().ok());
-        let mut rows: Vec<Row> = MONEY_AMOUNTS
+        let mut rows: Vec<Row> = MONEY_GIFTS
             .iter()
-            .map(|&a| Row::action(TR.f("money.give", &[("amount", &dollars(a))])))
+            .map(|&(id, a)| Row::action(TR.f("money.give", &[("amount", &dollars(a))])).id(id))
             .collect();
         let cap = current_wallet_cap();
-        rows.push(
-            Row::action(TR.t("money.fill"))
-                .detail(pocket_cap_label(cap))
-                .description(TR.t("money.fill_desc")),
-        );
-        rows.push(
-            Row::toggle(TR.t("money.auto_fill"), self.auto_money).description(TR.t("money.auto_fill_desc")),
-        );
+        rows.push(Row::action(TR.t("money.fill")).id("fill").detail(pocket_cap_label(cap)).description(TR.t("money.fill_desc")));
+        rows.push(Row::toggle(TR.t("money.auto_fill"), self.auto_money).id("auto_fill").description(TR.t("money.auto_fill_desc")));
         let chosen = self.pocket_cap.chosen();
-        let detail = if cap != chosen && POCKET_CAPS.contains(&cap) {
+        let options: Vec<String> = POCKET_CAPS.iter().map(|&c| pocket_cap_label(c)).collect();
+        let index = POCKET_CAPS.iter().position(|&c| c == chosen).unwrap_or(0);
+        let description = if cap != chosen && POCKET_CAPS.contains(&cap) {
             TR.f("money.cap_other_mod", &[("cap", &pocket_cap_label(chosen)), ("other", &pocket_cap_label(cap))])
         } else {
-            pocket_cap_label(chosen)
+            TR.t("money.pocket_cap_desc")
         };
+        rows.push(Row::list(TR.t("money.pocket_cap"), options, index).id("pocket_cap").wrap(false).description(description));
+        rows.push(Row::submenu(TR.t("money.set_wallet")).id("set_wallet").description(TR.t("money.set_wallet_desc")));
         rows.push(
-            Row::action(TR.t("money.pocket_cap"))
-                .detail(detail)
-                .description(TR.t("money.pocket_cap_desc")),
-        );
-        rows.push(
-            Row::submenu(TR.t("money.set_wallet")).description(TR.t("money.set_wallet_desc")),
+            Row::submenu("Wallet / Bank / Stash & Transfers")
+                .id("bank_stash")
+                .description("Inspect and edit Wallet, Bank, and Safehouse Stash balances and transfer cash between slots."),
         );
         let title = match have {
             Some(c) => TR.f("money.title_cash", &[("cash", &dollars(c))]),
             None => TR.t("money.title"),
         };
-        Page::new(MONEY, title, rows)
+        Page::new(MONEY, title, rows).key("money")
     }
 
     fn wallet_set_page(&self, g: &Game<'_>) -> Page {
         let cap = current_wallet_cap();
         let rows = WALLET_SET_PRESETS
             .iter()
-            .map(|&p| {
+            .map(|&(id, p)| {
                 let amount = wallet_preset_amount(p);
-                let row = Row::action(wallet_preset_label(p));
+                let row = Row::action(wallet_preset_label(p)).id(id);
                 if p.is_none() {
                     row.detail(dollars_i64(amount)).description(TR.t("money.half_of_cap_desc"))
                 } else if amount > cap {
@@ -3279,89 +3214,1041 @@ impl Trainer {
             Some(c) => TR.f("money.set_wallet_title_cash", &[("cash", &dollars(c))]),
             None => TR.t("money.set_wallet"),
         };
-        Page::new(WALLET_SET, title, rows)
+        Page::new(WALLET_SET, title, rows).key("wallet")
     }
 
     fn vehicles_page(&self, g: &Game<'_>) -> Page {
         let in_car = g.player().ok().is_some_and(|p| p.vehicle().ok().flatten().is_some());
-        let invincible = with_vehicle(g, |v| v.is_invincible()).unwrap_or(false);
+        let invincible = g.player().is_ok_and(|p| p.vehicle_invincible());
         let engine = with_vehicle(g, |v| v.is_engine_on()).unwrap_or(false);
-        let power = with_vehicle(g, |v| v.power_percent()).unwrap_or(0.0) > 0.0;
         Page::new(
             VEHICLES,
             TR.t("vehicles.title"),
             alloc::vec![
-                Row::action(TR.t("vehicles.repair")).description(TR.t("vehicles.repair_desc")),
-                Row::action(TR.t("vehicles.flip")).description(TR.t("vehicles.flip_desc")),
-                Row::action(TR.t("vehicles.boost")).description(TR.t("vehicles.boost_desc")),
-                Row::toggle(TR.t("vehicles.invincible"), invincible).description(TR.t("vehicles.invincible_desc")),
-                Row::toggle(TR.t("vehicles.engine"), engine).description(TR.t("vehicles.engine_desc")),
-                Row::toggle(TR.t("vehicles.power"), power).description(TR.t("vehicles.power_desc")),
-                Row::toggle(TR.t("vehicles.traffic_ram"), self.traffic_ram).description(TR.t("vehicles.traffic_ram_desc")),
-                Row::toggle(TR.t("vehicles.auto_repair"), self.auto_repair_clean).description(TR.t("vehicles.auto_repair_desc")),
-                Row::toggle(TR.t("vehicles.flight"), self.vehicle_flight).description(TR.t("vehicles.flight_desc")),
-                Row::action(TR.t("vehicles.delete")).description(TR.t("vehicles.delete_desc")),
-                Row::toggle(TR.t("vehicles.warp"), self.warp_spawned).description(TR.t("vehicles.warp_desc")),
+                Row::action(TR.t("vehicles.repair")).id("repair").description(TR.t("vehicles.repair_desc")),
+                Row::action(TR.t("vehicles.flip")).id("flip").description(TR.t("vehicles.flip_desc")),
+                Row::action(TR.t("vehicles.boost")).id("boost").description(TR.t("vehicles.boost_desc")),
+                Row::toggle(TR.t("vehicles.invincible"), invincible).id("invincible").description(TR.t("vehicles.invincible_desc")),
+                Row::toggle(TR.t("vehicles.engine"), engine).id("engine").no_remember().description(TR.t("vehicles.engine_desc")),
+                Row::toggle(TR.t("vehicles.power"), self.power).id("power").description(TR.t("vehicles.power_desc")),
+                Row::toggle(TR.t("vehicles.traffic_ram"), self.traffic_ram).id("traffic_ram").description(TR.t("vehicles.traffic_ram_desc")),
+                Row::toggle(TR.t("vehicles.auto_repair"), self.auto_repair_clean).id("auto_repair").description(TR.t("vehicles.auto_repair_desc")),
+                Row::toggle(TR.t("vehicles.flight"), self.vehicle_flight).id("flight").description(TR.t("vehicles.flight_desc")),
+                Row::action(TR.t("vehicles.delete")).id("delete").description(TR.t("vehicles.delete_desc")),
+                Row::toggle(TR.t("vehicles.warp"), self.warp_spawned).id("warp").description(TR.t("vehicles.warp_desc")),
+                Row::toggle("Speed & Engine HUD", self.speed_hud)
+                    .id("speed_hud")
+                    .description("Shows live vehicle speed (MPH / KM/H) and engine state (ON / OFF) in the bottom-center HUD while driving."),
+                Row::submenu("Auto Drive")
+                    .id("auto_drive")
+                    .detail(if autodrive::active() { "ON" } else { "" })
+                    .description("Drive to the map waypoint or active mission marker on autopilot (Home; double-tap Home for mission marker)."),
+                Row::toggle("Auto-Drive: Mission Markers", autodrive::mission_markers_enabled())
+                    .id("auto_drive_mission_markers")
+                    .no_remember()
+                    .description("Fall back to the active mission/objective marker when no manual waypoint is set (also in Auto Drive settings)."),
                 Row::submenu(TR.t("vehicles.spawn_by_type"))
+                    .id("spawn_by_type")
                     .description(TR.t(if in_car { "vehicles.spawn_exit_first" } else { "vehicles.spawn_by_type_desc" })),
-                Row::submenu(TR.t("vehicles.garage")).description(TR.t("vehicles.garage_desc")),
+                Row::submenu("Full Catalog & Police/Military Presets (409)")
+                    .id("veh_full_catalog")
+                    .detail(format!("+{} PSM", veh_extras::VehExtras::psm_preset_count()))
+                    .description("329 base models + 80 factory presets (including 73 Police, Service & Military presets) with search."),
+                Row::action("Spawn Vehicle by Name / 0xHash")
+                    .id("veh_spawn_custom")
+                    .detail("INPUT")
+                    .description("Type any vehicle model name (MM3-64) or 64-bit 0xHash to spawn."),
+                Row::submenu("Handling / Drift / Stance")
+                    .id("veh_handling")
+                    .marked(self.veh_extras.handling.borrow().is_active())
+                    .description("Drift Mode, Traction/Downforce, Power, Suspension Stance Height, Gravity, Brakes, Inf Nitrous & Fuel."),
+                Row::submenu(TR.t("vehicles.garage")).id("garage").description(TR.t("vehicles.garage_desc")),
             ],
         )
+        .key("vehicles")
     }
 
-    fn world_page(&self, g: &Game<'_>) -> Page {
+    fn weapons_page(&self, g: &Game<'_>) -> Result<Page> {
         let mut rows = alloc::vec![
-            Row::action(TR.t("world.waypoint")).description(TR.t("world.waypoint_desc")),
+            Row::action(TR.t("weapons.refill")).id("refill"),
+            // The same switch as Player → Infinite Ammo, which is the one remembered.
+            Row::toggle(TR.t("weapons.infinite_ammo"), g.player()?.has_infinite_ammo())
+                .id("infinite_ammo")
+                .no_remember()
+                .status(Status::Experimental),
+            Row::toggle(TR.t("weapons.max_accuracy"), self.max_accuracy)
+                .id("max_accuracy")
+                .status(Status::Experimental)
+                .description(TR.t("weapons.max_accuracy_desc")),
+            Row::action(TR.t("weapons.drop")).id("drop"),
+            Row::submenu("Repair Weapon Wheel")
+                .id("repair_wheel")
+                .description("Throwables (grenades, sticky bombs...) the wheel can't select or that drop again on pickup: removes the broken ones and gives the rest back."),
         ];
-        for (key, hour) in TIMES {
-            rows.push(Row::action(TR.t(key)).detail(format!("{hour}:00")));
-        }
-        rows.push(Row::toggle(TR.t("world.freeze_time"), g.is_clock_frozen()));
-        rows.push(Row::submenu(TR.t("world.weather")));
-        rows.push(Row::toggle(TR.t("world.slow_motion"), g.slow_motion().is_some()));
-        rows.push(Row::action(TR.t("world.clear_area")).description(TR.t("world.clear_area_desc")));
-        rows.push(Row::action(TR.t("world.skip_mission")));
-        rows.push(Row::toggle(TR.t("world.skip_checkpoint"), self.skip_checkpoint));
-        rows.push(Row::action(TR.t("world.skip_cutscene")));
-        rows.push(Row::submenu(TR.t("world.props")).description(TR.t("world.props_desc")));
-        let speed_detail = match self.clock_minute_ms {
-            None => TR.t("world.clock_speed_default"),
-            Some(60_000) => TR.t("world.clock_speed_real"),
-            Some(ms) => TR.f("world.clock_speed_secs", &[("seconds", &format!("{}", ms / 1000))]),
-        };
-        rows.push(
-            Row::submenu(TR.t("world.clock_speed"))
-                .detail(speed_detail)
+        rows.extend(WEAP_GROUPS.iter().enumerate().map(|(i, &(id, key))| {
+            let row = Row::submenu(TR.t(key)).id(id);
+            if i == 0 { row.description(TR.t("weapons.all_desc")) } else { row }
+        }));
+        Ok(Page::new(WEAPONS, TR.t("weapons.title"), rows).key("weapons"))
+    }
+
+    fn character_page(&self) -> Page {
+        Page::new(
+            CHARACTER,
+            TR.t("character.title"),
+            alloc::vec![
+                Row::action(TR.t("character.reset")).id("reset"),
+                Row::action(CHARACTERS[0].0).id("jason"),
+                Row::action(TR.t("character.spawn_companion")).id("spawn_companion"),
+                Row::action(TR.t("character.spawn_prop")).id("spawn_prop").description(TR.t("character.spawn_prop_desc")),
+                Row::action(TR.t("character.nearest_visible")).id("nearest_visible").description(TR.t("character.nearest_visible_desc")),
+                Row::submenu(TR.t("character.warp")).id("warp").description(TR.t("character.warp_desc")),
+                Row::submenu(TR.t("character.control")).id("control").description(TR.t("character.control_desc")),
+                Row::submenu("Ped Catalog (2,530) & Companions")
+                    .id("ped_catalog")
+                    .description("Searchable crash-free model changer & companion spawner (Save Protection integrated)."),
+                Row::submenu("Wardrobe (6,311), Randomizer & Locks")
+                    .id("wardrobe")
+                    .description("6,311 clothing/hair/body items, SplitMix64 Randomizer & per-slot Wardrobe Locks."),
+                Row::submenu("Scenarios (742)")
+                    .id("scenarios")
+                    .description("Search and start any of 742 verified 1.0.2.1 NPC scenarios."),
+                Row::submenu("Animation Player (48+ & Custom)")
+                    .id("anim_player")
+                    .description("48 categorized presets + custom dict:clip streaming player with Loop/Upper/Freeze controls."),
+                Row::submenu("Save Protection")
+                    .id("save_protection")
+                    .marked(self.story_flow.is_disguised())
+                    .description("Monitors active saves, warns while disguised as an NPC, and restores Safe Protagonist."),
+            ],
+        )
+        .key("character")
+    }
+
+    fn teleport_page(&self, g: &Game<'_>) -> Page {
+        let mut rows = alloc::vec![
+            Row::action(TR.t("teleport.waypoint"))
+                .id("waypoint")
+                .status(Status::Experimental)
+                .description(TR.t("teleport.waypoint_desc")),
+            Row::submenu(TR.t("teleport.presets")).id("presets"),
+            Row::submenu("Leonida World POIs (2,757)")
+                .id("world_pois")
+                .detail("16 cats")
+                .description("Searchable teleport browser for 2,757 verified Leonida shops, safehouses, gyms & landmarks."),
+        ];
+        rows.extend(slot_rows(g));
+        Page::new(TELEPORT, TR.t("teleport.title"), rows).key("teleport")
+    }
+
+    fn world_page(&mut self, g: &Game<'_>) -> Page {
+        self.weather = g.weather_types().into_iter().filter(|&(_, n)| !n.is_empty()).collect();
+        let held = g.held_weather();
+        let mut weather = alloc::vec![TR.t("world.weather_natural")];
+        weather.extend(self.weather.iter().map(|&(_, n)| String::from(n)));
+        let weather_index = held.and_then(|h| self.weather.iter().position(|&(w, _)| w == h)).map_or(0, |i| i + 1);
+        let hour = g.clock().0;
+        let times: Vec<String> = TIMES.iter().map(|&(key, h)| format!("{} {h}:00", TR.t(key))).collect();
+        // The preset nearest the clock now (hours wrap round midnight).
+        let time_index = TIMES
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, &(_, h))| {
+                let d = (hour + 24 - h) % 24;
+                d.min(24 - d)
+            })
+            .map_or(0, |(i, _)| i);
+        let clock_index = CLOCK_PRESETS.iter().position(|&p| p == self.clock_minute_ms).unwrap_or(0);
+        let speed = f64::from(g.slow_motion().unwrap_or(1.0));
+        let rows = alloc::vec![
+            Row::action(TR.t("world.waypoint"))
+                .id("waypoint")
+                .status(Status::Experimental)
+                .description(TR.t("world.waypoint_desc")),
+            Row::list(TR.t("world.time_of_day"), times, time_index).id("time_of_day").no_remember().description(TR.t("world.time_of_day_desc")),
+            Row::toggle(TR.t("world.freeze_time"), self.freeze_time).id("freeze_time"),
+            Row::list(TR.t("world.weather"), weather, weather_index).id("weather").status(Status::Experimental),
+            Row::float(TR.t("world.game_speed"), speed, GAME_SPEED_MIN, 1.0, GAME_SPEED_STEP)
+                .id("game_speed")
+                .detail("x")
+                .description(TR.t("world.game_speed_desc")),
+            Row::action(TR.t("world.clear_area")).id("clear_area").description(TR.t("world.clear_area_desc")),
+            Row::action(TR.t("world.skip_mission")).id("skip_mission").status(Status::Experimental),
+            Row::toggle(TR.t("world.skip_checkpoint"), self.skip_checkpoint).id("skip_checkpoint").status(Status::Experimental),
+            Row::action(TR.t("world.skip_cutscene")).id("skip_cutscene").status(Status::Experimental),
+            Row::submenu(TR.t("world.props")).id("props").description(TR.t("world.props_desc")),
+            Row::list(TR.t("world.clock_speed"), CLOCK_PRESETS.iter().map(|&p| clock_speed_label(p)).collect(), clock_index)
+                .id("clock_speed")
+                .wrap(false)
                 .description(TR.t("world.clock_speed_desc")),
-        );
-        rows.push(Row::toggle(TR.t("world.clock_hud"), self.clock_hud).description(TR.t("world.clock_hud_desc")));
-        rows.push(Row::toggle(TR.t("world.clock_24h"), self.clock_hud_24h).description(TR.t("world.clock_24h_desc")));
-        Page::new(WORLD, TR.t("world.title"), rows)
+            Row::toggle(TR.t("world.clock_hud"), self.clock_hud).id("clock_hud").status(Status::Experimental).description(TR.t("world.clock_hud_desc")),
+            Row::toggle(TR.t("world.clock_24h"), self.clock_hud_24h).id("clock_24h").status(Status::Experimental).description(TR.t("world.clock_24h_desc")),
+            Row::submenu("Ocean Waves & Flood Leonida")
+                .id("ocean_water")
+                .description("Ocean Beaufort scale (-1..12) and Flood Leonida water height (-10..+100m)."),
+            Row::submenu("6-DoF Photo Mode / Free-Cam")
+                .id("photo_mode")
+                .description("Free-Cam flight, speed, FOV 20..120, roll -90..+90, Freeze World & Hide HUD."),
+            Row::submenu("Story Flow & Save Protection (266)")
+                .id("story_flow")
+                .description("266 Story Flow nodes, 105 Script Stages, Active Node Pass/Skip & Save Protection."),
+            Row::submenu("Sandbox Toys (17)")
+                .id("sandbox_toys")
+                .description("Super Jump, Explosive Melee/Ammo, Fire Ammo, Forcefield, Magnet, Gravity Gun, EMP, Black Hole & more."),
+            Row::submenu("Object Spawner (4,774) & Prop Sets")
+                .id("prop_spawner")
+                .description("Human-scale object spawner (4,774 props + custom hash) and persistent Saved Prop Sets."),
+        ];
+        Page::new(WORLD, TR.t("world.title"), rows).key("world")
     }
 
-    fn relationship_rows(&self) -> Vec<Row> {
-        let mut rows = alloc::vec![
-            Row::action(TR.t("relationship.natural")).description(TR.t("relationship.natural_desc")),
-            Row::action(TR.t("relationship.lock")).description(TR.t("relationship.lock_desc")),
-            Row::action(TR.t("relationship.prevent")).description(TR.t("relationship.prevent_desc")),
-        ];
-        let tier = TR.t("relationship.tier_desc");
-        for level in RelationshipLevel::ALL {
-            rows.push(Row::action(relationship_label(level)).description(tier.clone()));
-        }
-        rows
+    fn debug_page() -> Page {
+        let file = viper::log_file_name();
+        let file = [("file", &*file)];
+        Page::new(
+            INSPECTOR,
+            TR.t("debug.title"),
+            alloc::vec![
+                Row::action(TR.t("debug.inspector")).id("inspector").description(TR.f("debug.inspector_desc", &file)),
+                Row::action(TR.t("debug.peds")).id("peds").description(TR.f("debug.peds_desc", &file)),
+                Row::action(TR.t("debug.look")).id("look").description(TR.f("debug.look_desc", &file)),
+                Row::action(TR.t("debug.coords")).id("coords"),
+            ],
+        )
+        .key("debug")
     }
 
-    fn criminal_rows(&self) -> Vec<Row> {
-        let mut rows = alloc::vec![
-            Row::action(TR.t("criminal.natural")).description(TR.t("criminal.natural_desc")),
-            Row::action(TR.t("criminal.lock")).description(TR.t("criminal.lock_desc")),
-        ];
-        let tier = TR.t("criminal.tier_desc");
-        for status in CriminalStatus::ALL {
-            rows.push(Row::action(criminal_label(status)).description(tier.clone()));
+    fn props_page(&mut self, g: &Game<'_>) -> Result<Page> {
+        let here = g.player()?.position()?;
+        let found = nearby_prop_models(g, here, PROP_LIST_LIMIT);
+        self.props = found.iter().map(|&(m, _)| m).collect();
+        let rows = if found.is_empty() {
+            alloc::vec![Row::action(TR.t("world.props_none")).id("none")]
+        } else {
+            found
+                .iter()
+                .map(|&(m, d)| Row::action(format!("{:#018x}", m.hash())).detail(TR.f("character.distance", &[("meters", &format!("{d:.0}"))])))
+                .collect()
+        };
+        Ok(Page::new(PROPS, TR.t("world.props_title"), rows).key("props"))
+    }
+
+    /// Relationship choice `index` ([`relationship_options`]): natural, keep from dropping, or
+    /// held at a tier.
+    fn set_relationship(&mut self, g: &Game<'_>, index: usize) -> Result<()> {
+        let level = match index {
+            0 | 1 => None,
+            i => Some(*RelationshipLevel::ALL.get(i - 2).ok_or(Error::InvalidArgument("no such tier"))?),
+        };
+        let task = match (index, level) {
+            (0, _) => {
+                self.relationship_mode = RelationshipMode::Natural;
+                let _ = g.notify(&TR.t("relationship.now_natural"));
+                None
+            }
+            (1, _) => {
+                let start = g.relationship_level()?;
+                let floor_task = Cell::new(start);
+                self.relationship_mode = RelationshipMode::PreventDecrease;
+                let _ = g.notify(&TR.f("relationship.now_no_drop", &[("level", &relationship_label(start))]));
+                Some(g.every(2000, move |g| {
+                    if let Ok(now) = g.relationship_level() {
+                        if now.level() > floor_task.get().level() {
+                            floor_task.set(now);
+                        } else if now.level() < floor_task.get().level() {
+                            let _ = g.set_relationship_level(floor_task.get());
+                        }
+                    }
+                    Ok(viper::Flow::Continue)
+                }))
+            }
+            (_, Some(level)) => {
+                g.set_relationship_level(level)?;
+                self.relationship_mode = RelationshipMode::Locked(level);
+                let _ = g.notify(&TR.f("relationship.now_locked", &[("level", &relationship_label(level))]));
+                Some(g.every(2000, move |g| {
+                    let _ = g.set_relationship_level(level);
+                    Ok(viper::Flow::Continue)
+                }))
+            }
+            _ => None,
+        };
+        replace_task(g, &mut self.relationship_task, task);
+        Ok(())
+    }
+
+    /// Criminal profile choice `index` ([`criminal_options`]): natural, or held at a tier.
+    fn set_criminal(&mut self, g: &Game<'_>, index: usize) -> Result<()> {
+        let task = match index.checked_sub(1) {
+            None => {
+                self.fixed_criminal = None;
+                let _ = g.notify(&TR.t("criminal.now_natural"));
+                None
+            }
+            Some(i) => {
+                let status = *CriminalStatus::ALL.get(i).ok_or(Error::InvalidArgument("no such tier"))?;
+                g.set_criminal_status(status)?;
+                self.fixed_criminal = Some(status);
+                let _ = g.notify(&TR.f("criminal.now_locked", &[("level", &criminal_label(status))]));
+                Some(g.every(2000, move |g| {
+                    let _ = g.set_criminal_status(status);
+                    Ok(viper::Flow::Continue)
+                }))
+            }
+        };
+        replace_task(g, &mut self.criminal_task, task);
+        Ok(())
+    }
+
+    /// A row with an id was selected (actions and submenus).
+    fn selected(&mut self, g: &Game<'_>, menu: &mut Menu, page: u32, id: &str) -> Result<()> {
+        match (page, id) {
+            (MAIN, "player") => menu.push(self.player_page(g)?),
+            (MAIN, "vehicles") => menu.push(self.vehicles_page(g)),
+            (MAIN, "weapons") => menu.push(self.weapons_page(g)?),
+            (MAIN, "character") => menu.push(self.character_page()),
+            (MAIN, "teleport") => menu.push(self.teleport_page(g)),
+            (MAIN, "world") => menu.push(self.world_page(g)),
+            (MAIN, "story_flow") => menu.push(self.story_flow.main_page(g)),
+            (MAIN, "sandbox_props") => menu.push(
+                Page::new(
+                    SANDBOX_HUB,
+                    "Sandbox Toys & Prop Sets",
+                    alloc::vec![
+                        Row::submenu("Sandbox Toys (17)")
+                            .id("sandbox_toys")
+                            .description("Super Jump, Explosive Melee/Ammo, Fire Ammo, Forcefield, Magnet, Gravity Gun, EMP, Black Hole & more."),
+                        Row::submenu("Object Spawner (4,774) & Saved Prop Sets")
+                            .id("prop_spawner")
+                            .description("Searchable human-scale prop library, custom hash spawner & persistent Saved Prop Sets."),
+                    ],
+                )
+                .key("sandbox_hub"),
+            ),
+            (MAIN, "extender") => {
+                let pg = self.extender.main_page(g);
+                menu.push(pg);
+            }
+            (MAIN, "debug") => menu.push(Self::debug_page()),
+            (MAIN, "save_settings") => {
+                if menu.experimental() && g.store().get("menu.experimental").as_deref() != Some("1") {
+                    let _ = g.store().set("menu.experimental", "1");
+                }
+                let saved = count_remembered_settings(g);
+                let auto_on = auto_load_enabled(g);
+                let exp_on = menu.experimental() || experimental_unlocked(g);
+                let _ = g.store().save();
+                if let Some(r) = menu.row_mut("save_settings") {
+                    r.detail = if saved == 0 {
+                        String::from("auto-saved")
+                    } else {
+                        format!("{saved} saved")
+                    };
+                }
+                let _ = g.notify(&format!(
+                    "Trainer v{MOD_VERSION}: saved {saved} setting(s) (Auto-Load: {}, EXP: {})",
+                    if auto_on { "ON" } else { "OFF" },
+                    if exp_on { "Unlocked" } else { "Locked" },
+                ));
+            }
+            (MAIN, "version") => {
+                let _ = g.notify(&format!("VIper Pro Trainer v{MOD_VERSION}"));
+            }
+            (SANDBOX_HUB, "sandbox_toys") => menu.push(self.sandbox_props.toys_page()),
+            (SANDBOX_HUB, "prop_spawner") => menu.push(self.sandbox_props.prop_spawner_page()),
+
+            (PLAYER, "heal") => {
+                g.player()?.heal()?;
+                let _ = g.notify(&TR.t("player.healed"));
+            }
+            (PLAYER, "clear_wanted") => {
+                g.player()?.clear_wanted_level()?;
+                let _ = g.notify(&TR.t("player.wanted_cleared"));
+                if let Some(r) = menu.row_mut("wanted_level") {
+                    r.kind = menu::RowKind::Int { value: 0, min: 0, max: 5, step: 1 };
+                }
+            }
+            (PLAYER, "money") => menu.push(self.money_page(g)),
+            (PLAYER, "restore_body") => restore_default_body_outfit(g)?,
+            (PLAYER, "max_stats") => max_all_stats(g, &mut self.stats_natives.borrow_mut())?,
+            (PLAYER, "training_fitness") => menu.push(self.char_extras.training_fitness_page()),
+
+            (MONEY, "fill") => fill_wallet(g)?,
+            (MONEY, "set_wallet") => menu.push(self.wallet_set_page(g)),
+            (MONEY, "bank_stash") => menu.push(self.char_extras.bank_stash_page()),
+            (MONEY, id) => {
+                if let Some(&(_, a)) = MONEY_GIFTS.iter().find(|(gid, _)| *gid == id) {
+                    give_money(g, a)?;
+                }
+            }
+            (WALLET_SET, id) => {
+                if let Some(&(_, p)) = WALLET_SET_PRESETS.iter().find(|(pid, _)| *pid == id) {
+                    set_wallet_cash(g, wallet_preset_amount(p))?;
+                }
+            }
+
+            (VEHICLES, "auto_drive") => menu.push(autodrive::page()),
+            (autodrive::PAGE, id) => autodrive::selected(g, menu, id)?,
+            (VEHICLES, "repair") => vehicle_quick(g, VehicleQuick::RepairWash)?,
+            (VEHICLES, "flip") => vehicle_quick(g, VehicleQuick::Flip)?,
+            (VEHICLES, "boost") => vehicle_quick(g, VehicleQuick::Boost)?,
+            (VEHICLES, "delete") => delete_current_vehicle(g)?,
+            (VEHICLES, "spawn_by_type") => {
+                self.vehicles = g.vehicle_models();
+                let rows = VEH_GROUPS.iter().map(|&(id, k)| Row::action(TR.t(k)).id(id)).collect();
+                menu.push(Page::new(VEH_TYPES, TR.t("vehicles.types_title"), rows).key("vehicle_types"));
+            }
+            (VEHICLES, "veh_full_catalog") => menu.push(self.veh_extras.catalog_cats_page()),
+            (VEHICLES, "veh_spawn_custom") => {
+                menu.close();
+                veh_extras::prompt_spawn_by_name_or_hash(g, self.warp_spawned)?;
+            }
+            (VEHICLES, "veh_handling") => menu.push(self.veh_extras.handling_page()),
+            (VEHICLES, "garage") => menu.push(Page::new(SAVED_VEHS, TR.t("vehicles.garage"), veh_slot_rows(g)).key("garage")),
+            (VEH_TYPES, id) => {
+                let Some(cat) = VEH_GROUPS.iter().position(|&(gid, _)| gid == id) else { return Ok(()) };
+                self.vehicle_cat = cat;
+                let list: Vec<&VehicleModel> = self
+                    .vehicles
+                    .iter()
+                    .filter(|v| is_drivable_vehicle(&v.label()) && (cat == 0 || vehicle_group_index(&v.label()) == cat))
+                    .collect();
+                self.listed = list.iter().map(|v| v.model).collect();
+                let rows = list.iter().map(|v| veh_row(v)).collect();
+                menu.push(Page::new(VEH_LIST, TR.t(VEH_GROUPS[cat].1), rows).with_search().key("vehicle_list"));
+            }
+
+            (WEAPONS, "repair_wheel") => menu.push(weapon_repair::page(g)?),
+            (weapon_repair::PAGE, "repair") => {
+                let msg = weapon_repair::repair(g, None)?;
+                let _ = g.notify(&msg);
+                if let Some(p) = menu.page_mut() {
+                    p.set_rows(weapon_repair::page(g)?.rows);
+                }
+            }
+            (WEAPONS, "refill") => refill_ammo(g)?,
+            (WEAPONS, "drop") => clear_weapons(g)?,
+            (WEAPONS, id) => {
+                let Some(cat) = WEAP_GROUPS.iter().position(|&(gid, _)| gid == id) else { return Ok(()) };
+                self.weapon_cat = cat;
+                if self.weapons.is_empty() {
+                    self.weapons = g.weapons();
+                }
+                let list: Vec<WeaponModel> = self
+                    .weapons
+                    .iter()
+                    .filter(|w| cat == 0 || weapon_group_index(&w.group, &w.label()) == cat)
+                    .cloned()
+                    .collect();
+                let rows = list.iter().map(|w| weap_row(w)).collect();
+                self.listed_weapons = list;
+                menu.push(Page::new(WEAP_CAT, TR.t(WEAP_GROUPS[cat].1), rows).with_search().key("weapon_list"));
+            }
+
+            (CHARACTER, "reset") => {
+                if let Some(addr) = self.saved_player_ped.take() {
+                    // Back from "Control Nearby Character": switch to the saved own ped.
+                    match g.peds().into_iter().find(|p| p.entity().address() == addr) {
+                        Some(orig) => {
+                            g.switch_player_to(&orig)?;
+                            let _ = g.notify(&TR.t("character.back"));
+                        }
+                        None => {
+                            let _ = g.notify(&TR.t("character.own_gone"));
+                        }
+                    }
+                } else {
+                    g.restore_player_model()?;
+                    let _ = g.notify(&TR.t("character.back"));
+                }
+            }
+            (CHARACTER, "jason") => switch_character(g, CHARACTERS[0].1, CHARACTERS[0].0.into())?,
+            (CHARACTER, "spawn_companion") => spawn_companion(g, self.companion)?,
+            (CHARACTER, "spawn_prop") => spawn_prop(g, self.prop)?,
+            (CHARACTER, "nearest_visible") => switch_to_nearest_visible(g)?,
+            (CHARACTER, "warp") => menu.push(self.nearby_characters_page(g, WARP_PEDS, &TR.t("character.warp_title"))?),
+            (CHARACTER, "control") => menu.push(self.nearby_characters_page(g, CONTROL_PEDS, &TR.t("character.control_title"))?),
+            (CHARACTER, "ped_catalog") => menu.push(self.char_extras.ped_cats_page()),
+            (CHARACTER, "wardrobe") => menu.push(self.char_extras.wardrobe_main_page()),
+            (CHARACTER, "scenarios") => menu.push(self.char_extras.scenario_cats_page()),
+            (CHARACTER, "anim_player") => menu.push(self.char_extras.anim_main_page()),
+            (CHARACTER, "save_protection") => menu.push(self.story_flow.save_protection_page(g)),
+
+            (TELEPORT, "waypoint") | (WORLD, "waypoint") => waypoint_teleport(g)?,
+            (TELEPORT, "world_pois") => menu.push(self.world_extras.poi_cats_page()),
+            (TELEPORT, "presets") => menu.push(
+                Page::new(
+                    TP_PRESETS,
+                    TR.t("teleport.presets"),
+                    alloc::vec![Row::action(TR.t("teleport.downtown")).id("downtown").description(TR.t("teleport.downtown_desc"))],
+                )
+                .key("teleport_presets"),
+            ),
+            (TELEPORT, id) => {
+                let Some(slot) = SLOT_IDS.iter().position(|&s| s == id) else { return Ok(()) };
+                let n = format!("{}", slot + 1);
+                let title = match g.store().get_vec3(&slot_key(slot)) {
+                    Some(p) => TR.f("teleport.slot_saved", &[("slot", &n), ("x", &coord(p.x)), ("y", &coord(p.y)), ("z", &coord(p.z))]),
+                    None => TR.f("teleport.slot_empty", &[("slot", &n)]),
+                };
+                menu.push(
+                    Page::new(
+                        TP_SLOT_BASE + slot as u32,
+                        title,
+                        alloc::vec![
+                            Row::action(TR.t("teleport.slot_go")).id("go"),
+                            Row::action(TR.t("teleport.slot_save")).id("save"),
+                            Row::action(TR.t("teleport.slot_clear")).id("clear"),
+                        ],
+                    )
+                    .key(SPOT_PAGE_KEYS[slot]),
+                );
+            }
+            (TP_PRESETS, "downtown") => {
+                // The spot is the ground; the player's root goes 1 m above it.
+                teleport_to(g, SAFE_SPOT + Vec3::new(0.0, 0.0, 1.0), &TR.t("teleport.place_downtown"))?;
+            }
+            (page, id) if (TP_SLOT_BASE..TP_SLOT_BASE + 8).contains(&page) => {
+                let slot = (page - TP_SLOT_BASE) as usize;
+                let key = slot_key(slot);
+                let n = format!("{}", slot + 1);
+                match id {
+                    "go" => {
+                        let at = g.store().get_vec3(&key).ok_or(Error::Refused("slot is empty"))?;
+                        teleport_to(g, at, &TR.f("teleport.place_slot", &[("slot", &n)]))?;
+                    }
+                    "save" => {
+                        let at = g.player()?.position()?;
+                        g.store().set_vec3(&key, at)?;
+                        g.store().save()?;
+                        let _ = g.notify(&TR.f("teleport.slot_saved_notice", &[("slot", &n), ("x", &coord(at.x)), ("y", &coord(at.y)), ("z", &coord(at.z))]));
+                    }
+                    "clear" => {
+                        let _ = g.store().remove(&key);
+                        let _ = g.store().save();
+                        let _ = g.notify(&TR.f("teleport.slot_cleared", &[("slot", &n)]));
+                    }
+                    _ => {}
+                }
+            }
+
+            (WORLD, "clear_area") => {
+                let (v, p) = g.clear_area(CLEAR_RADIUS)?;
+                let vehicles = TR.n("world.cleared_vehicles", v as u64, &[]);
+                let people = TR.n("world.cleared_people", p as u64, &[]);
+                let _ = g.notify(&TR.f("world.cleared", &[("vehicles", &vehicles), ("people", &people)]));
+            }
+            (WORLD, "skip_mission") => {
+                let _ = g.notify(&TR.t(if g.skip_mission()? { "world.skipping_mission" } else { "world.no_mission" }));
+            }
+            (WORLD, "skip_cutscene") => {
+                let _ = g.notify(&TR.t(if g.skip_cutscene()? { "world.cutscene_skipped" } else { "world.no_cutscene" }));
+            }
+            (WORLD, "props") => menu.push(self.props_page(g)?),
+            (WORLD, "ocean_water") => menu.push(self.world_extras.ocean_water_page()),
+            (WORLD, "photo_mode") => menu.push(self.world_extras.photo_mode_page()),
+            (WORLD, "story_flow") => menu.push(self.story_flow.main_page(g)),
+            (WORLD, "sandbox_toys") => menu.push(self.sandbox_props.toys_page()),
+            (WORLD, "prop_spawner") => menu.push(self.sandbox_props.prop_spawner_page()),
+
+            (INSPECTOR, "inspector") => inspect(g)?,
+            (INSPECTOR, "peds") => inspect_peds(g)?,
+            (INSPECTOR, "look") => look(g)?,
+            (INSPECTOR, "coords") => {
+                let p = g.player()?.position()?;
+                let _ = g.notify(&TR.f("debug.coords_now", &[("x", &coord(p.x)), ("y", &coord(p.y)), ("z", &coord(p.z))]));
+                viper::log!("coords: {:.1}, {:.1}, {:.1}", p.x, p.y, p.z);
+            }
+
+            (SAVED_VEHS, id) => {
+                let Some(idx) = SLOT_IDS.iter().position(|&s| s == id) else { return Ok(()) };
+                let mut rows = alloc::vec![Row::action(TR.t("garage.save")).id("save").description(TR.t("garage.save_desc"))];
+                if veh_slot_get_hash(g, idx).is_some() {
+                    rows.push(Row::action(TR.t("garage.spawn")).id("spawn").description(TR.t("garage.spawn_desc")));
+                    rows.push(Row::action(TR.t("garage.clear")).id("clear"));
+                }
+                let title = TR.f("garage.slot_title", &[("slot", &format!("{}", idx + 1))]);
+                menu.push(Page::new(VEH_SLOT_BASE + idx as u32, title, rows).key(GARAGE_PAGE_KEYS[idx]));
+            }
+            (page, id) if (VEH_SLOT_BASE..VEH_SLOT_BASE + 8).contains(&page) => {
+                let idx = (page - VEH_SLOT_BASE) as usize;
+                match id {
+                    "save" => {
+                        let me = g.player()?;
+                        let car = match me.vehicle()? {
+                            Some(v) => v,
+                            None => g.nearest_vehicle(8.0).map_err(|_| Error::Refused("enter or stand next to a vehicle first"))?,
+                        };
+                        let model = car.model()?;
+                        if self.vehicles.is_empty() {
+                            self.vehicles = g.vehicle_models();
+                        }
+                        let name = self
+                            .vehicles
+                            .iter()
+                            .find(|v| v.model == model)
+                            .map(|v| v.label())
+                            .unwrap_or_else(|| format!("0x{:016X}", model.hash()));
+                        let _ = g.store().set(&veh_slot_hash_key(idx), model.hash());
+                        let _ = g.store().set(&veh_slot_name_key(idx), &name);
+                        let _ = g.notify(&TR.f("garage.saved", &[("name", &name), ("slot", &format!("{}", idx + 1))]));
+                        menu.close();
+                    }
+                    "spawn" => {
+                        if let Some(h) = veh_slot_get_hash(g, idx) {
+                            spawn_vehicle(g, Model::from_hash(h), self.warp_spawned)?;
+                            menu.close();
+                        }
+                    }
+                    "clear" => {
+                        let _ = g.store().remove(&veh_slot_hash_key(idx));
+                        let _ = g.store().remove(&veh_slot_name_key(idx));
+                        let _ = g.notify(&TR.f("garage.cleared", &[("slot", &format!("{}", idx + 1))]));
+                        menu.close();
+                    }
+                    _ => {}
+                }
+            }
+            (p, _) if veh_extras::VehExtras::owns_page(p) => self.veh_extras.selected(g, menu, p, id)?,
+            (p, _) if story_flow::StoryFlowState::owns_page(p) => self.story_flow.selected(g, menu, p, id)?,
+            (p, _) if world_extras::WorldExtras::owns_page(p) => self.world_extras.selected(g, menu, p, id)?,
+            (p, _) if char_extras::CharExtras::owns_page(p) => {
+                self.char_extras.selected(g, menu, p, id, &self.story_flow)?
+            }
+            (p, _) if sandbox_props::SandboxPropsState::owns_page(p) => {
+                self.sandbox_props.selected(g, menu, p, id)?
+            }
+            (p, _) if extender_menu::ExtenderMenuState::owns_page(p) => {
+                self.extender.selected(g, menu, p, id)?
+            }
+            _ => {}
         }
-        rows
+        Ok(())
+    }
+
+    /// A row of a list built from the game (vehicles, weapons, characters, props) was selected:
+    /// `row` is its place in the list just built.
+    fn picked(&mut self, g: &Game<'_>, menu: &mut Menu, page: u32, row: usize) -> Result<()> {
+        match page {
+            weapon_repair::PAGE => {
+                let msg = weapon_repair::picked(g, row)?;
+                let _ = g.notify(&msg);
+                if let Some(p) = menu.page_mut() {
+                    p.set_rows(weapon_repair::page(g)?.rows);
+                }
+            }
+            VEH_LIST => {
+                if let Some(&model) = self.listed.get(row) {
+                    spawn_vehicle(g, model, self.warp_spawned)?;
+                    menu.close();
+                }
+            }
+            WEAP_CAT => {
+                if let Some(w) = self.listed_weapons.get(row) {
+                    equip_weapon(g, w.weapon, w.label(), MENU_AMMO)?;
+                    menu.close();
+                }
+            }
+            WARP_PEDS => {
+                if let Some(&addr) = self.listed_peds.get(row) {
+                    match g.peds().into_iter().find(|p| p.entity().address() == addr) {
+                        Some(ped) => {
+                            let at = ped.position()? + Vec3::new(1.5, 0.0, 0.5);
+                            g.player()?.teleport(at)?;
+                            let _ = g.notify(&TR.f("character.warped", &[("name", &character_name(&ped))]));
+                            menu.close();
+                        }
+                        None => {
+                            let _ = g.notify(&TR.t("character.gone"));
+                        }
+                    }
+                }
+            }
+            CONTROL_PEDS => {
+                if let Some(&addr) = self.listed_peds.get(row) {
+                    match g.peds().into_iter().find(|p| p.entity().address() == addr && is_controllable(p)) {
+                        Some(ped) => {
+                            if self.saved_player_ped.is_none() {
+                                self.saved_player_ped = Some(g.player()?.entity().address());
+                            }
+                            match g.switch_player_to(&ped) {
+                                Ok(()) => {
+                                    let _ = g.notify(&TR.f("character.controlling", &[("name", &character_name(&ped))]));
+                                    menu.close();
+                                }
+                                Err(e) => {
+                                    let _ = g.notify(&TR.f("character.control_failed", &[("reason", &error_text(&e))]));
+                                }
+                            }
+                        }
+                        None => {
+                            let _ = g.notify(&TR.t("character.gone"));
+                        }
+                    }
+                }
+            }
+            PROPS => {
+                if let Some(&model) = self.props.get(row) {
+                    spawn_prop(g, Some(model))?;
+                }
+            }
+            p if veh_extras::VehExtras::owns_page(p) => {
+                self.veh_extras.picked(g, menu, p, row, self.warp_spawned)?
+            }
+            p if story_flow::StoryFlowState::owns_page(p) => self.story_flow.picked(menu, p, row)?,
+            p if world_extras::WorldExtras::owns_page(p) => self.world_extras.picked(g, menu, p, row)?,
+            p if char_extras::CharExtras::owns_page(p) => {
+                self.char_extras.picked(g, menu, p, row, &self.story_flow)?
+            }
+            p if sandbox_props::SandboxPropsState::owns_page(p) => {
+                self.sandbox_props.picked(g, menu, p, row)?
+            }
+            p if extender_menu::ExtenderMenuState::owns_page(p) => {
+                self.extender.picked(g, menu, p, row)?
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// A toggle row was flipped (the row shows `on` already; an error puts it back).
+    fn toggled(&mut self, g: &Game<'_>, page: u32, id: &str, on: bool) -> Result<()> {
+        if veh_extras::VehExtras::owns_page(page) {
+            return self.veh_extras.toggled(g, page, id, on);
+        }
+        if story_flow::StoryFlowState::owns_page(page) {
+            return self.story_flow.toggled(g, page, id, on);
+        }
+        if world_extras::WorldExtras::owns_page(page) {
+            return self.world_extras.toggled(g, page, id, on);
+        }
+        if char_extras::CharExtras::owns_page(page) {
+            return self.char_extras.toggled(g, page, id, on);
+        }
+        if sandbox_props::SandboxPropsState::owns_page(page) {
+            return self.sandbox_props.toggled(g, page, id, on);
+        }
+        if extender_menu::ExtenderMenuState::owns_page(page) {
+            return self.extender.toggled(g, page, id, on);
+        }
+        let me = g.player()?;
+        let label = match (page, id) {
+            (PLAYER, "invincible") => {
+                me.set_invincible(on)?;
+                "player.invincible_state"
+            }
+            (PLAYER, "never_wanted") => {
+                me.never_wanted(on)?;
+                set_never_wanted_state(on);
+                "player.never_wanted_state"
+            }
+            (PLAYER, "infinite_ammo") => {
+                me.set_infinite_ammo(on)?;
+                "player.infinite_ammo_state"
+            }
+            (WEAPONS, "infinite_ammo") => {
+                me.set_infinite_ammo(on)?;
+                // Weapons → Infinite Ammo mirrors Player → Infinite Ammo (.no_remember() to avoid
+                // double-replay), so sync the canonical `remember.player.infinite_ammo` key here.
+                let st = g.store();
+                if on {
+                    if st.get("nav.main").is_none() {
+                        let _ = st.set("nav.main", "");
+                    }
+                    if st.get("nav.player").is_none() {
+                        let _ = st.set("nav.player", "player");
+                    }
+                    let _ = st.set("menu.experimental", "1");
+                    let _ = st.set("remember.player.infinite_ammo", "1");
+                } else {
+                    st.remove("remember.player.infinite_ammo");
+                }
+                "player.infinite_ammo_state"
+            }
+            (PLAYER, "infinite_stamina") => {
+                me.set_infinite_stamina(on)?;
+                "player.infinite_stamina_state"
+            }
+            (PLAYER, "fast_run") => {
+                me.set_run_speed(if on { FAST_RUN } else { 1.0 })?;
+                "player.fast_run_state"
+            }
+            (PLAYER, "bulletproof") => {
+                me.set_proof(DamageType::BULLET, on)?;
+                "player.bulletproof_state"
+            }
+            (PLAYER, "fireproof") => {
+                me.set_proof(DamageType::FIRE, on)?;
+                "player.fireproof_state"
+            }
+            (PLAYER, "explosion_proof") => {
+                me.set_proof(DamageType::EXPLOSION, on)?;
+                "player.explosion_proof_state"
+            }
+            (PLAYER, "no_fall_damage") => {
+                me.set_proof(DamageType::FALL, on)?;
+                "player.no_fall_damage_state"
+            }
+            (PLAYER, "everyone_ignores") => {
+                self.everyone_ignores = on;
+                let task = on.then(|| {
+                    let _ = everyone_ignores_tick(g);
+                    g.every(250, |g| {
+                        let _ = everyone_ignores_tick(g);
+                        Ok(viper::Flow::Continue)
+                    })
+                });
+                replace_task(g, &mut self.everyone_ignores_task, task);
+                if !on {
+                    let _ = me.set_ignored_by_everyone(false);
+                    let _ = me.set_ignored_by_police(never_wanted_state());
+                }
+                "player.everyone_ignores_state"
+            }
+            (PLAYER, "infinite_focus") => {
+                self.infinite_focus = on;
+                let task = on.then(|| start_infinite_focus_task(g, Rc::clone(&self.stats_natives)));
+                replace_task(g, &mut self.infinite_focus_task, task);
+                "player.infinite_focus_state"
+            }
+            (PLAYER, "no_hunger") => {
+                self.no_hunger = on;
+                let task = on.then(|| start_no_hunger_task(g, Rc::clone(&self.stats_natives)));
+                replace_task(g, &mut self.no_hunger_task, task);
+                "player.no_hunger_state"
+            }
+            (MONEY, "auto_fill") => {
+                self.auto_money = on;
+                let task = on.then(|| start_auto_money_task(g));
+                replace_task(g, &mut self.auto_money_task, task);
+                "money.auto_fill_state"
+            }
+            (VEHICLES, "invincible") => {
+                me.set_vehicle_invincible(on)?;
+                "vehicles.invincible_state"
+            }
+            (VEHICLES, "engine") => {
+                with_vehicle(g, |v| v.set_engine_on(on, true, !on))?;
+                "vehicles.engine_state"
+            }
+            (VEHICLES, "power") => {
+                self.power = on;
+                let task = on.then(|| start_power_task(g));
+                replace_task(g, &mut self.power_task, task);
+                if !on {
+                    let _ = with_vehicle(g, |v| v.set_power_percent(0.0));
+                }
+                "vehicles.power_state"
+            }
+            (VEHICLES, "traffic_ram") => {
+                self.traffic_ram = on;
+                let task = on.then(|| {
+                    g.every(33, |g| {
+                        let _ = traffic_ram_tick(g);
+                        Ok(viper::Flow::Continue)
+                    })
+                });
+                replace_task(g, &mut self.traffic_ram_task, task);
+                "vehicles.traffic_ram_state"
+            }
+            (VEHICLES, "auto_repair") => {
+                self.auto_repair_clean = on;
+                let task = on.then(|| {
+                    let _ = auto_repair_clean_tick(g);
+                    g.every(500, |g| {
+                        let _ = auto_repair_clean_tick(g);
+                        Ok(viper::Flow::Continue)
+                    })
+                });
+                replace_task(g, &mut self.auto_repair_task, task);
+                "vehicles.auto_repair_state"
+            }
+            (VEHICLES, "flight") => {
+                self.vehicle_flight = on;
+                let task = on.then(|| {
+                    g.every(16, |g| {
+                        let _ = vehicle_flight_tick(g);
+                        Ok(viper::Flow::Continue)
+                    })
+                });
+                replace_task(g, &mut self.vehicle_flight_task, task);
+                "vehicles.flight_state"
+            }
+            (VEHICLES, "warp") => {
+                self.warp_spawned = on;
+                "vehicles.warp_state"
+            }
+            (VEHICLES, "auto_drive_mission_markers") => {
+                autodrive::set_mission_markers(on);
+                // Vehicles → Auto-Drive: Mission Markers mirrors Vehicles → Auto Drive → Mission
+                // Markers (.no_remember() to avoid double-replay), so sync the canonical
+                // `remember.auto_drive.mission_markers` key in store.txt here.
+                let st = g.store();
+                if on {
+                    st.remove("remember.auto_drive.mission_markers");
+                } else {
+                    if st.get("nav.main").is_none() {
+                        let _ = st.set("nav.main", "");
+                    }
+                    if st.get("nav.vehicles").is_none() {
+                        let _ = st.set("nav.vehicles", "vehicles");
+                    }
+                    if st.get("nav.auto_drive").is_none() {
+                        let _ = st.set("nav.auto_drive", "vehicles\u{1f}auto_drive");
+                    }
+                    let _ = st.set("remember.auto_drive.mission_markers", "0");
+                }
+                let _ = st.save();
+                let _ = g.notify(if on {
+                    "Auto-Drive: Mission Markers ON"
+                } else {
+                    "Auto-Drive: Mission Markers OFF"
+                });
+                return Ok(());
+            }
+            (autodrive::PAGE, id) => {
+                autodrive::toggled(id, on);
+                return Ok(());
+            }
+            (VEHICLES, "speed_hud") => {
+                self.speed_hud = on;
+                let task = on.then(|| start_speed_hud_task(g, Rc::clone(&self.speed_hud_sub)));
+                replace_task(g, &mut self.speed_hud_task, task);
+                if !on {
+                    clear_speed_hud_subtitle(g, &self.speed_hud_sub);
+                }
+                let _ = g.notify(if on { "Speed & Engine HUD: ON" } else { "Speed & Engine HUD: OFF" });
+                return Ok(());
+            }
+            (WEAPONS, "max_accuracy") => {
+                self.max_accuracy = on;
+                if on {
+                    me.set_accuracy(100)?;
+                } else {
+                    let _ = me.set_accuracy(60);
+                }
+                let task = on.then(|| {
+                    g.every(2000, |g| {
+                        if let Ok(me) = g.player() {
+                            let _ = me.set_accuracy(100);
+                        }
+                        Ok(viper::Flow::Continue)
+                    })
+                });
+                replace_task(g, &mut self.max_accuracy_task, task);
+                "weapons.max_accuracy_state"
+            }
+            (WORLD, "freeze_time") => {
+                g.freeze_clock(on);
+                self.freeze_time = on;
+                "world.freeze_time_state"
+            }
+            (WORLD, "skip_checkpoint") => {
+                let _ = g.set_always_offer_skip_checkpoint(on);
+                self.skip_checkpoint = on;
+                let task = on.then(|| {
+                    g.every(2000, |g| {
+                        let _ = g.set_always_offer_skip_checkpoint(true);
+                        Ok(viper::Flow::Continue)
+                    })
+                });
+                replace_task(g, &mut self.skip_task, task);
+                "world.skip_checkpoint_state"
+            }
+            (WORLD, "clock_hud") => {
+                self.clock_hud = on;
+                let task = on.then(|| start_clock_hud_task(g, self.clock_hud_24h));
+                replace_task(g, &mut self.clock_hud_task, task);
+                if !on {
+                    let _ = g.clear_help_text();
+                    let _ = g.notify(&TR.t("world.clock_hud_off"));
+                }
+                return Ok(());
+            }
+            (WORLD, "clock_24h") => {
+                self.clock_hud_24h = on;
+                if self.clock_hud {
+                    let task = Some(start_clock_hud_task(g, on));
+                    replace_task(g, &mut self.clock_hud_task, task);
+                } else {
+                    let _ = g.notify(&TR.t(if on { "world.clock_24h_on" } else { "world.clock_24h_off" }));
+                }
+                return Ok(());
+            }
+            _ => return Ok(()),
+        };
+        let _ = g.notify(&toggled(label, on));
+        Ok(())
+    }
+
+    /// A number or choice row changed (the row shows `value` already; an error puts it back).
+    fn changed(&mut self, g: &Game<'_>, menu: &mut Menu, page: u32, id: &str, value: RowValue) -> Result<()> {
+        if page == autodrive::PAGE {
+            autodrive::changed(id, value);
+            autodrive::refresh(menu);
+            return Ok(());
+        }
+        if veh_extras::VehExtras::owns_page(page) {
+            return self.veh_extras.changed(g, menu, page, id, value);
+        }
+        if world_extras::WorldExtras::owns_page(page) {
+            return self.world_extras.changed(g, page, id, value);
+        }
+        if char_extras::CharExtras::owns_page(page) {
+            return self.char_extras.changed(g, page, id, value);
+        }
+        match (page, id, value) {
+            (PLAYER, "wanted_level", RowValue::Int(n)) => {
+                let level = n.clamp(0, 5) as u32;
+                let me = g.player()?;
+                if level == 0 {
+                    me.clear_wanted_level()?;
+                } else {
+                    me.set_wanted_level(level)?;
+                }
+                let _ = g.notify(&TR.f("player.wanted_level_set", &[("level", &format!("{level}"))]));
+            }
+            (PLAYER, "relationship", RowValue::List(i)) => self.set_relationship(g, i)?,
+            (PLAYER, "criminal", RowValue::List(i)) => self.set_criminal(g, i)?,
+            (MONEY, "pocket_cap", RowValue::List(i)) => {
+                let cap = *POCKET_CAPS.get(i).ok_or(Error::InvalidArgument("no such cap"))?;
+                if let Err(e) = self.pocket_cap.choose(cap) {
+                    let _ = g.notify(&TR.f("money.cap_not_applied", &[("reason", &error_text(&e))]));
+                } else {
+                    let _ = g.notify(&TR.f("money.cap_set", &[("cap", &pocket_cap_label(cap))]));
+                }
+            }
+            (WORLD, "time_of_day", RowValue::List(i)) => {
+                let &(key, hour) = TIMES.get(i).ok_or(Error::InvalidArgument("no such time"))?;
+                g.set_clock(hour, 0)?;
+                let _ = g.notify(&TR.f("world.time_set", &[("name", &TR.t(key)), ("hour", &format!("{hour}"))]));
+            }
+            (WORLD, "weather", RowValue::List(0)) => {
+                g.clear_weather();
+                let _ = g.notify(&TR.t("world.weather_now_natural"));
+            }
+            (WORLD, "weather", RowValue::List(i)) => {
+                let &(hash, name) = self.weather.get(i - 1).ok_or(Error::InvalidArgument("no such weather"))?;
+                g.set_weather(hash)?;
+                let _ = g.notify(&TR.f("world.weather_set", &[("weather", name)]));
+            }
+            (WORLD, "game_speed", RowValue::Float(v)) => {
+                let scale = (v < 1.0 - GAME_SPEED_STEP / 2.0).then_some(v as f32);
+                g.set_slow_motion(scale)?;
+                let _ = g.notify(&TR.f("world.game_speed_set", &[("speed", &format!("{v:.1}"))]));
+            }
+            (WORLD, "clock_speed", RowValue::List(i)) => {
+                let ms = *CLOCK_PRESETS.get(i).ok_or(Error::InvalidArgument("no such speed"))?;
+                match ms {
+                    Some(v) => g.set_minute_length(v)?,
+                    None => g.reset_minute_length(),
+                }
+                self.clock_minute_ms = ms;
+                let _ = g.notify(&TR.f("world.clock_speed_set", &[("speed", &clock_speed_label(ms))]));
+            }
+            _ => {}
+        }
+        Ok(())
     }
 }
 
@@ -3397,326 +4284,83 @@ impl MenuHandler for SharedTrainer {
     fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {
         self.0.borrow_mut().event(g, menu, event)
     }
+
+    fn tick(&mut self, g: &Game<'_>, menu: &mut Menu) {
+        self.0.borrow_mut().tick(g, menu);
+    }
+
+    fn remember(&self) -> bool {
+        true
+    }
 }
 
 impl MenuHandler for Trainer {
-    fn open(&mut self, _g: &Game<'_>) -> Result<Page> {
-        if viper::host::cheats_allowed() {
-            return Ok(Self::main_page());
-        }
-        // A multiplayer server without cheats: the cheat categories say so.
-        let mut page = Self::main_page();
-        let off = cheats_off();
-        for row in page.rows.iter_mut().take(MAIN_LAST_CHEAT_ROW + 1) {
-            *row = row.clone().description(off.clone());
+    fn open(&mut self, g: &Game<'_>) -> Result<Page> {
+        let mut page = Self::main_page(g);
+        if !viper::host::cheats_allowed() {
+            // A multiplayer server without cheats: the cheat categories say so.
+            let off = cheats_off();
+            for row in page.rows.iter_mut().filter(|r| {
+                !matches!(
+                    r.id,
+                    Some("debug" | "extender" | "auto_load" | "unlock_exp" | "save_settings" | "version")
+                )
+            }) {
+                row.description = off.clone();
+            }
         }
         Ok(page)
     }
 
     fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {
-        if is_cheat_event(&event) && cheats_blocked(g) {
-            return Ok(());
+        if is_cheat_event(&event, menu) && cheats_blocked(g) {
+            return match event {
+                // The row goes back to what it was.
+                Event::Toggled { .. } | Event::Changed { .. } => Err(Error::Refused("cheats are off on this multiplayer server")),
+                _ => Ok(()),
+            };
         }
-        match event {
-            Event::Selected { page: MAIN, row } => match row {
-                0 => menu.push(self.player_page(g)?),
-                1 => menu.push(self.vehicles_page(g)),
-                2 => menu.push(Page::new(
-                    WEAPONS,
-                    TR.t("weapons.title"),
-                    {
-                        let mut rows = alloc::vec![
-                            Row::action(TR.t("weapons.refill")),
-                            Row::toggle(TR.t("weapons.infinite_ammo"), g.player()?.has_infinite_ammo()),
-                            Row::toggle(TR.t("weapons.max_accuracy"), self.max_accuracy)
-                                .description(TR.t("weapons.max_accuracy_desc")),
-                            Row::action(TR.t("weapons.drop")),
-                            Row::submenu(TR.t(WEAP_GROUPS[0])).description(TR.t("weapons.all_desc")),
-                        ];
-                        rows.extend(WEAP_GROUPS[1..].iter().map(|k| Row::submenu(TR.t(k))));
-                        rows
-                    },
-                )),
-                3 => menu.push(Page::new(
-                    CHARACTER,
-                    TR.t("character.title"),
-                    alloc::vec![
-                        Row::action(TR.t("character.reset")),
-                        Row::action(CHARACTERS[0].0),
-                        Row::action(TR.t("character.spawn_companion")),
-                        Row::action(TR.t("character.spawn_prop")),
-                        Row::action(TR.t("character.nearest_visible")).description(TR.t("character.nearest_visible_desc")),
-                        Row::submenu(TR.t("character.warp")).description(TR.t("character.warp_desc")),
-                        Row::submenu(TR.t("character.control")).description(TR.t("character.control_desc")),
-                    ],
-                )),
-                4 => {
-                    let mut rows = alloc::vec![
-                        Row::action(TR.t("teleport.waypoint")).description(TR.t("teleport.waypoint_desc")),
-                        Row::submenu(TR.t("teleport.presets")),
-                    ];
-                    rows.extend(slot_rows(g));
-                    menu.push(Page::new(TELEPORT, TR.t("teleport.title"), rows));
-                }
-                5 => menu.push(self.world_page(g)),
-                6 => menu.push(Page::new(
-                    INSPECTOR,
-                    TR.t("debug.title"),
-                    {
-                        let file = viper::log_file_name();
-                        let file = [("file", &*file)];
-                        alloc::vec![
-                            Row::action(TR.t("debug.inspector")).description(TR.f("debug.inspector_desc", &file)),
-                            Row::action(TR.t("debug.peds")).description(TR.f("debug.peds_desc", &file)),
-                            Row::action(TR.t("debug.look")).description(TR.f("debug.look_desc", &file)),
-                            Row::action(TR.t("debug.coords")),
-                        ]
-                    },
-                )),
-                7 => menu.push(self.settings_page(g)),
-                _ => {}
-            },
-
-            Event::Selected { page: PLAYER, row } => match row {
-                0 => {
-                    g.player()?.heal()?;
-                    let _ = g.notify(&TR.t("player.healed"));
-                }
-                11 => {
-                    g.player()?.clear_wanted_level()?;
-                    let _ = g.notify(&TR.t("player.wanted_cleared"));
-                }
-                12 => menu.push(Page::new(100, TR.t("player.relationship"), self.relationship_rows())),
-                13 => menu.push(Page::new(101, TR.t("player.criminal"), self.criminal_rows())),
-                14 => menu.push(self.money_page(g)),
-                16 => restore_default_body_outfit(g)?,
-                17 => max_all_stats(g, &mut self.stats_natives.borrow_mut())?,
-                _ => {}
-            },
-            Event::Selected { page: MONEY, row: MONEY_ROW_POCKET_CAP } => {
-                let cap = next_pocket_cap(self.pocket_cap.chosen());
-                match self.pocket_cap.choose(g, cap) {
-                    Ok(()) => {
-                        let _ = g.notify(&TR.f("money.cap_set", &[("cap", &pocket_cap_label(cap))]));
-                    }
-                    Err(e) => {
-                        let _ = g.notify(&TR.f("money.cap_not_applied", &[("reason", &error_text(&e))]));
-                    }
-                }
-                let page = self.money_page(g);
-                if let Some(p) = menu.page_mut() {
-                    p.title = page.title;
-                    p.set_rows(page.rows);
-                }
+        let id = event.row_id(menu);
+        match (event, id) {
+            (Event::Toggled { page: MAIN, on, .. }, Some("auto_load")) => {
+                let _ = g.store().set("menu.auto_load", if on { "1" } else { "0" });
+                let _ = g.store().save();
+                let _ = g.notify(if on {
+                    "Auto-Load on Startup: ON (saved toggles & EXP settings restore on start)"
+                } else {
+                    "Auto-Load on Startup: OFF (saved settings kept, not auto-applied)"
+                });
+                Ok(())
             }
-            Event::Selected { page: MONEY, row: MONEY_ROW_SET_WALLET } => menu.push(self.wallet_set_page(g)),
-            Event::Selected { page: WALLET_SET, row } => {
-                if let Some(&p) = WALLET_SET_PRESETS.get(row as usize) {
-                    set_wallet_cash(g, wallet_preset_amount(p))?;
-                }
+            (Event::Toggled { page: MAIN, on, .. }, Some("unlock_exp")) => {
+                menu.set_experimental(on);
+                let _ = g.store().set("menu.experimental", if on { "1" } else { "0" });
+                let _ = g.store().save();
+                let _ = g.notify(if on {
+                    "Experimental (EXP) rows: UNLOCKED (saved across restarts)"
+                } else {
+                    "Experimental (EXP) rows: LOCKED"
+                });
+                Ok(())
             }
-            Event::Selected { page: MONEY, row } => match MONEY_AMOUNTS.get(row as usize).copied() {
-                Some(a) => give_money(g, a)?,
-                None => fill_wallet(g)?,
-            },
-            Event::Toggled { page: MONEY, row: 4, on } => {
-                if let Some(id) = self.auto_money_task.take() {
-                    g.cancel(id);
-                }
-                self.auto_money = on;
-                if on {
-                    self.auto_money_task = Some(start_auto_money_task(g));
-                }
-                let _ = g.notify(&toggled("money.auto_fill_state", on));
-            }
-            Event::Toggled { page: PLAYER, row, on } => {
-                let me = g.player()?;
-                let label = match row {
-                    1 => me.set_invincible(on).map(|_| "player.invincible_state"),
-                    2 => me.never_wanted(on).map(|_| "player.never_wanted_state").map(|l| {
-                        set_never_wanted_state(on);
-                        l
-                    }),
-                    3 => me.set_infinite_ammo(on).map(|_| "player.infinite_ammo_state"),
-                    4 => me.set_infinite_stamina(on).map(|_| "player.infinite_stamina_state"),
-                    5 => me.set_run_speed(if on { FAST_RUN } else { 1.0 }).map(|_| "player.fast_run_state"),
-                    6 => me.set_proof(DamageType::BULLET, on).map(|_| "player.bulletproof_state"),
-                    7 => me.set_proof(DamageType::FIRE, on).map(|_| "player.fireproof_state"),
-                    8 => me.set_proof(DamageType::EXPLOSION, on).map(|_| "player.explosion_proof_state"),
-                    9 => me.set_proof(DamageType::FALL, on).map(|_| "player.no_fall_damage_state"),
-                    10 => me.set_can_ragdoll(!on).map(|_| "player.no_ragdoll_state"),
-                    15 => {
-                        if let Some(id) = self.everyone_ignores_task.take() {
-                            g.cancel(id);
-                        }
-                        self.everyone_ignores = on;
-                        if on {
-                            let _ = everyone_ignores_tick(g);
-                            self.everyone_ignores_task = Some(g.every(250, |g| {
-                                let _ = everyone_ignores_tick(g);
-                                Ok(viper::Flow::Continue)
-                            }));
-                        } else {
-                            let _ = me.set_ignored_by_everyone(false);
-                            let _ = me.set_ignored_by_police(never_wanted_state());
-                        }
-                        Ok("player.everyone_ignores_state")
-                    }
-                    18 => {
-                        if let Some(id) = self.infinite_focus_task.take() {
-                            g.cancel(id);
-                        }
-                        self.infinite_focus = on;
-                        if on {
-                            self.infinite_focus_task =
-                                Some(start_infinite_focus_task(g, Rc::clone(&self.stats_natives)));
-                        }
-                        Ok("player.infinite_focus_state")
-                    }
-                    19 => {
-                        if let Some(id) = self.no_hunger_task.take() {
-                            g.cancel(id);
-                        }
-                        self.no_hunger = on;
-                        if on {
-                            self.no_hunger_task =
-                                Some(start_no_hunger_task(g, Rc::clone(&self.stats_natives)));
-                        }
-                        Ok("player.no_hunger_state")
-                    }
-                    _ => Ok(""),
-                }?;
-                if !label.is_empty() {
-                    let _ = g.notify(&toggled(label, on));
-                }
-            }
-
-            Event::Selected { page: VEHICLES, row } => match row {
-                0 | 1 | 2 => vehicle_quick(g, row as u32)?,
-                9 => delete_current_vehicle(g)?,
-                11 => {
-                    self.vehicles = g.vehicle_models();
-                    menu.push(Page::new(VEH_TYPES, TR.t("vehicles.types_title"), VEH_GROUPS.iter().map(|k| Row::action(TR.t(k))).collect()));
-                }
-                12 => menu.push(Page::new(SAVED_VEHS, TR.t("vehicles.garage"), veh_slot_rows(g))),
-                _ => {}
-            },
-            Event::Toggled { page: VEHICLES, row, on } => match row {
-                3 => {
-                    with_vehicle(g, |v| v.set_invincible(on))?;
-                    let _ = g.notify(&toggled("vehicles.invincible_state", on));
-                }
-                4 => {
-                    with_vehicle(g, |v| v.set_engine_on(on, true, !on))?;
-                    let _ = g.notify(&toggled("vehicles.engine_state", on));
-                }
-                5 => {
-                    with_vehicle(g, |v| v.set_power_percent(if on { POWER_PERCENT } else { 0.0 }))?;
-                    let _ = g.notify(&toggled("vehicles.power_state", on));
-                }
-                6 => {
-                    if let Some(id) = self.traffic_ram_task.take() {
-                        g.cancel(id);
-                    }
-                    self.traffic_ram = on;
-                    if on {
-                        self.traffic_ram_task = Some(g.every(33, |g| {
-                            let _ = traffic_ram_tick(g);
-                            Ok(viper::Flow::Continue)
-                        }));
-                    }
-                    let _ = g.notify(&toggled("vehicles.traffic_ram_state", on));
-                }
-                7 => {
-                    if let Some(id) = self.auto_repair_task.take() {
-                        g.cancel(id);
-                    }
-                    self.auto_repair_clean = on;
-                    if on {
-                        let _ = auto_repair_clean_tick(g);
-                        self.auto_repair_task = Some(g.every(500, |g| {
-                            let _ = auto_repair_clean_tick(g);
-                            Ok(viper::Flow::Continue)
-                        }));
-                    }
-                    let _ = g.notify(&toggled("vehicles.auto_repair_state", on));
-                }
-                8 => {
-                    if let Some(id) = self.vehicle_flight_task.take() {
-                        g.cancel(id);
-                    }
-                    self.vehicle_flight = on;
-                    if on {
-                        self.vehicle_flight_task = Some(g.every(16, |g| {
-                            let _ = vehicle_flight_tick(g);
-                            Ok(viper::Flow::Continue)
-                        }));
-                    }
-                    let _ = g.notify(&toggled("vehicles.flight_state", on));
-                }
-                10 => {
-                    self.warp_spawned = on;
-                    let _ = g.notify(&toggled("vehicles.warp_state", on));
-                }
-                _ => {}
-            },
-            Event::Selected { page: VEH_TYPES, row } => {
-                self.vehicle_cat = row;
-                let list: Vec<&VehicleModel> = self
-                    .vehicles
-                    .iter()
-                    .filter(|v| {
-                        is_drivable_vehicle(&v.label())
-                            && (row == 0 || vehicle_group_index(&v.label()) == row)
-                    })
-                    .collect();
-                self.listed = list.iter().map(|v| v.model).collect();
-                let rows = list.iter().map(|v| veh_row(v)).collect();
-                menu.push(Page::new(VEH_LIST, TR.t(VEH_GROUPS[row]), rows).with_search());
-            }
-            Event::Search { page: VEH_LIST, text } => {
+            (Event::Selected { page, .. }, Some(id)) => self.selected(g, menu, page, id),
+            (Event::Selected { page, row }, None) => self.picked(g, menu, page, row),
+            (Event::Toggled { page, on, .. }, Some(id)) => self.toggled(g, page, id, on),
+            (Event::Changed { page, value, .. }, Some(id)) => self.changed(g, menu, page, id, value),
+            (Event::Search { page: VEH_LIST, text }, _) => {
                 let list: Vec<&VehicleModel> = catalog::search(&self.vehicles, &text)
                     .into_iter()
                     .filter(|v| {
-                        is_drivable_vehicle(&v.label())
-                            && (self.vehicle_cat == 0 || vehicle_group_index(&v.label()) == self.vehicle_cat)
+                        is_drivable_vehicle(&v.label()) && (self.vehicle_cat == 0 || vehicle_group_index(&v.label()) == self.vehicle_cat)
                     })
                     .collect();
                 self.listed = list.iter().map(|v| v.model).collect();
                 if let Some(p) = menu.page_mut() {
                     p.set_rows(list.iter().map(|v| veh_row(v)).collect());
                 }
+                Ok(())
             }
-            Event::Selected { page: VEH_LIST, row } => {
-                if let Some(&model) = self.listed.get(row) {
-                    spawn_vehicle(g, model, self.warp_spawned)?;
-                    menu.close();
-                }
-            }
-
-            Event::Selected { page: WEAPONS, row } => match row {
-                0 => refill_ammo(g)?,
-                1 | 2 => {} // Infinite Ammo and Max Accuracy are toggle rows
-                3 => clear_weapons(g)?,
-                4..=13 => {
-                    self.weapon_cat = row - 4;
-                    let cat = self.weapon_cat;
-                    if self.weapons.is_empty() {
-                        self.weapons = g.weapons();
-                    }
-                    let list: Vec<WeaponModel> = self
-                        .weapons
-                        .iter()
-                        .filter(|w| cat == 0 || weapon_group_index(&w.group, &w.label()) == cat)
-                        .cloned()
-                        .collect();
-                    let rows = list.iter().map(|w| weap_row(w)).collect();
-                    self.listed_weapons = list;
-                    menu.push(Page::new(WEAP_CAT, TR.t(WEAP_GROUPS[cat]), rows).with_search());
-                }
-                _ => {}
-            },
-            Event::Search { page: WEAP_CAT, text } => {
+            (Event::Search { page: WEAP_CAT, text }, _) => {
                 let list: Vec<WeaponModel> = catalog::search_weapons(&self.weapons, &text)
                     .into_iter()
                     .filter(|w| self.weapon_cat == 0 || weapon_group_index(&w.group, &w.label()) == self.weapon_cat)
@@ -3727,443 +4371,41 @@ impl MenuHandler for Trainer {
                 if let Some(p) = menu.page_mut() {
                     p.set_rows(rows);
                 }
+                Ok(())
             }
-            Event::Toggled { page: WEAPONS, row: 1, on } => {
-                g.player()?.set_infinite_ammo(on)?;
-                let _ = g.notify(&toggled("player.infinite_ammo_state", on));
+            (Event::Search { page, text }, _) if veh_extras::VehExtras::owns_page(page) => {
+                self.veh_extras.search(menu, page, &text)
             }
-            Event::Toggled { page: WEAPONS, row: 2, on } => {
-                if let Some(id) = self.max_accuracy_task.take() {
-                    g.cancel(id);
-                }
-                self.max_accuracy = on;
-                if on {
-                    g.player()?.set_accuracy(100)?;
-                    self.max_accuracy_task = Some(g.every(2000, |g| {
-                        if let Ok(me) = g.player() {
-                            let _ = me.set_accuracy(100);
-                        }
-                        Ok(viper::Flow::Continue)
-                    }));
-                } else {
-                    let _ = g.player().and_then(|me| me.set_accuracy(60));
-                }
-                let _ = g.notify(&toggled("weapons.max_accuracy_state", on));
+            (Event::Search { page, text }, _) if story_flow::StoryFlowState::owns_page(page) => {
+                self.story_flow.search(menu, page, &text)
             }
-            Event::Selected { page: WEAP_CAT, row } => {
-                if let Some(w) = self.listed_weapons.get(row) {
-                    equip_weapon(g, w.weapon, w.label(), MENU_AMMO)?;
-                    menu.close();
-                }
+            (Event::Search { page, text }, _) if world_extras::WorldExtras::owns_page(page) => {
+                self.world_extras.search(menu, page, &text)
             }
-
-            Event::Selected { page: CHARACTER, row } => match row {
-                0 => {
-                    if let Some(addr) = self.saved_player_ped.take() {
-                        // Back from "Control Nearby Character": switch to the saved own ped.
-                        match g.peds().into_iter().find(|p| p.entity().address() == addr) {
-                            Some(orig) => {
-                                g.switch_player_to(&orig)?;
-                                let _ = g.notify(&TR.t("character.back"));
-                            }
-                            None => {
-                                let _ = g.notify(&TR.t("character.own_gone"));
-                            }
-                        }
-                    } else {
-                        g.restore_player_model()?;
-                        let _ = g.notify(&TR.t("character.back"));
-                    }
-                }
-                5 => menu.push(self.nearby_characters_page(g, WARP_PEDS, &TR.t("character.warp_title"))?),
-                6 => menu.push(self.nearby_characters_page(g, CONTROL_PEDS, &TR.t("character.control_title"))?),
-                1 => switch_character(g, CHARACTERS[0].1, CHARACTERS[0].0.into())?,
-                2 | 3 => {
-                    let _ = g.notify(&TR.t("character.use_hotkeys"));
-                }
-                4 => switch_to_nearest_visible(g)?,
-                _ => {}
-            },
-
-            Event::Selected { page: WARP_PEDS, row } => {
-                if let Some(&addr) = self.listed_peds.get(row) {
-                    match g.peds().into_iter().find(|p| p.entity().address() == addr) {
-                        Some(ped) => {
-                            let at = ped.position()? + Vec3::new(1.5, 0.0, 0.5);
-                            g.player()?.teleport(at)?;
-                            let _ = g.notify(&TR.f("character.warped", &[("name", &character_name(&ped))]));
-                            menu.close();
-                        }
-                        None => {
-                            let _ = g.notify(&TR.t("character.gone"));
-                        }
-                    }
-                }
+            (Event::Search { page, text }, _) if char_extras::CharExtras::owns_page(page) => {
+                self.char_extras.search(menu, page, &text)
             }
-            Event::Selected { page: CONTROL_PEDS, row } => {
-                if let Some(&addr) = self.listed_peds.get(row) {
-                    match g.peds().into_iter().find(|p| p.entity().address() == addr) {
-                        Some(ped) => {
-                            if self.saved_player_ped.is_none() {
-                                self.saved_player_ped = Some(g.player()?.entity().address());
-                            }
-                            match g.switch_player_to(&ped) {
-                                Ok(()) => {
-                                    let _ = g.notify(&TR.f("character.controlling", &[("name", &character_name(&ped))]));
-                                    menu.close();
-                                }
-                                Err(e) => {
-                                    let _ = g.notify(&TR.f("character.control_failed", &[("reason", &error_text(&e))]));
-                                }
-                            }
-                        }
-                        None => {
-                            let _ = g.notify(&TR.t("character.gone"));
-                        }
-                    }
-                }
+            (Event::Search { page, text }, _) if sandbox_props::SandboxPropsState::owns_page(page) => {
+                self.sandbox_props.search(menu, page, &text)
             }
-
-            Event::Selected { page: TELEPORT, row } => match row {
-                0 => waypoint_teleport(g)?,
-                1 => menu.push(Page::new(
-                    TP_PRESETS,
-                    TR.t("teleport.presets"),
-                    alloc::vec![Row::action(TR.t("teleport.downtown")).description(TR.t("teleport.downtown_desc"))],
-                )),
-                2..=9 => {
-                    let slot = row - 2;
-                    let n = format!("{}", slot + 1);
-                    let detail = match g.store().get_vec3(&slot_key(slot)) {
-                        Some(p) => TR.f("teleport.slot_saved", &[("slot", &n), ("x", &coord(p.x)), ("y", &coord(p.y)), ("z", &coord(p.z))]),
-                        None => TR.f("teleport.slot_empty", &[("slot", &n)]),
-                    };
-                    self.active_slot = slot;
-                    menu.push(Page::new(
-                        TP_SLOT_BASE + slot as u32,
-                        detail,
-                        alloc::vec![
-                            Row::action(TR.t("teleport.slot_go")),
-                            Row::action(TR.t("teleport.slot_save")),
-                            Row::action(TR.t("teleport.slot_clear")),
-                        ],
-                    ));
-                }
-                _ => {}
-            },
-            Event::Selected { page: TP_PRESETS, row: 0 } => {
-                teleport_to(g, SAFE_SPOT, &TR.t("teleport.place_downtown"))?;
-            }
-            Event::Selected { page, row } if page >= TP_SLOT_BASE && page < TP_SLOT_BASE + 8 => {
-                let slot = (page - TP_SLOT_BASE) as usize;
-                let key = slot_key(slot);
-                let n = format!("{}", slot + 1);
-                match row {
-                    0 => {
-                        let at = g.store().get_vec3(&key).ok_or(Error::Refused("slot is empty"))?;
-                        teleport_to(g, at, &TR.f("teleport.place_slot", &[("slot", &n)]))?;
-                    }
-                    1 => {
-                        let at = g.player()?.position()?;
-                        g.store().set_vec3(&key, at)?;
-                        g.store().save()?;
-                        let _ = g.notify(&TR.f("teleport.slot_saved_notice", &[("slot", &n), ("x", &coord(at.x)), ("y", &coord(at.y)), ("z", &coord(at.z))]));
-                    }
-                    2 => {
-                        let _ = g.store().remove(&key);
-                        let _ = g.store().save();
-                        let _ = g.notify(&TR.f("teleport.slot_cleared", &[("slot", &n)]));
-                    }
-                    _ => {}
-                }
-            },
-
-            Event::Selected { page: WORLD, row } if (1..=TIMES.len()).contains(&row) => {
-                let (key, hour) = TIMES[row - 1];
-                g.set_clock(hour, 0)?;
-                let _ = g.notify(&TR.f("world.time_set", &[("name", &TR.t(key)), ("hour", &format!("{hour}"))]));
-            }
-            Event::Selected { page: WORLD, row: 0 } => waypoint_teleport(g)?,
-            Event::Toggled { page: WORLD, row: 5, on } => {
-                g.freeze_clock(on);
-                let _ = g.notify(&toggled("world.freeze_time_state", on));
-            }
-            Event::Toggled { page: WORLD, row: 7, on } => {
-                g.set_slow_motion(on.then_some(SLOW))?;
-                let _ = g.notify(&toggled("world.slow_motion_state", on));
-            }
-            Event::Selected { page: WORLD, row: 8 } => {
-                let (v, p) = g.clear_area(CLEAR_RADIUS)?;
-                let vehicles = TR.n("world.cleared_vehicles", v as u64, &[]);
-                let people = TR.n("world.cleared_people", p as u64, &[]);
-                let _ = g.notify(&TR.f("world.cleared", &[("vehicles", &vehicles), ("people", &people)]));
-            }
-            Event::Selected { page: WORLD, row: 9 } => {
-                let _ = g.notify(&TR.t(if g.skip_mission()? { "world.skipping_mission" } else { "world.no_mission" }));
-            }
-            Event::Toggled { page: WORLD, row: 10, on } => {
-                if let Some(id) = self.skip_task.take() {
-                    g.cancel(id);
-                }
-                let _ = g.set_always_offer_skip_checkpoint(on);
-                self.skip_checkpoint = on;
-                if on {
-                    self.skip_task = Some(g.every(2000, |g| {
-                        let _ = g.set_always_offer_skip_checkpoint(true);
-                        Ok(viper::Flow::Continue)
-                    }));
-                }
-                let _ = g.notify(&toggled("world.skip_checkpoint_state", on));
-            }
-            Event::Selected { page: WORLD, row: 11 } => {
-                let _ = g.notify(&TR.t(if g.skip_cutscene()? { "world.cutscene_skipped" } else { "world.no_cutscene" }));
-            }
-            Event::Selected { page: WORLD, row: 12 } => {
-                let mut list: Vec<Model> = g.object_models().into_iter().filter(|m| m.hash() != 0).collect();
-                list.truncate(80);
-                self.props = list.clone();
-                let rows = list.iter().map(|m| Row::action(format!("{:#018x}", m.hash()))).collect();
-                menu.push(Page::new(PROPS, TR.t("world.props_title"), rows));
-            }
-            Event::Selected { page: WORLD, row: 13 } => {
-                let rows = CLOCK_PRESETS.iter().map(|(key, _)| Row::action(TR.t(key))).collect();
-                menu.push(Page::new(CLOCK_SPEED, TR.t("world.clock_speed"), rows));
-            }
-            Event::Toggled { page: WORLD, row: 14, on } => {
-                if let Some(id) = self.clock_hud_task.take() {
-                    g.cancel(id);
-                }
-                self.clock_hud = on;
-                if on {
-                    self.clock_hud_task = Some(start_clock_hud_task(g, self.clock_hud_24h));
-                } else {
-                    let _ = g.clear_help_text();
-                    let _ = g.notify(&TR.t("world.clock_hud_off"));
-                }
-            }
-            Event::Toggled { page: WORLD, row: 15, on } => {
-                self.clock_hud_24h = on;
-                if self.clock_hud {
-                    if let Some(id) = self.clock_hud_task.take() {
-                        g.cancel(id);
-                    }
-                    self.clock_hud_task = Some(start_clock_hud_task(g, self.clock_hud_24h));
-                } else {
-                    let _ = g.notify(&TR.t(if on { "world.clock_24h_on" } else { "world.clock_24h_off" }));
-                }
-            }
-            Event::Selected { page: CLOCK_SPEED, row } => {
-                if let Some(&(key, ms)) = CLOCK_PRESETS.get(row) {
-                    self.clock_minute_ms = ms;
-                    match ms {
-                        Some(v) => g.set_minute_length(v)?,
-                        None => g.reset_minute_length(),
-                    }
-                    let _ = g.notify(&TR.f("world.clock_speed_set", &[("speed", &TR.t(key))]));
-                }
-            }
-            Event::Selected { page: PROPS, row } => {
-                let Some(&model) = self.props.get(row) else { return Ok(()) };
-                g.sequence("viper/prop_menu")
-                    .require(MODEL_WAIT_MS, move |g| g.request_model(model).unwrap_or(false))
-                    .then(move |g| {
-                        let me = g.player()?;
-                        g.spawn_object_on_ground(model, me.ahead(PROP_DISTANCE_M)?, me.heading()?)?;
-                        let _ = g.notify(&TR.t("character.prop_placed"));
-                        Ok(())
-                    })
-                    .start();
-            }
-            Event::Selected { page: WORLD, row: 6 } => {
-                let types: Vec<_> = g.weather_types().into_iter().filter(|&(_, n)| !n.is_empty()).collect();
-                self.weather = types.iter().map(|&(h, _)| h).collect();
-                let mut rows = alloc::vec![Row::action(TR.t("world.weather_natural"))];
-                let current = TR.t("world.weather_current");
-                let held = g.held_weather();
-                rows.extend(types.iter().map(|&(h, n)| {
-                    let label = if n.is_empty() { format!("{h:#010x}") } else { n.into() };
-                    Row::action(label).detail(if held == Some(h) { current.clone() } else { String::new() })
-                }));
-                menu.push(Page::new(WEATHER, TR.t("world.weather"), rows));
-            }
-            Event::Selected { page: WEATHER, row } => {
-                if row == 0 {
-                    g.clear_weather();
-                    let _ = g.notify(&TR.t("world.weather_now_natural"));
-                } else if let Some(&h) = self.weather.get(row - 1) {
-                    g.set_weather(h)?;
-                    let _ = g.notify(&TR.f("world.weather_set", &[("weather", &format!("{h:#010x}"))]));
-                }
-            }
-
-            Event::Selected { page: INSPECTOR, row } => match row {
-                0 => inspect(g)?,
-                1 => inspect_peds(g)?,
-                2 => look(g)?,
-                3 => {
-                    let p = g.player()?.position()?;
-                    let _ = g.notify(&TR.f("debug.coords_now", &[("x", &coord(p.x)), ("y", &coord(p.y)), ("z", &coord(p.z))]));
-                    viper::log!("coords: {:.1}, {:.1}, {:.1}", p.x, p.y, p.z);
-                }
-                _ => {}
-            },
-
-            Event::Selected { page: 100, row } => {
-                if let Some(id) = self.relationship_task.take() {
-                    g.cancel(id);
-                }
-                match row {
-                    0 => {
-                        self.relationship_mode = RelationshipMode::Natural;
-                        let _ = g.notify(&TR.t("relationship.now_natural"));
-                    }
-                    1 => {
-                        let level = g.relationship_level()?;
-                        self.relationship_mode = RelationshipMode::Locked(level);
-                        self.relationship_task = Some(g.every(2000, move |g| {
-                            let _ = g.set_relationship_level(level);
-                            Ok(viper::Flow::Continue)
-                        }));
-                        let _ = g.notify(&TR.f("relationship.now_locked", &[("level", &relationship_label(level))]));
-                    }
-                    2 => {
-                        let start = g.relationship_level()?;
-                        let floor = Rc::new(Cell::new(start));
-                        let floor_task = floor.clone();
-                        self.relationship_mode = RelationshipMode::PreventDecrease(floor);
-                        self.relationship_task = Some(g.every(2000, move |g| {
-                            if let Ok(now) = g.relationship_level() {
-                                if now.level() > floor_task.get().level() {
-                                    floor_task.set(now);
-                                } else if now.level() < floor_task.get().level() {
-                                    let _ = g.set_relationship_level(floor_task.get());
-                                }
-                            }
-                            Ok(viper::Flow::Continue)
-                        }));
-                        let _ = g.notify(&TR.f("relationship.now_no_drop", &[("level", &relationship_label(start))]));
-                    }
-                    _ => {
-                        if let Some(&level) = RelationshipLevel::ALL.get(row - 3) {
-                            g.set_relationship_level(level)?;
-                            self.relationship_mode = RelationshipMode::Locked(level);
-                            self.relationship_task = Some(g.every(2000, move |g| {
-                                let _ = g.set_relationship_level(level);
-                                Ok(viper::Flow::Continue)
-                            }));
-                            let _ = g.notify(&TR.f("relationship.now_locked", &[("level", &relationship_label(level))]));
-                        }
-                    }
-                }
-            }
-            Event::Selected { page: 101, row } => {
-                if let Some(id) = self.criminal_task.take() {
-                    g.cancel(id);
-                }
-                match row {
-                    0 => {
-                        self.fixed_criminal = None;
-                        let _ = g.notify(&TR.t("criminal.now_natural"));
-                    }
-                    1 => {
-                        let status = g.criminal_status()?;
-                        self.fixed_criminal = Some(status);
-                        self.criminal_task = Some(g.every(2000, move |g| {
-                            let _ = g.set_criminal_status(status);
-                            Ok(viper::Flow::Continue)
-                        }));
-                        let _ = g.notify(&TR.f("criminal.now_locked", &[("level", &criminal_label(status))]));
-                    }
-                    _ => {
-                        if let Some(&status) = CriminalStatus::ALL.get(row - 2) {
-                            g.set_criminal_status(status)?;
-                            self.fixed_criminal = Some(status);
-                            self.criminal_task = Some(g.every(2000, move |g| {
-                                let _ = g.set_criminal_status(status);
-                                Ok(viper::Flow::Continue)
-                            }));
-                            let _ = g.notify(&TR.f("criminal.now_locked", &[("level", &criminal_label(status))]));
-                        }
-                    }
-                }
-            }
-            Event::Selected { page: SAVED_VEHS, row } if row < 8 => {
-                let saved = veh_slot_get_hash(g, row).is_some();
-                let mut rows = alloc::vec![
-                    Row::action(TR.t("garage.save")).description(TR.t("garage.save_desc")),
-                ];
-                if saved {
-                    rows.push(Row::action(TR.t("garage.spawn")).description(TR.t("garage.spawn_desc")));
-                    rows.push(Row::action(TR.t("garage.clear")));
-                }
-                let title = TR.f("garage.slot_title", &[("slot", &format!("{}", row + 1))]);
-                menu.push(Page::new(VEH_SLOT_BASE + row as u32, title, rows));
-            }
-            Event::Selected { page, row } if (VEH_SLOT_BASE..VEH_SLOT_BASE + 8).contains(&page) => {
-                let idx = (page - VEH_SLOT_BASE) as usize;
-                match row {
-                    0 => {
-                        let me = g.player()?;
-                        let car = match me.vehicle()? {
-                            Some(v) => v,
-                            None => g
-                                .nearest_vehicle(8.0)
-                                .map_err(|_| Error::Refused("enter or stand next to a vehicle first"))?,
-                        };
-                        let model = car.model()?;
-                        if self.vehicles.is_empty() {
-                            self.vehicles = g.vehicle_models();
-                        }
-                        let name = self
-                            .vehicles
-                            .iter()
-                            .find(|v| v.model == model)
-                            .map(|v| v.label())
-                            .unwrap_or_else(|| format!("0x{:016X}", model.hash()));
-                        let _ = g.store().set(&veh_slot_hash_key(idx), model.hash());
-                        let _ = g.store().set(&veh_slot_name_key(idx), &name);
-                        let _ = g.notify(&TR.f("garage.saved", &[("name", &name), ("slot", &format!("{}", idx + 1))]));
-                        menu.close();
-                    }
-                    1 => {
-                        if let Some(h) = veh_slot_get_hash(g, idx) {
-                            spawn_vehicle(g, Model::from_hash(h), self.warp_spawned)?;
-                            menu.close();
-                        }
-                    }
-                    2 => {
-                        let _ = g.store().remove(&veh_slot_hash_key(idx));
-                        let _ = g.store().remove(&veh_slot_name_key(idx));
-                        let _ = g.notify(&TR.f("garage.cleared", &[("slot", &format!("{}", idx + 1))]));
-                        menu.close();
-                    }
-                    _ => {}
-                }
-            }
-            Event::Toggled { page: SETTINGS, row: 0, on } => {
-                let _ = g.store().set("trainer.autoload", if on { "true" } else { "false" });
-                let _ = g.notify(&toggled("settings.autoload_state", on));
-            }
-            Event::Selected { page: SETTINGS, row } => match row {
-                1 => {
-                    self.save_settings(g);
-                    if let Some(p) = menu.page_mut() {
-                        *p = self.settings_page(g);
-                    }
-                    let _ = g.notify(&TR.t("settings.saved"));
-                }
-                2 => {
-                    self.clear_saved_settings(g);
-                    if let Some(p) = menu.page_mut() {
-                        *p = self.settings_page(g);
-                    }
-                    let _ = g.notify(&TR.t("settings.cleared"));
-                }
-                _ => {}
-            },
-            _ => {}
+            _ => Ok(()),
         }
-        Ok(())
+    }
+
+    fn tick(&mut self, g: &Game<'_>, menu: &mut Menu) {
+        self.extender.tick(g, menu);
+        if menu.page().is_some_and(|p| p.id == MAIN) {
+            let exp_on = menu.experimental();
+            if let Some(r) = menu.row_mut("unlock_exp") {
+                if r.kind != menu::RowKind::Toggle(exp_on) {
+                    r.kind = menu::RowKind::Toggle(exp_on);
+                }
+            }
+        }
+    }
+
+    fn remember(&self) -> bool {
+        true
     }
 }
 
@@ -4197,4 +4439,36 @@ fn dollars(amount: u32) -> String {
         out.push(ch);
     }
     out
+}
+
+#[cfg(test)]
+mod speed_hud_tests {
+    use super::{format_speed_engine_hud, is_migrated_exp_key, MOD_VERSION};
+
+    #[test]
+    fn speed_engine_hud_formats_cleanly() {
+        assert_eq!(format_speed_engine_hud(0.0, false), "0 MPH  |  0 KM/H  |  Engine: OFF");
+        assert_eq!(format_speed_engine_hud(-5.0, true), "0 MPH  |  0 KM/H  |  Engine: ON");
+        assert_eq!(format_speed_engine_hud(f32::NAN, false), "0 MPH  |  0 KM/H  |  Engine: OFF");
+        // 17.8816 m/s = 40.0 mph = 64.37 km/h -> 40 MPH | 64 KM/H
+        assert_eq!(format_speed_engine_hud(17.8816, true), "40 MPH  |  64 KM/H  |  Engine: ON");
+        // 30.0 m/s = 67.1 mph = 108.0 km/h -> 67 MPH | 108 KM/H
+        assert_eq!(format_speed_engine_hud(30.0, true), "67 MPH  |  108 KM/H  |  Engine: ON");
+    }
+
+    #[test]
+    fn mod_version_matches_cargo_pkg_version() {
+        assert_eq!(MOD_VERSION, env!("CARGO_PKG_VERSION"));
+        assert!(!MOD_VERSION.is_empty());
+    }
+
+    #[test]
+    fn migrated_exp_keys_are_recognized() {
+        assert!(is_migrated_exp_key("player.infinite_ammo"));
+        assert!(is_migrated_exp_key("player.infinite_stamina"));
+        assert!(is_migrated_exp_key("weapons.max_accuracy"));
+        assert!(is_migrated_exp_key("auto_drive.smart_mode"));
+        assert!(!is_migrated_exp_key("player.invincible"));
+        assert!(!is_migrated_exp_key("vehicles.warp"));
+    }
 }

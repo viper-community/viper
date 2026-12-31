@@ -1,9 +1,9 @@
 [package]
 name = "viper-trainer"
-description = "Example VIper mod: a trainer (spawn a vehicle, give weapons, clear the wanted level)."
-version = "0.3.0"
+description = "VIper's Default Mod: a trainer (player, vehicles, weapons, character, teleport, world, debug) with remembered settings and rows on keys."
+version = "0.3.7-beta.9"
 edition = "2021"
-license = "GPL-3.0-or-later"
+license = "LGPL-3.0-or-later"
 publish = false
 
 # A mod is its own workspace: it is always built for x86_64-pc-windows-msvc (see .cargo/config.toml).

@@ -185,6 +185,20 @@
     </div>
 
     <div class="card">
+      <div class="section-title">Auto-Drive</div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Auto-Drive: Mission Markers</strong>
+          <span>Fall back to the active mission/objective marker when no manual waypoint is set (double-tap Auto Drive key within 450 ms to target mission marker directly)</span>
+        </div>
+        <label class="switch">
+          <input id="auto_drive_mission_markers" type="checkbox" checked />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
+    </div>
+
+    <div class="card">
       <div class="toggle-row">
         <div class="toggle-copy">
           <strong>Write Trainer Log File</strong>
@@ -200,6 +214,7 @@
     <details>
       <summary>Optional Action Hotkeys (unbound by default — also in Key Bindings)</summary>
       <div class="grid-3">
+        <div class="field"><label for="auto_drive">Auto Drive (2x = Mission)</label><input id="auto_drive" class="mono" type="text" value="Home" placeholder="Home" /></div>
         <div class="field"><label for="spawn_vehicle">Spawn Vehicle</label><input id="spawn_vehicle" class="mono" type="text" value="none" placeholder="none" /></div>
         <div class="field"><label for="fix_vehicle">Fix Vehicle</label><input id="fix_vehicle" class="mono" type="text" value="none" placeholder="none" /></div>
         <div class="field"><label for="give_weapons">Give Weapons</label><input id="give_weapons" class="mono" type="text" value="none" placeholder="none" /></div>
@@ -228,6 +243,7 @@
     viper: { log_file: true },
     keys: {
       menu: "F4, M",
+      auto_drive: "Home",
       spawn_vehicle: "none",
       fix_vehicle: "none",
       give_weapons: "none",
@@ -240,7 +256,7 @@
       look: "none",
       teleport_waypoint: "none"
     },
-    mod: { vehicle: "", ammo: 250 }
+    mod: { vehicle: "", ammo: 250, auto_drive_mission_markers: true }
   };
 
   const PRESET_VEHICLES = new Set(["", "Banshee", "Infernus", "Comet"]);
@@ -252,6 +268,7 @@
     const mod = { ...DEFAULTS.mod, ...(parsed.mod || {}) };
 
     $("log_file").checked = Boolean(viper.log_file);
+    $("auto_drive_mission_markers").checked = mod.auto_drive_mission_markers !== false;
     $("ammo").value = Number.isFinite(Number(mod.ammo)) ? Number(mod.ammo) : 250;
 
     const veh = String(mod.vehicle || "");
@@ -273,7 +290,10 @@
     for (const k of Object.keys(DEFAULTS.keys)) {
       keys[k] = ($(k).value || DEFAULTS.keys[k]).trim();
     }
-    const mod = { ammo: Math.max(0, parseInt($("ammo").value, 10) || 0) };
+    const mod = {
+      ammo: Math.max(0, parseInt($("ammo").value, 10) || 0),
+      auto_drive_mission_markers: $("auto_drive_mission_markers").checked
+    };
     const veh = $("vehicleCustom").value.trim();
     if (veh) mod.vehicle = veh;
     return {
