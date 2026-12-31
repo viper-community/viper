@@ -683,6 +683,136 @@ pub fn parse_update_state_flags(toml: &str) -> (bool, bool) {
     (upload_logs.unwrap_or(beta), offline)
 }
 
+/// Parses `(beta_channel, offline_mode)` booleans from `.viper-update-state.toml` without
+/// allocating. Ignores lines inside `[table]` / `[[array]]` sections.
+pub fn parse_update_channel(toml: &str) -> (bool, bool) {
+    let mut beta = false;
+    let mut offline = false;
+    for raw in toml.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            break;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key == "beta" {
+            beta = val == "true";
+        } else if key == "offline_mode" {
+            offline = val == "true";
+        }
+    }
+    (beta, offline)
+}
+
+/// Parses `X.Y.Z` (and optional `-prerelease.N`) into `(major, minor, patch, is_stable, pre_num)`
+/// so `0.3.13 > 0.3.13-beta.2 > 0.3.13-beta.1 > 0.3.12`.
+fn parse_semver_key(v: &str) -> Option<(u32, u32, u32, bool, u32)> {
+    let s = v.trim().strip_prefix('v').unwrap_or(v.trim());
+    let (core, pre) = match s.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (s, None),
+    };
+    let mut parts = core.split('.');
+    let maj = parts.next()?.parse::<u32>().ok()?;
+    let min = parts.next()?.parse::<u32>().ok()?;
+    let pat = parts.next()?.parse::<u32>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let (is_stable, pre_num) = match pre {
+        None => (true, 0),
+        Some(p) => {
+            let num = p
+                .rsplit('.')
+                .next()
+                .and_then(|n| n.parse::<u32>().ok())
+                .unwrap_or(0);
+            (false, num)
+        }
+    };
+    Some((maj, min, pat, is_stable, pre_num))
+}
+
+/// Returns true iff `candidate` is strictly newer than `current` (semver with `-beta.N` support).
+pub fn is_newer_version(current: &str, candidate: &str) -> bool {
+    let (Some(a), Some(b)) = (parse_semver_key(current), parse_semver_key(candidate)) else {
+        return false;
+    };
+    b > a
+}
+
+/// Extracts a top-level JSON string field value (e.g. `"version": "0.3.13"`) without allocating.
+pub fn json_str_field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = json.as_bytes();
+    let kbytes = key.as_bytes();
+    let mut i = 0;
+    while i + kbytes.len() + 3 < bytes.len() {
+        if bytes[i] == b'"'
+            && &bytes[i + 1..i + 1 + kbytes.len()] == kbytes
+            && bytes[i + 1 + kbytes.len()] == b'"'
+        {
+            let mut j = i + 2 + kbytes.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b':' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    let start = j + 1;
+                    let mut end = start;
+                    while end < bytes.len() && bytes[end] != b'"' {
+                        if bytes[end] == b'\\' {
+                            end += 1;
+                        }
+                        end += 1;
+                    }
+                    if end < bytes.len() {
+                        return core::str::from_utf8(&bytes[start..end]).ok();
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Extracts `"sha256"` (64 lowercase hex chars) for a given filename entry inside
+/// `framework-manifest.json`'s `"files": { "<name>": { "sha256": "..." } }`.
+pub fn manifest_file_sha256<'a>(json: &'a str, filename: &str) -> Option<&'a str> {
+    let files_pos = json.find("\"files\"")?;
+    let sub = &json[files_pos..];
+    let mut needle = [0u8; 96];
+    let fb = filename.as_bytes();
+    if fb.len() + 2 > needle.len() {
+        return None;
+    }
+    needle[0] = b'"';
+    needle[1..1 + fb.len()].copy_from_slice(fb);
+    needle[1 + fb.len()] = b'"';
+    let needle_str = core::str::from_utf8(&needle[..fb.len() + 2]).ok()?;
+    let entry_pos = sub.find(needle_str)?;
+    let rest = &sub[entry_pos + needle_str.len()..];
+    let brace_open = rest.find('{')?;
+    let brace_close = rest[brace_open..].find('}')?;
+    let obj = &rest[brace_open..brace_open + brace_close + 1];
+    let sha = json_str_field(obj, "sha256")?;
+    if sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(sha)
+    } else {
+        None
+    }
+}
+
 /// Validates a `viper-mods.com` account session token before attaching it to an HTTP header
 /// (matches `viper-play`'s `account::is_token`: 8..=1024 ASCII graphic bytes, no quotes,
 /// backslashes, whitespace, or control chars — allows Better Auth base64-signed `=`/`+`/`/`).
@@ -759,6 +889,42 @@ mod beta_log_helper_tests {
             parse_update_state_flags("snooze_until = 0\n[[runtimes]]\nbeta = true\nupload_logs = true\n"),
             (false, false)
         );
+    }
+
+    #[test]
+    fn parses_update_channel_and_semver_and_manifest() {
+        assert_eq!(parse_update_channel(""), (false, false));
+        assert_eq!(parse_update_channel("beta = true\n"), (true, false));
+        assert_eq!(parse_update_channel("beta = true\noffline_mode = true\n"), (true, true));
+        assert_eq!(parse_update_channel("[section]\nbeta = true\n"), (false, false));
+
+        assert!(is_newer_version("0.3.12", "0.3.13"));
+        assert!(is_newer_version("0.3.12", "0.3.13-beta.1"));
+        assert!(is_newer_version("0.3.13-beta.1", "0.3.13-beta.2"));
+        assert!(is_newer_version("0.3.13-beta.2", "0.3.13"));
+        assert!(!is_newer_version("0.3.13", "0.3.13-beta.9"));
+        assert!(!is_newer_version("0.3.12", "0.3.12"));
+        assert!(!is_newer_version("0.3.13", "0.3.12"));
+
+        let sample = r#"{
+  "version": "0.3.13-beta.1",
+  "tag": "v0.3.13-beta.1",
+  "files": {
+    "viper_core.dll": { "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "size": 253440 },
+    "viper_trainer.dll": { "sha256": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210", "size": 1461248 }
+  }
+}"#;
+        assert_eq!(json_str_field(sample, "version"), Some("0.3.13-beta.1"));
+        assert_eq!(json_str_field(sample, "tag"), Some("v0.3.13-beta.1"));
+        assert_eq!(
+            manifest_file_sha256(sample, "viper_core.dll"),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(
+            manifest_file_sha256(sample, "viper_trainer.dll"),
+            Some("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210")
+        );
+        assert_eq!(manifest_file_sha256(sample, "missing.dll"), None);
     }
 
     #[test]

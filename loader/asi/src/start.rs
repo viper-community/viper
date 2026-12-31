@@ -12,6 +12,7 @@ extern "system" {
     fn GetEnvironmentVariableW(n: *const u16, b: *mut u16, s: u32) -> u32;
     fn CreateDirectoryW(n: *const u16, sa: H) -> i32;
     fn CopyFileW(from: *const u16, to: *const u16, fail_if_exists: i32) -> i32;
+    fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
     fn GetFileAttributesW(n: *const u16) -> u32;
     fn LoadLibraryExW(n: *const u16, f: H, fl: u32) -> H;
     fn GetProcAddress(m: H, name: *const u8) -> H;
@@ -243,6 +244,20 @@ pub fn start(me: H) {
     let mut own = Path::new();
     own.n = unsafe { GetModuleFileNameW(me, own.b.as_mut_ptr(), own.b.len() as u32) } as usize;
     let Some((home, src)) = resolve_home_and_core(&own) else { return };
+    // Promote a staged auto-update (`viper_core.dll.next` -> `viper_core.dll`) before copying
+    // into `core\run\viper_core-<pid>.dll`. Because every running process loads its own per-PID
+    // copy, `viper_core.dll` itself is never locked.
+    let mut staged = Path::new();
+    staged.copy_from(&src);
+    staged.push(".next");
+    if staged.exists() {
+        // MOVEFILE_REPLACE_EXISTING = 1
+        if unsafe { MoveFileExW(staged.ptr(), src.ptr(), 1) } != 0 {
+            log(&home, "promoted staged viper_core.dll.next -> viper_core.dll", 0);
+        } else {
+            log(&home, "failed to promote viper_core.dll.next", unsafe { GetLastError() });
+        }
+    }
     if !src.exists() {
         log(
             &home,

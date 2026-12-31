@@ -1069,6 +1069,8 @@ fn run() -> u32 {
     };
     st.write(&status_dir);
 
+    // Promote any staged framework/default-mod updates (`*.dll.next`) before scanning mods.
+    framework_update::promote_staged(&s.home, &s.mods);
     // The mods first: the runtime maps the game after it has loaded its mods, and every moment
     // between that and the hooks lets the title run further without them. Even with 0 mods on
     // disk, viper_core still hooks the game so the player can press F10 / Ctrl+R and install mods
@@ -1339,6 +1341,7 @@ fn run() -> u32 {
         st.mods_loaded.clone(),
         st.session_id.clone(),
     );
+    framework_update::start(s.home.clone());
 
     // 6. Watch the sites for a while: a runtime that writes over them gets them written again.
     let t2 = now_ms();
@@ -1392,6 +1395,7 @@ fn run() -> u32 {
 
 mod attach;
 mod beta_logs;
+mod framework_update;
 mod hot;
 mod ipc;
 mod keyremap;
