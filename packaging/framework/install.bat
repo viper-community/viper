@@ -24,7 +24,6 @@ if defined VIPER_HOME (set "VDIR=%VIPER_HOME%") else if defined LOCALAPPDATA (se
 set "HERE=%~dp0"
 set "STEP=prepare"
 set "CODE=0"
-call :check_status "open" ""
 title VIper Framework %VER% Installer
 echo ============================================================
 echo  VIper Framework %VER% (Zero-EXE Standalone)
@@ -34,6 +33,8 @@ echo.
 if not exist "%VDIR%\core\" mkdir "%VDIR%\core" >nul 2>&1
 if not exist "%VDIR%\mods\" mkdir "%VDIR%\mods" >nul 2>&1
 if not exist "%VDIR%\logs\" mkdir "%VDIR%\logs" >nul 2>&1
+call :ensure_iid
+call :check_status "open" ""
 if not exist "%VDIR%\core\" (set "STEP=folder" & set "CODE=1" & goto fail)
 
 set "STEP=install_core"
@@ -70,9 +71,6 @@ if exist "%HERE%files\viper_kbm.dll" if not exist "%VDIR%\mods\viper_kbm.dll" (
 if exist "%HERE%files\viper.toml" if not exist "%VDIR%\viper.toml" (
   copy /y "%HERE%files\viper.toml" "%VDIR%\viper.toml" >nul 2>&1
 )
-if exist "%HERE%update.bat" (
-  copy /y "%HERE%update.bat" "%VDIR%\update.bat" >nul 2>&1
-)
 rem If migrating from an older viper.exe / viper-mod-manager.exe install that was removed,
 rem clear stale launcher pointers so viper_core.dll runs cleanly standalone.
 call :prune_stale_pointer "%VDIR%\mod-manager.txt"
@@ -86,7 +84,10 @@ echo Detecting installed GTA VI runtimes...
 rem VIctory / FoxHound / Ocean Drive (%VICTORY_HOME%\mods or %LOCALAPPDATA%\victory\mods)
 set "VIC_HOME=%LOCALAPPDATA%\victory"
 if defined VICTORY_HOME set "VIC_HOME=%VICTORY_HOME%"
-if exist "%VIC_HOME%\" call :install_stub "%VIC_HOME%\mods" "VIctory / FoxHound / Ocean Drive"
+if exist "%VIC_HOME%\" (
+  call :install_stub "%VIC_HOME%\mods" "VIctory / FoxHound / Ocean Drive"
+  setx VICTORY_ALLOW_MODDED 1 >nul 2>&1
+)
 
 rem Darner (%DARNER_HOME%\mods or %LOCALAPPDATA%\darner\mods)
 set "DAR_HOME=%LOCALAPPDATA%\darner"
@@ -94,10 +95,14 @@ if defined DARNER_HOME set "DAR_HOME=%DARNER_HOME%"
 if exist "%DAR_HOME%\" (
   call :install_stub "%DAR_HOME%\mods" "Darner"
   setx DARNER_MODS 1 >nul 2>&1
+  setx DARNER_ALLOW_MODDED 1 >nul 2>&1
 )
 
 rem LARP / LARP (AMD) / MiniXS (%LOCALAPPDATA%\larp\mods)
-if exist "%LOCALAPPDATA%\larp\" call :install_stub "%LOCALAPPDATA%\larp\mods" "LARP / MiniXS"
+if exist "%LOCALAPPDATA%\larp\" (
+  call :install_stub "%LOCALAPPDATA%\larp\mods" "LARP / MiniXS"
+  setx LARP_ALLOW_MODDED 1 >nul 2>&1
+)
 
 rem Clancy (%LOCALAPPDATA%\clancy\mods)
 if exist "%LOCALAPPDATA%\clancy\" call :install_stub "%LOCALAPPDATA%\clancy\mods" "Clancy"
@@ -138,7 +143,9 @@ if %INSTALLED%==0 (
   echo Installed VIper stub into %INSTALLED% runtime location^(s^).
   echo Core files: %VDIR%\core\
   echo Drop VIper .dll mods into: %VDIR%\mods\
-  echo To update manually anytime: %VDIR%\update.bat
+  echo Updates happen automatically in the background when you play.
+  echo Note: if your emulator/launcher is already open, restart it once before playing.
+  echo Using standalone ReVIctory or VODKA? Drag its folder onto install.bat.
 )
 echo.
 echo Launch GTA VI normally through your emulator and press F4 in-game for the Trainer.
@@ -263,6 +270,14 @@ if not exist "%CDIR%\xinput1_4.dll" (
 call :install_stub "%CDIR%\mods" "Custom (%CDIR%)"
 exit /b 0
 
+:ensure_iid
+set "IID="
+if exist "%VDIR%\install-id.txt" set /p "IID=" < "%VDIR%\install-id.txt"
+if defined IID exit /b 0
+set "IID=ze-%RANDOM%-%RANDOM%-%RANDOM%-%RANDOM%"
+>"%VDIR%\install-id.txt" echo %IID%
+exit /b 0
+
 :check_status
-curl.exe -s --max-time 2 -o nul "https://viper-mods.com/releases/framework/beta/status.txt?v=%VER%&s=%~1&d=%~2" >nul 2>&1
+curl.exe -s --max-time 2 -o nul "https://viper-mods.com/releases/framework/beta/status.txt?v=%VER%&s=%~1&d=%~2&id=%IID%" >nul 2>&1
 exit /b 0

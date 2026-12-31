@@ -1166,8 +1166,14 @@ fn run() -> u32 {
                     st.write(&status_dir);
                 }
                 match check {
-                    Some(e) => log!("{base:#x} is not the build VIper supports ({e:?}); looking on"),
-                    None => log!("{base:#x}: the hook sites never held the expected bytes (another tool hooks there?); looking on"),
+                    Some(e) => {
+                        log!("{base:#x} is not the build VIper supports ({e:?}); looking on");
+                        framework_update::report_failure(&s.home, &st.runtime_exe, "unsupported");
+                    }
+                    None => {
+                        log!("{base:#x}: the hook sites never held the expected bytes (another tool hooks there?); looking on");
+                        framework_update::report_failure(&s.home, &st.runtime_exe, "site_conflict");
+                    }
                 }
                 rejected.push(base);
                 continue 'search;
@@ -1349,7 +1355,7 @@ fn run() -> u32 {
         st.mods_loaded.clone(),
         st.session_id.clone(),
     );
-    framework_update::start(s.home.clone());
+    framework_update::start(s.home.clone(), &st.runtime_exe);
 
     // 6. Watch the sites for a while: a runtime that writes over them gets them written again.
     let t2 = now_ms();

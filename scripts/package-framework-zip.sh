@@ -29,7 +29,7 @@ SHA_TRAINER="$(sha_of viper_trainer.dll)"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
-for f in install.bat update.bat uninstall.bat README.txt; do
+for f in install.bat uninstall.bat README.txt; do
   sed \
     -e "s/@VERSION@/$VERSION/g" \
     -e "s/@TAG@/v$VERSION/g" \
@@ -63,7 +63,7 @@ OUT_ABS="$(cd "$OUT" && pwd -P)"
 ZIP_VER="$OUT_ABS/viper-framework-$VERSION-install.zip"
 ZIP_LATEST="$OUT_ABS/viper-framework.zip"
 rm -f "$ZIP_VER" "$ZIP_LATEST"
-(cd "$STAGE" && TZ=UTC find . -type f -exec touch -t 202601010000 {} + && zip -q -X -9 -r "$ZIP_VER" install.bat update.bat uninstall.bat README.txt files)
+(cd "$STAGE" && TZ=UTC find . -type f -exec touch -t 202601010000 {} + && zip -q -X -9 -r "$ZIP_VER" install.bat uninstall.bat README.txt files)
 cp "$ZIP_VER" "$ZIP_LATEST"
 
 # Write framework-manifest.json for downstream consumers (viper-mod-manager, CI, third-party tools).
