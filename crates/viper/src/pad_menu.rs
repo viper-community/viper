@@ -4,7 +4,7 @@
 //!   is the old one), for `[viper] pad_menu_hold_ms` (600 ms). With one mod menu running it opens;
 //!   with several, one mod shows a "VIper Mods" picker and the chosen mod opens its own menu. The
 //!   same hold closes an open menu. Once every chord button is down the game's controls are blocked
-//!   until they are all let go (so a held View doesn't open the map), except for L3 + R3: a short
+//!   until release or the carry timeout, except for L3 + R3: a short
 //!   L3 + R3 is the game's focus mode, so that chord blocks only once the hold completes. Chord
 //!   buttons held together never steer a menu. `[viper] pad_menu = false` turns the chord off.
 //! - **Which mod:** mods built on different VIper revisions run side by side. Each lists its
@@ -35,8 +35,7 @@
 //! devices (what the game took from the platform, before its controls: LARP's native DualSense
 //! shows up here whatever path it takes). A menu logs one `pad sources:` line when it opens.
 //!
-//! Keys and buttons that work a menu keep the game's controls disabled until they are let go,
-//! so closing a menu with a held Backspace / Esc / B never reaches the game as a punch or pause.
+//! Briefly suppress held closing inputs so Backspace / Esc / B don't punch or pause the game.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -53,7 +52,7 @@ use crate::{Game, Result};
 /// which is the game's (focus mode).
 pub(crate) const L3_R3: u16 = pad::BTN_LEFT_THUMB | pad::BTN_RIGHT_THUMB;
 
-/// The chord in use (the host's, see [`chord_of`]), for [`menu_input_held`].
+/// The chord in use (the host's, see [`chord_of`]).
 static ACTIVE_CHORD: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(pad::DEFAULT_MENU_CHORD);
 
 /// Sets the chord in use.
@@ -162,15 +161,10 @@ pub(crate) fn with_bus(mut xinput: PadState, bus: u16, sees_pad: bool) -> PadSta
     xinput
 }
 
-/// The player's pad for the menus: every source combined ([`Sources::pad`]).
-pub(crate) fn menu_pad(table: &KeyTable, now: u64) -> PadState {
-    Sources::read(table, now).pad()
-}
-
 /// Virtual keys a menu reads as navigation (arrows, Enter, Esc, Backspace, Page Up/Down, the
 /// numpad's 0/2/4/5/6/8). Runtimes and input mods turn some of them into game actions too
 /// (LARP: Backspace = B, a punch on foot), so the menu holds the game's controls back until they
-/// are let go.
+/// are let go or the carry times out.
 pub(crate) const MENU_VKS: [u8; 15] = [0x25, 0x26, 0x27, 0x28, 0x0D, 0x1B, 0x08, 0x21, 0x22, 0x60, 0x62, 0x64, 0x65, 0x66, 0x68];
 
 /// Pad buttons a menu reads (D-pad, A, B, LB, RB); the chord's buttons count too.
@@ -183,10 +177,152 @@ pub(crate) const MENU_BUTTONS: u16 = pad::BTN_DPAD_UP
     | pad::BTN_LB
     | pad::BTN_RB;
 
-/// Whether a key or button that worked the menu is still held: a menu key, one of `bound` (the
-/// menu's own hotkeys), a menu button or a chord button on the pad.
-pub(crate) fn menu_input_held(table: &KeyTable, bound: &[u8], pad: &PadState) -> bool {
-    MENU_VKS.iter().chain(bound).any(|&vk| table.vk_down(vk)) || pad.buttons & (MENU_BUTTONS | active_chord()) != 0
+/// Stop refreshing control suppression this long after close even if an input source is stale.
+pub(crate) const CLOSE_CARRY_MAX_MS: u64 = 400;
+
+/// The longest the game's controls stay blocked after a chord fires or stops being complete.
+const CHORD_CARRY_MAX_MS: u64 = 1000;
+
+pub(crate) fn chord_deadline(last_pending: u64, now: u64, grace: u64) -> u64 {
+    now.saturating_add(grace).min(last_pending.saturating_add(CHORD_CARRY_MAX_MS))
+}
+
+/// After a menu closes: the menu keys and buttons that were held at that moment (edge-latched,
+/// never what is pressed afterwards), each dropped for good once let go. While any is left, and
+/// only up to [`CLOSE_CARRY_MAX_MS`] after the close, the game's controls stay blocked. So arrow
+/// keys, the D-pad or the shoulders pressed after the menu closed (driving) are the game's at
+/// once, and a key some source reports held forever ends the block at the cap, with one log line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CloseCarry {
+    /// Virtual keys still latched, one bit per key.
+    vks: [u64; 4],
+    /// Pad buttons still latched.
+    buttons: u16,
+    /// When the menu closed.
+    since: u64,
+}
+
+/// What [`CloseCarry::step`] decided for this tick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CarryStep {
+    /// Nothing latched: the game has its controls.
+    Idle,
+    /// A latched key or button is still held: keep the game's controls blocked.
+    Block,
+    /// The cap ran out with these still reported held (virtual keys, pad buttons), after `after_ms`
+    /// since the close. The latch is now empty until the next close.
+    Capped { vks: Vec<u8>, buttons: u16, after_ms: u64 },
+}
+
+impl CloseCarry {
+    /// Latches, at the close (`closed_at`), what of the menu's inputs is held now: a menu key, one
+    /// of `bound` (the menu's own hotkeys), a menu button or a button of `chord` in `pad_buttons`.
+    pub(crate) fn arm(&mut self, closed_at: u64, table: &KeyTable, bound: &[u8], pad_buttons: u16, chord: u16) {
+        *self = CloseCarry { since: closed_at, buttons: pad_buttons & (MENU_BUTTONS | chord), ..Default::default() };
+        for &vk in MENU_VKS.iter().chain(bound) {
+            if table.vk_down(vk) {
+                self.vks[(vk >> 6) as usize] |= 1 << (vk & 63);
+            }
+        }
+    }
+
+    /// Drops the latch (a menu opened: it blocks the game itself).
+    pub(crate) fn clear(&mut self) {
+        *self = CloseCarry::default();
+    }
+
+    /// Whether anything is latched.
+    pub(crate) fn is_active(&self) -> bool {
+        self.buttons != 0 || self.vks.iter().any(|&w| w != 0)
+    }
+
+    /// Whether [`Self::step`] needs the pad read (a button is latched).
+    pub(crate) fn needs_pad(&self) -> bool {
+        self.buttons != 0
+    }
+
+    fn latched_vks(&self) -> Vec<u8> {
+        (0u16..256).filter(|&vk| self.vks[(vk >> 6) as usize] & (1 << (vk & 63)) != 0).map(|vk| vk as u8).collect()
+    }
+
+    /// One tick: lets go of every latched key and button that is up now (for good), and says
+    /// whether the game's controls stay blocked. Past [`CLOSE_CARRY_MAX_MS`] since the close it
+    /// empties the latch and reports what was still held, once.
+    pub(crate) fn step(&mut self, now: u64, table: &KeyTable, pad_buttons: u16) -> CarryStep {
+        if !self.is_active() {
+            return CarryStep::Idle;
+        }
+        // Visit only set bits and allocate diagnostic data only on timeout.
+        for (i, word) in self.vks.iter_mut().enumerate() {
+            let mut pending = *word;
+            while pending != 0 {
+                let bit = pending.trailing_zeros();
+                if !table.vk_down((i * 64 + bit as usize) as u8) {
+                    *word &= !(1 << bit);
+                }
+                pending &= pending - 1;
+            }
+        }
+        self.buttons &= pad_buttons;
+        if !self.is_active() {
+            return CarryStep::Idle;
+        }
+        let after_ms = now.saturating_sub(self.since);
+        if after_ms >= CLOSE_CARRY_MAX_MS {
+            let capped = CarryStep::Capped { vks: self.latched_vks(), buttons: self.buttons, after_ms };
+            self.clear();
+            return capped;
+        }
+        CarryStep::Block
+    }
+}
+
+/// A virtual key's name for the logs (`VK_LEFT`, `F6`, `vk 0x5a`).
+pub(crate) fn vk_name(vk: u8) -> String {
+    let name = match vk {
+        0x08 => "VK_BACK",
+        0x0D => "VK_RETURN",
+        0x1B => "VK_ESCAPE",
+        0x21 => "VK_PRIOR",
+        0x22 => "VK_NEXT",
+        0x25 => "VK_LEFT",
+        0x26 => "VK_UP",
+        0x27 => "VK_RIGHT",
+        0x28 => "VK_DOWN",
+        0x60..=0x69 => return alloc::format!("VK_NUMPAD{}", vk - 0x60),
+        0x70..=0x87 => return alloc::format!("F{}", vk - 0x6F),
+        b'0'..=b'9' | b'A'..=b'Z' => return alloc::format!("{}", vk as char),
+        _ => return alloc::format!("vk {vk:#04x}"),
+    };
+    name.into()
+}
+
+/// What a capped carry block was still seeing held, naming the source of each, e.g.
+/// `keyboard(game_table) VK_LEFT, pad B [game pad]`. `sources` is the pad reading of that tick
+/// (`None`: no button was latched, so the pad wasn't read).
+pub(crate) fn describe_held(vks: &[u8], buttons: u16, key_source: &str, sources: Option<&Sources>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !vks.is_empty() {
+        let names: Vec<String> = vks.iter().map(|&vk| vk_name(vk)).collect();
+        parts.push(alloc::format!("keyboard({key_source}) {}", names.join(" ")));
+    }
+    if buttons != 0 {
+        let mut from: Vec<&str> = Vec::new();
+        if let Some(s) = sources {
+            if s.xinput_bus.buttons & buttons != 0 {
+                from.push("xinput/bus");
+            }
+            if s.gameinput.is_some_and(|g| g.buttons & buttons != 0) {
+                from.push("gameinput");
+            }
+            if s.device.is_some_and(|d| d.buttons & buttons != 0) {
+                from.push("game pad");
+            }
+        }
+        let from = if from.is_empty() { String::from("?") } else { from.join(", ") };
+        parts.push(alloc::format!("pad {} [{from}]", pad::format_chord(buttons)));
+    }
+    parts.join(", ")
 }
 
 /// Keeps the chord's buttons out of a menu: once every button of the chord is down, each of them
@@ -244,6 +380,13 @@ pub(crate) struct Chord {
 }
 
 impl Chord {
+    /// Refresh suppression while waiting for the configured hold. Once fired, even a
+    /// completely stuck chord must time out before the player releases it.
+    pub(crate) fn pending(&self, full: bool) -> bool {
+        full && !self.fired
+    }
+
+
     /// `true` once per hold, when the chord has been held for `hold_ms` (0: at once). A reading
     /// without it shorter than [`DEBOUNCE_MS`] (a source dropping a frame) doesn't end the hold.
     pub(crate) fn update(&mut self, held: bool, now: u64, hold_ms: u64) -> bool {
@@ -837,19 +980,105 @@ mod tests {
         assert_eq!(s.describe("reading"), "pad sources: xinput/bus 0x0000, gameinput 0x0000, game pad none, keyboard busy");
     }
 
+    fn armed(vks: &[u8], bound: &[u8], buttons: u16) -> CloseCarry {
+        let mut c = CloseCarry::default();
+        c.arm(1000, &table(vks), bound, buttons, pad::DEFAULT_MENU_CHORD);
+        c
+    }
+
     #[test]
-    fn menu_keys_hold_the_game_back_until_let_go() {
-        let idle = PadState::default();
-        assert!(!menu_input_held(&table(&[]), &[], &idle));
+    fn menu_keys_held_at_the_close_hold_the_game_back_until_let_go() {
+        assert!(!armed(&[], &[], 0).is_active(), "nothing held at the close: nothing to carry");
         for vk in [0x08u8, 0x1B, 0x0D, 0x25, 0x26, 0x27, 0x28] {
-            assert!(menu_input_held(&table(&[vk]), &[], &idle), "vk {vk:#x}");
+            let mut c = armed(&[vk], &[], 0);
+            assert_eq!(c.step(1100, &table(&[vk]), 0), CarryStep::Block, "vk {vk:#x}");
+            assert_eq!(c.step(1150, &table(&[]), 0), CarryStep::Idle, "let go");
         }
-        assert!(!menu_input_held(&table(&[b'W']), &[], &idle), "movement keys are not the menu's");
-        assert!(menu_input_held(&table(&[0x75]), &[0x75], &idle), "the menu's own hotkey (F6)");
-        let b = PadState { buttons: pad::BTN_B, connected: true, ..Default::default() };
-        assert!(menu_input_held(&table(&[]), &[], &b));
-        let x = PadState { buttons: pad::BTN_X, connected: true, ..Default::default() };
-        assert!(!menu_input_held(&table(&[]), &[], &x));
+        assert!(!armed(&[b'W'], &[], 0).is_active(), "movement keys are not the menu's");
+        assert!(armed(&[0x75], &[0x75], 0).is_active(), "the menu's own hotkey (F6)");
+        assert!(armed(&[], &[], pad::BTN_B).is_active());
+        assert!(!armed(&[], &[], pad::BTN_X).is_active(), "X isn't a menu button");
+        assert!(armed(&[], &[], pad::BTN_BACK).is_active(), "a chord button");
+    }
+
+    #[test]
+    fn a_key_let_go_never_rearms_the_block() {
+        // Esc closed the menu; Left held too (the player drives with the arrows).
+        let mut c = armed(&[0x1B, 0x25], &[], 0);
+        assert_eq!(c.step(1050, &table(&[0x1B, 0x25]), 0), CarryStep::Block);
+        // Both let go, then Left pressed again to steer: the game's at once.
+        assert_eq!(c.step(1100, &table(&[]), 0), CarryStep::Idle);
+        assert_eq!(c.step(1110, &table(&[0x25]), 0), CarryStep::Idle);
+        assert!(!c.is_active());
+        // Only Esc let go: Left is still latched; once it goes, Esc coming back doesn't re-arm.
+        let mut c = armed(&[0x1B, 0x25], &[], 0);
+        assert_eq!(c.step(1050, &table(&[0x25]), 0), CarryStep::Block);
+        assert_eq!(c.step(1100, &table(&[0x1B]), 0), CarryStep::Idle);
+    }
+
+    #[test]
+    fn keys_pressed_after_the_close_are_the_games() {
+        // Nothing held as the menu closed; the arrows and RB pressed right after (driving).
+        let mut c = armed(&[], &[], 0);
+        assert_eq!(c.step(1010, &table(&[0x26, 0x25]), pad::BTN_RB | pad::BTN_A), CarryStep::Idle);
+        // B held at the close, RB pressed afterwards: RB never extends the block.
+        let mut c = armed(&[], &[], pad::BTN_B);
+        assert_eq!(c.step(1100, &table(&[]), pad::BTN_B | pad::BTN_RB), CarryStep::Block);
+        assert_eq!(c.step(1150, &table(&[]), pad::BTN_RB), CarryStep::Idle);
+    }
+
+    #[test]
+    fn a_stuck_source_is_capped_and_reported_once() {
+        // The game's keyboard table keeps reporting Left after a focus change: blocked only until
+        // the cap, then reported once, and never again however long it stays "held".
+        let mut c = armed(&[0x25], &[], pad::BTN_DPAD_LEFT);
+        assert_eq!(c.step(1000 + CLOSE_CARRY_MAX_MS - 1, &table(&[0x25]), pad::BTN_DPAD_LEFT), CarryStep::Block);
+        assert_eq!(
+            c.step(1000 + CLOSE_CARRY_MAX_MS, &table(&[0x25]), pad::BTN_DPAD_LEFT),
+            CarryStep::Capped { vks: vec![0x25], buttons: pad::BTN_DPAD_LEFT, after_ms: CLOSE_CARRY_MAX_MS }
+        );
+        for t in [1500, 5000, 60_000] {
+            assert_eq!(c.step(t, &table(&[0x25]), pad::BTN_DPAD_LEFT), CarryStep::Idle);
+        }
+        // A late first tick past the cap still ends it at once.
+        let mut c = armed(&[0x1B], &[], 0);
+        assert!(matches!(c.step(9000, &table(&[0x1B]), 0), CarryStep::Capped { .. }));
+        // A menu opening drops the latch.
+        let mut c = armed(&[0x1B], &[], 0);
+        c.clear();
+        assert_eq!(c.step(1010, &table(&[0x1B]), 0), CarryStep::Idle);
+    }
+
+    #[test]
+    fn capped_block_names_key_and_pad_sources() {
+        let dev = PadState { buttons: pad::BTN_B, connected: true, ..Default::default() };
+        let s = Sources { device: Some(dev), ..Default::default() };
+        assert_eq!(
+            describe_held(&[0x25, 0x75], pad::BTN_B, "game_table", Some(&s)),
+            alloc::format!("keyboard(game_table) VK_LEFT F6, pad {} [game pad]", pad::format_chord(pad::BTN_B))
+        );
+        assert_eq!(describe_held(&[0x0D], 0, "async", None), "keyboard(async) VK_RETURN");
+        assert_eq!(vk_name(0x64), "VK_NUMPAD4");
+        assert_eq!(vk_name(b'M'), "M");
+        assert_eq!(vk_name(0xBA), "vk 0xba");
+    }
+
+    #[test]
+    fn a_stuck_chord_button_is_capped() {
+        let mut chord = Chord::default();
+        assert!(chord.pending(true));
+        assert!(!chord.update(true, 1000, 2000));
+        assert!(chord.pending(true));
+        assert!(chord.update(true, 3000, 2000));
+        assert_eq!(chord_deadline(3000, 3100, 350), 3450);
+        assert_eq!(chord_deadline(3000, 3999, 350), 4000);
+        assert_eq!(chord_deadline(3000, 60_000, 350), 4000);
+        assert!(!chord.pending(true), "a full chord can't renew the deadline after firing");
+        assert!(!chord.update(true, 60_000, 2000));
+        assert!(!chord.pending(true));
+        assert!(!chord.update(false, 61_000, 2000));
+        assert!(chord.pending(true));
+        assert!(!chord.pending(false));
     }
 
     fn ex(module: &str, kind: u8, name: &str, help: &str) -> bus::ExportInfo {

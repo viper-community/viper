@@ -154,6 +154,7 @@ struct Runtime {
     /// After every chord button went down (or the hold fired, for L3 + R3): block the game's
     /// controls until this time, pushed on while any chord button is still held (0: not blocking).
     chord_block_until: u64,
+    chord_full_at: u64,
     /// The "VIper Mods" picker's place in [`Runtime::menus`], once made.
     picker: Option<usize>,
     /// Whether this mod hosts the chord and the picker ([`crate::pad_menu::host_of`]), and when
@@ -166,9 +167,9 @@ struct Runtime {
     pad_relay: bool,
     /// Whether the host is relaying the pad to the bus (a menu is up).
     relaying: bool,
-    /// Whether the host is blocking the game's controls for another mod's menu (until its keys and
-    /// buttons are let go).
-    carry_block: bool,
+    close_carry: crate::pad_menu::CloseCarry,
+    /// Last deadline sampled for another mod. Never feed the host's carry back into the bus.
+    sampled_until: u64,
     /// NPC speech: every mod's lines, drawn when this mod is the speech host.
     speech: crate::speech::Host,
     speech_cfg: viper_rt::config::SpeechSettings,
@@ -636,13 +637,15 @@ fn init(register: fn(&mut Mod), name: &str, version: &str, home: Option<u32>) ->
         chord: Default::default(),
         pad_chord: (pad_chord, pad_hold),
         chord_block_until: 0,
+        chord_full_at: 0,
         picker: None,
         pad_host: false,
         pad_host_at: 0,
         pad_any_host: false,
         pad_relay: false,
         relaying: false,
-        carry_block: false,
+        close_carry: Default::default(),
+        sampled_until: 0,
         speech: crate::speech::Host::default(),
         speech_cfg,
         language: crate::language::Apply::new(settings_language),
@@ -755,7 +758,7 @@ impl Runtime {
             }
         }
         let mut menu_block_until = 0u64;
-        let mut held_pad: Option<viper_rt::pad::PadState> = None;
+        use crate::pad_menu::{self, CarryStep, Sources};
         let open = self.menus.iter().position(|mr| mr.menu.is_open());
         for (k, mr) in self.menus.iter_mut().enumerate() {
             if open == Some(k) {
@@ -807,44 +810,41 @@ impl Runtime {
             } else {
                 // Never retain or process queued menu inputs while the menu is closed.
                 mr.queued.clear();
-                if open.is_none() && now < mr.block_until {
-                    // A key or button that worked the menu is still held (Backspace / Esc / B
-                    // that closed it): the game would take it as a fresh press (a punch, the
-                    // pause menu) the moment its controls come back, so hold them until it's let go.
-                    let bound: Vec<u8> =
-                        self.hotkeys.bindings_or_none(mr.index).iter().filter_map(|c| c.vks().first().copied()).collect();
-                    let pad_state = held_pad.get_or_insert_with(|| crate::pad_menu::menu_pad(&table, now));
-                    if crate::pad_menu::menu_input_held(&table, &bound, pad_state) {
-                        mr.block_until = now.saturating_add(MENU_CLOSE_BLOCK_GRACE_MS);
-                    }
-                    menu_block_until = menu_block_until.max(mr.block_until);
-                }
+                menu_block_until = menu_block_until.max(mr.block_until);
             }
         }
-        // Block game keyboard & controller controls on EVERY hook tick (~30 Hz across worker
-        // threads), not just the home thread, and keep blocking briefly after closing so pressing
-        // Esc or B to close the menu never leaks through to the game.
-        if menu_block_until > now && !self.state.borrow().menu_allow_game_input {
+        // Run on every hook tick, including workers. The host also covers older mods whose
+        // menus disable only some controls. Their last refresh is our best estimate of close.
+        let enabled = !self.state.borrow().menu_allow_game_input;
+        if enabled && menu_block_until > now {
             bus::set_menu_blocking_until(menu_block_until);
-            block_menu_game_controls();
-        } else if self.pad_host && !self.state.borrow().menu_allow_game_input {
-            // Another mod's menu is up (or just closed). Mods from older VIper revisions disable a
-            // list of control names, many of which this game doesn't have (the phone, most melee),
-            // and let the game's controls back 350 ms after their menu closes even while the B /
-            // Esc that closed it is still held (a punch). The host blocks every control action for
-            // them, and keeps blocking until the menu's keys and buttons are let go.
-            let blocking = bus::any_menu_blocking(now);
-            let held = self.carry_block
-                && crate::pad_menu::menu_input_held(&table, &[], held_pad.get_or_insert_with(|| crate::pad_menu::menu_pad(&table, now)));
-            if blocking || held {
-                if !blocking {
-                    bus::set_menu_blocking_until(now.saturating_add(MENU_CLOSE_BLOCK_GRACE_MS));
-                }
-                self.carry_block = true;
-                block_menu_game_controls();
-            } else {
-                self.carry_block = false;
+        }
+        let shared = if enabled && self.pad_host { bus::menu_blocking_until() } else { 0 };
+        let mut sources = None;
+        if open.is_some() || !enabled {
+            self.close_carry.clear();
+        } else if shared > menu_block_until && shared > now && shared != self.sampled_until {
+            let buttons = sources.insert(Sources::read(&table, now)).pad().buttons;
+            self.close_carry.arm(shared.saturating_sub(MENU_CLOSE_BLOCK_GRACE_MS), &table, &[], buttons, pad_menu::active_chord());
+        }
+        self.sampled_until = shared;
+        let buttons = if self.close_carry.needs_pad() {
+            sources.get_or_insert_with(|| Sources::read(&table, now)).pad().buttons
+        } else {
+            0
+        };
+        let carry = match self.close_carry.step(now, &table, buttons) {
+            CarryStep::Idle => false,
+            CarryStep::Block => true,
+            CarryStep::Capped { vks, buttons, after_ms } => {
+                let source = keys::last_key_source().map_or("unknown", keys::KeySource::name);
+                let held = pad_menu::describe_held(&vks, buttons, source, sources.as_ref());
+                crate::log!("menu: close carry capped after {after_ms} ms, still held: {held}");
+                false
             }
+        };
+        if enabled && (menu_block_until > now || shared > now || carry) {
+            block_menu_game_controls();
         }
         // Chord mask: the keys of a chord that fired stay marked on the bus until each is released,
         // so input mods (Keyboard & Mouse) ignore them meanwhile.
@@ -913,7 +913,23 @@ impl Runtime {
         }
         self.pad_menu_tick(&table, now);
         self.start_prompt(now);
+        // Toggle hotkeys and the pad chord can close a menu before drive_menu. Queued
+        // navigation, prompts and render failures can close it during drive_menu.
+        let before_drive = self.menus.iter().position(|mr| mr.menu.is_open());
         self.drive_menu(now);
+        if self.menus.iter().any(|mr| mr.menu.is_open()) {
+            self.close_carry.clear();
+        } else if let Some(k) = before_drive.or(open) {
+            let mr = &mut self.menus[k];
+            mr.block_until = now.saturating_add(MENU_CLOSE_BLOCK_GRACE_MS);
+            if !self.state.borrow().menu_allow_game_input {
+                let bound: Vec<u8> =
+                    self.hotkeys.bindings_or_none(mr.index).iter().map(|c| c.key.vk()).collect();
+                self.close_carry.arm(now, &table, &bound, Sources::read(&table, now).pad().buttons, pad_menu::active_chord());
+                bus::set_menu_blocking_until(mr.block_until);
+                block_menu_game_controls();
+            }
+        }
         crate::button_prompt::upkeep(&self.state, now);
         let spec = crate::textures::image_spec(&self.state.borrow());
         self.images.render(spec);
@@ -1137,7 +1153,12 @@ impl Runtime {
         // Every chord button down (not L3 + R3, whose tap is the game's focus mode): block the game's
         // controls from now on, so the chord's buttons do nothing in the game while held (a held
         // View would open the map). It isn't a combination the game uses.
-        if held == chord
+        let full = chord != 0 && held == chord;
+        let pending = self.chord.pending(full);
+        if pending {
+            self.chord_full_at = now;
+        }
+        if pending
             && self.pad_any_host
             && crate::pad_menu::blocks_while_pending(chord)
             && !self.state.borrow().menu_allow_game_input
@@ -1148,11 +1169,11 @@ impl Runtime {
             self.chord_block_until = now.saturating_add(MENU_CLOSE_BLOCK_GRACE_MS);
         }
         // Once blocking (the chord went down, or its hold opened or closed a menu), the game's
-        // controls stay blocked until every chord button is let go (focus mode / look behind / the
+        // controls stay blocked until release or timeout (focus mode / look behind / the
         // camera would toggle on their release otherwise).
         if self.chord_block_until != 0 {
             if held != 0 {
-                self.chord_block_until = now.saturating_add(MENU_CLOSE_BLOCK_GRACE_MS);
+                self.chord_block_until = crate::pad_menu::chord_deadline(self.chord_full_at, now, MENU_CLOSE_BLOCK_GRACE_MS);
             }
             if now < self.chord_block_until {
                 if !self.state.borrow().menu_allow_game_input {
@@ -1163,7 +1184,7 @@ impl Runtime {
             }
         }
         // A hold, not a press: a short press does nothing here.
-        if !self.chord.update(held == chord, now, hold_ms) {
+        if !self.chord.update(full, now, hold_ms) {
             return;
         }
         let named = viper_rt::pad::format_chord(chord);

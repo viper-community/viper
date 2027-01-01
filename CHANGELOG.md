@@ -6,6 +6,11 @@ Each release starts with a `> ` summary of at most 3 sentences: it is what the l
 update card shows (the publish script refuses a release without one). The bullets below
 it are the full details, shown under "Full changelog".
 
+## v0.3.15-beta.1 - Unreleased
+> Limits how long a stuck menu input can block gameplay after a menu closes.
+
+- **Menu controls**: only inputs held at close can extend the brief pause, and the extension now expires. A stuck key or controller button was one possible cause of losing movement while menus still worked.
+
 ## v0.3.14 - 2026-12-31
 > Adds full LarpMoreBetter (LMB) support in `viper_core.dll` (TLS rewrite and bounded runtime-detour tolerance), zero-exe standalone framework installer with in-DLL background auto-updates, and `Vehicle::is_radio_on()` / `Vehicle::set_radio_on(bool)` in the Rust SDK.
 

@@ -305,10 +305,14 @@ pub fn set_menu_blocking_until(until_ms: u64) {
 /// Returns `true` if any VIper mod currently has an open menu (or is in its close grace window)
 /// blocking game input at `now_ms` (lock-free).
 pub fn any_menu_blocking(now_ms: u64) -> bool {
-    let Some(b) = cached_block() else { return false };
+    now_ms < menu_blocking_until()
+}
+
+/// Latest shared menu deadline, including close grace. Zero if no menu has published one.
+pub fn menu_blocking_until() -> u64 {
+    let Some(b) = cached_block() else { return 0 };
     // SAFETY: `Header::menu_block_until_ms` is an aligned `u64` in the committed bus block.
-    let until = unsafe { AtomicU64::from_ptr(addr_of_mut!((*b).header.menu_block_until_ms)).load(Ordering::Acquire) };
-    until != 0 && now_ms < until
+    unsafe { AtomicU64::from_ptr(addr_of_mut!((*b).header.menu_block_until_ms)).load(Ordering::Acquire) }
 }
 
 /// Publishes raw real-controller button bits (`XINPUT_GAMEPAD_*` layout) to the shared bus so
