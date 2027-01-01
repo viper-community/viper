@@ -120,6 +120,40 @@ plain `#[repr(C)]` data under a slim reader/writer lock in the block:
   from level 3, the chord and hold the mod read from `[viper]` (`pad_chord`, e.g.
   `View + DPadDown;600`): the mods elect one host and all use its chord;
 * a ring of 256 events: sequence number, sender, name, up to 448 bytes of arguments.
+* after those, append-only tables older mods never touch (so the layout version stays 1): the
+  active-module receipts (below), context button prompts, held hotkey-chord keys, and a few
+  lock-free words (menu input block, overlay owner, cheats policy, in-vehicle).
+
+#### Active-module receipts
+
+Each loader publishes a receipt (`bus::ModuleRow`, 384 bytes, 64 rows at `bus::MODULE_TABLE_OFFSET`,
+magic `VIPRMOD1`) for every mod image it maps: `viper_core.dll` for the mods folder, the hot-reload
+host for the `hotreload` folder. `viper_core` reads the source file (with its identity from
+`GetFileInformationByHandle`), writes the per-process cache copy, then opens the copy with
+`FILE_SHARE_READ` only (no writers, deleters or renamers) and holds it across `LoadLibraryExW`, so
+the bytes it hashes with SHA-256 are the bytes the system loader mapped. The row records both
+SHA-256s, both file identities and names, the mapping's base, `SizeOfImage` and `TimeDateStamp`
+(checked against the hashed file's headers), the loader slot and generation, and a `binding` hash
+over all of them (`bus::receipt_binding`). Replacing or unloading an image marks its row retired
+(the old mapping stays in memory; nothing calls it). Bus slot and bus generation are never stored:
+readers bind a row to the mod slot whose call entry lies inside the image, under the bus lock. If
+no mod has created the bus yet, `viper_core` creates it (same header) before publishing.
+
+In a mod: `Game::active_module()`, `Game::active_modules()`, `Game::is_active_generation()`.
+Outside the game: the overlay pipe `\\.\pipe\VIperCore-<pid>` answers `{"type":"list_mods"}` with
+`{"type":"mods_list","pid":…,"receipts_version":1,"mods":[…],"other_active":[…],"retired":[…]}`.
+Each `mods` entry (a mod `viper_core` runs) keeps its older fields (`file`, `generation`,
+`has_unload`, …) and adds: `receipt_id`, `published`, `retired`, `active`, `loader`
+(`"core"`/`"hotreload"`), `loader_slot`, `loader_generation`, `image_base` (hex string),
+`image_size`, `pe_timestamp`, `file_size`, `sha256`, `source_sha256`, `source_matches`,
+`locked_read`, `headers_match`, `binding`, `binding_ok`, `loaded_at_ms`, `retired_at_ms`,
+`source_file`, `loaded_file`, `source_path`, `loaded_path`, `source_id` / `loaded_id`
+(`{volume_serial, file_index (hex), size, last_write (FILETIME)}` or `null`), and the live bus
+binding `bus_slot`, `bus_generation`, `running`, `bus_name`, `bus_version` (`null`/`false` when
+unbound). `other_active` lists active images `viper_core` doesn't run (the hot-reload host's) and
+`retired` the retired ones, with the same fields minus the paths. An external verifier can hash the
+`loaded_path` file itself and compare it with `sha256`, and check `image_base` against the
+process's module list.
 
 Arguments and results are `bus::Args` in a small tagged encoding (integers, numbers, booleans,
 text, positions), so mods built by different compilers agree. A call goes straight to the other

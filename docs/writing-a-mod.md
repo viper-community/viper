@@ -925,6 +925,42 @@ positions (`Args`; an event's must fit in 448 bytes). A call into a mod that is 
 thread at that moment, or back into an export that is running, returns `Error::Busy`.
 `g.exports()` and `g.mods()` list what is on offer. See `mods/examples/deathcounter`.
 
+## Verifying the running build
+
+Every image VIper maps gets a read-only **active-module receipt** on the bus: which file was
+mapped, the SHA-256 of its exact bytes, where, and whether it is still the live copy.
+
+```rust
+let me = g.active_module().ok_or(Error::NotFound)?;
+viper::log!(
+    "{} gen {} (bus slot {:?}) at {:#x}+{:#x}, PE ts {:#x}, {}",
+    me.file, me.generation, me.bus_slot, me.image_base, me.image_size, me.pe_timestamp, me.content_hash()
+);
+if !g.is_active_generation() {
+    return Ok(()); // a retired copy (hot-replaced): don't do work
+}
+for m in g.active_modules() { /* every receipt in the process, retired ones included */ }
+```
+
+`ActiveModuleInfo` carries: `name`/`version` (the bus slot's package), `file` (the source file in
+the mods folder) and `loaded_file` (the per-process copy the system loader mapped), `loader`
+(`Core` for the mods folder, `HotReload` for the `hotreload` folder), `loader_slot` /
+`loader_generation`, `bus_slot` / `generation` (the bus slot whose call entry lies inside this
+image, bound when read, so it can't go stale), `running`, `retired`, `image_base`, `image_size`,
+`pe_timestamp`, `file_size`, `sha256` (the exact bytes of the mapped file) and `source_sha256`
+(the source file when it was copied) with `source_matches`, `locked_read` (the hashed file could
+not be written, deleted or renamed from before the mapping until after), `headers_match` (the
+mapping's `SizeOfImage` / `TimeDateStamp` equal the hashed file's), `source_id` / `loaded_id`
+(volume serial, file index, size, last write), `receipt_id`, and `binding` / `binding_ok` (a
+SHA-256 over all of the identity fields). `is_active_generation()` is true when this code's own
+receipt is not retired and the bus slot this mod registered is still bound to this image.
+
+Receipts are in-process data: any code in the game can write the bus, so they tell you what
+VIper's loaders mapped, not that nothing patched memory afterwards. External tools get the same
+receipts, with full paths, from the overlay pipe (`{"type":"list_mods"}` on
+`\\.\pipe\VIperCore-<pid>`; see `docs/architecture.md`). A loader from before receipts
+publishes none: `active_module()` is `None`.
+
 ## Inventory items
 
 Any item the game defines (consumables such as coffee or body armour, ammo, collectables) by its

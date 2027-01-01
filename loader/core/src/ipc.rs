@@ -13,6 +13,7 @@ use viper_loader as vl;
 use viper_rt::bus;
 
 use super::hot::{self, ApplyReport, LiveMod};
+use super::receipts;
 use super::*;
 
 #[link(name = "kernel32", kind = "raw-dylib")]
@@ -241,6 +242,12 @@ fn json_bool_val(json: &str, key: &str) -> Option<bool> {
 }
 
 fn encode_mods_array(mods: &[LiveMod]) -> String {
+    encode_mods(mods, None)
+}
+
+/// The live mods as a JSON array; with `views` (the bus module table, for `list_mods`) each entry
+/// also carries its active-module receipt and live bus binding.
+fn encode_mods(mods: &[LiveMod], views: Option<&[bus::ModuleView]>) -> String {
     let mut o = String::from("[");
     for (i, m) in mods.iter().enumerate() {
         if i > 0 {
@@ -249,7 +256,7 @@ fn encode_mods_array(mods: &[LiveMod]) -> String {
         o.push_str("{\"file\":");
         json_str(&mut o, &m.file);
         o.push_str(&format!(
-            ",\"generation\":{},\"has_unload\":{},\"has_reload_config\":{},\"has_early_init\":{},\"legacy_paths\":{},\"needs_restart\":{}}}",
+            ",\"generation\":{},\"has_unload\":{},\"has_reload_config\":{},\"has_early_init\":{},\"legacy_paths\":{},\"needs_restart\":{}",
             m.generation,
             m.unload.is_some(),
             m.reload_config.is_some(),
@@ -257,6 +264,28 @@ fn encode_mods_array(mods: &[LiveMod]) -> String {
             m.legacy_paths,
             m.needs_restart
         ));
+        if let Some(views) = views {
+            let view = views.iter().find(|v| v.row.state == bus::MODULE_ACTIVE && v.row.image_base == m.base as u64);
+            let row = view.map_or(&m.receipt.row, |v| &v.row);
+            o.push(',');
+            receipts::json_fields(&mut o, row, view, Some((&m.receipt.source_path, &m.receipt.loaded_path)), view.is_some());
+        }
+        o.push('}');
+    }
+    o.push(']');
+    o
+}
+
+/// Receipts matching `keep` (oldest first) as a JSON array.
+fn encode_views(views: &[bus::ModuleView], keep: impl Fn(&bus::ModuleView) -> bool) -> String {
+    let mut o = String::from("[");
+    for (i, v) in views.iter().filter(|v| keep(v)).enumerate() {
+        if i > 0 {
+            o.push(',');
+        }
+        o.push('{');
+        receipts::json_fields(&mut o, &v.row, Some(v), None, true);
+        o.push('}');
     }
     o.push(']');
     o
@@ -358,9 +387,15 @@ fn handle_message(msg: &str) -> Option<String> {
         "list_mods" => {
             let mods = hot::live_mods_snapshot();
             let count = hot::active_user_mod_count();
+            let views = receipts::views();
+            let game_pid = unsafe { GetCurrentProcessId() };
             Some(format!(
-                "{{\"type\":\"mods_list\",\"mods_count\":{count},\"mods\":{}}}",
-                encode_mods_array(&mods)
+                "{{\"type\":\"mods_list\",\"mods_count\":{count},\"pid\":{game_pid},\"receipts_version\":1,\"mods\":{},\"other_active\":{},\"retired\":{}}}",
+                encode_mods(&mods, Some(&views)),
+                // Active images viper_core doesn't run itself (the hot-reload host's).
+                encode_views(&views, |v| v.row.state == bus::MODULE_ACTIVE
+                    && !mods.iter().any(|m| m.base as u64 == v.row.image_base)),
+                encode_views(&views, |v| v.row.state == bus::MODULE_RETIRED)
             ))
         }
         "ping" => Some(String::from("{\"type\":\"pong\"}")),

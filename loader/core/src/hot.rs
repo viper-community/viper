@@ -148,6 +148,8 @@ pub struct LiveMod {
     pub generation: u32,
     pub legacy_paths: bool,
     pub needs_restart: bool,
+    /// What was mapped, as published to the bus module table.
+    pub receipt: super::receipts::Receipt,
 }
 
 /// One prepared mod DLL ready to be linked and swapped on the hook thread.
@@ -165,6 +167,7 @@ struct PreparedMod {
     config: Vec<u8>,
     config_hash: u64,
     viper_toml_hash: u64,
+    receipt: super::receipts::Receipt,
 }
 
 enum PlanOp {
@@ -279,7 +282,7 @@ extern "system" {
 
 /// Monotonic millisecond clock matching `viper_rt::sys::now_ms()` (`QPC / QPF`), required for
 /// writing shared bus timestamps (`OVERLAY_STATE_OFFSET`, `menu_block_until_ms`).
-fn qpc_now_ms() -> u64 {
+pub(crate) fn qpc_now_ms() -> u64 {
     let (mut c, mut f) = (0i64, 0i64);
     unsafe {
         QueryPerformanceCounter(&mut c);
@@ -388,7 +391,7 @@ fn is_vk_down(vk: u8, use_async: bool) -> bool {
 
 // ---- Shared bus access from viper_core ----------------------------------------------------------
 
-fn find_bus() -> Option<usize> {
+pub(crate) fn find_bus() -> Option<usize> {
     let cached = CACHED_BUS.load(Ordering::Acquire);
     if cached != 0 {
         return Some(cached);
@@ -463,6 +466,8 @@ pub fn init_host(
             break;
         }
         MOD_ENTRIES[k].store(m.entry, Ordering::Release);
+        let mut receipt = m.receipt;
+        super::receipts::publish(&mut receipt, k, 1);
         live.push(LiveMod {
             file: m.file,
             slot: k,
@@ -478,6 +483,7 @@ pub fn init_host(
             generation: 1,
             legacy_paths: m.home_slot.is_none(),
             needs_restart: false,
+            receipt,
         });
     }
 }
@@ -614,7 +620,7 @@ fn preload_mod_dll(
     viper_toml_hash: u64,
 ) -> Result<PreparedMod, String> {
     let path = format!("{dir}\\{name}");
-    let bytes = read_file(&path, rthot::MAX_DLL)
+    let (bytes, source_id) = super::receipts::read_source(&path, rthot::MAX_DLL)
         .ok_or_else(|| format!("cannot read {name} (error {})", last_error()))?;
     vl::check_mod_file(&bytes).map_err(String::from)?;
     let config = read_sidecar_config(dir, name)?;
@@ -633,11 +639,8 @@ fn preload_mod_dll(
             }
         }
     }
-    let w = wide(&copy);
-    let base = unsafe { LoadLibraryExW(w.as_ptr(), core::ptr::null_mut(), 0) };
-    if base == 0 {
-        return Err(format!("Windows refused to load {name} (error {})", last_error()));
-    }
+    let (base, receipt) = super::receipts::load_copy(&copy, &path, &bytes, source_id)
+        .map_err(|e| format!("Windows refused to load {name} (error {e})"))?;
     let (link, entry, unload, reload_config, early, table_slot, home_slot) = unsafe {
         (
             rthot::find_export(base, LINK_EXPORT),
@@ -666,6 +669,7 @@ fn preload_mod_dll(
         config,
         config_hash,
         viper_toml_hash,
+        receipt,
     })
 }
 
@@ -919,6 +923,7 @@ fn execute_plan_on_hook_thread(plan: ApplyPlan) -> ApplyReport {
                 MOD_ENTRIES[slot].store(0, Ordering::Release);
                 if let Some(pos) = live.iter().position(|m| m.slot == slot) {
                     let old = live.remove(pos);
+                    super::receipts::retire(old.base);
                     if let Some(u) = old.unload {
                         let f: UnloadFn = unsafe { core::mem::transmute(u) };
                         let rc = f();
@@ -946,6 +951,7 @@ fn execute_plan_on_hook_thread(plan: ApplyPlan) -> ApplyReport {
                 MOD_ENTRIES[slot].store(0, Ordering::Release);
                 if let Some(pos) = live.iter().position(|m| m.slot == slot) {
                     let old = live.remove(pos);
+                    super::receipts::retire(old.base);
                     if let Some(u) = old.unload {
                         let f: UnloadFn = unsafe { core::mem::transmute(u) };
                         let rc = f();
@@ -959,6 +965,8 @@ fn execute_plan_on_hook_thread(plan: ApplyPlan) -> ApplyReport {
                     }
                 }
                 MOD_ENTRIES[slot].store(prepared.entry, Ordering::Release);
+                let mut receipt = prepared.receipt.clone();
+                super::receipts::publish(&mut receipt, slot, next_gen);
                 live.push(LiveMod {
                     file: file.clone(),
                     slot,
@@ -974,6 +982,7 @@ fn execute_plan_on_hook_thread(plan: ApplyPlan) -> ApplyReport {
                     generation: next_gen,
                     legacy_paths: prepared.home_slot.is_none(),
                     needs_restart: false,
+                    receipt,
                 });
                 log!("hot-replace {file}: gen {next_gen} live at {:#x}", prepared.base);
                 report.reloaded.push(file);
@@ -1007,6 +1016,8 @@ fn execute_plan_on_hook_thread(plan: ApplyPlan) -> ApplyReport {
                 // Early-init mods loaded mid-session (e.g. K&M icon movie) still work for actions,
                 // but boot-time Scaleform asset swaps only take effect on next game launch.
                 let is_early_boot_asset = file.to_ascii_lowercase().contains("kbm");
+                let mut receipt = prepared.receipt.clone();
+                super::receipts::publish(&mut receipt, slot, 1);
                 if is_early_boot_asset {
                     report.needs_restart.push((
                         file.clone(),
@@ -1028,6 +1039,7 @@ fn execute_plan_on_hook_thread(plan: ApplyPlan) -> ApplyReport {
                     generation: 1,
                     legacy_paths: prepared.home_slot.is_none(),
                     needs_restart: is_early_boot_asset,
+                    receipt,
                 });
                 log!("hot-load {file}: live in slot {slot} at {:#x}", prepared.base);
                 report.loaded.push(file);

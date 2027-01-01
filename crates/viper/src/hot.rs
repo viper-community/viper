@@ -45,7 +45,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use viper_rt::hot::{self as h, LinkValues, Stamp, Watcher};
 use viper_rt::layout::{CONFIG_SIZE, GAME_TABLE_EXPORT, HOME_DIR_EXPORT, HOME_DIR_LEN, HOOK_EXPORT, HOT_DIR, LINK_EXPORT, UNLOAD_EXPORT};
-use viper_rt::{link, sys};
+use viper_rt::{bus, link, sys};
 
 use crate::Mod;
 
@@ -84,6 +84,9 @@ static HOST: HostCell = HostCell(UnsafeCell::new(None));
 extern "C" fn resume_here() {}
 
 type EntryFn = extern "C" fn();
+/// A build [`Host::load`] mapped: its hook entry, its unload function, the path it was loaded
+/// from, which loader succeeded, its image base, and its active-module receipt.
+type LoadedBuild = (usize, Option<UnloadFn>, String, sys::LibraryLoader, usize, bus::ModuleRow);
 type UnloadFn = extern "C" fn() -> i32;
 
 /// Every hook call of the host: look at the folder now and then, then call every live mod.
@@ -117,6 +120,8 @@ struct HotMod {
     generation: u32,
     /// The running copy's `viper_unload`, once one runs.
     unload: Option<UnloadFn>,
+    /// The running copy's image base (its active-module receipt is retired when it stops).
+    base: Option<usize>,
     seen: bool,
 }
 
@@ -228,6 +233,7 @@ impl Host {
                         loaded: None,
                         generation: 0,
                         unload: None,
+                        base: None,
                         seen: false,
                     });
                     self.mods.len() - 1
@@ -280,6 +286,11 @@ impl Host {
     /// Stops the running copy of mod `i`, if any.
     fn stop(&mut self, i: usize) {
         ENTRIES[self.mods[i].ordinal].store(0, Ordering::Release);
+        if let Some(base) = self.mods[i].base.take() {
+            if let Ok(b) = bus::Bus::open() {
+                b.with_modules(|t| t.retire(base as u64, sys::now_ms()));
+            }
+        }
         if let Some(f) = self.mods[i].unload.take() {
             let code = f();
             if code < 0 {
@@ -305,7 +316,7 @@ impl Host {
         }
         let generation = self.mods[i].generation + 1;
         match self.load(i, &bytes, now, generation) {
-            Ok((entry, unload, from, loader)) => {
+            Ok((entry, unload, from, loader, base, receipt)) => {
                 let why = match self.mods[i].loaded {
                     None => "loaded",
                     Some((old, _)) if old == hash => "settings changed",
@@ -317,6 +328,13 @@ impl Host {
                 m.unload = unload;
                 m.generation = generation;
                 m.loaded = Some((hash, settings));
+                m.base = Some(base);
+                // The active-module receipt (`Game::active_module`), replacing the old copy's.
+                if let Ok(b) = bus::Bus::open() {
+                    if b.with_modules(|t| t.publish(&receipt, now)).flatten().is_none() {
+                        crate::log!("hot reload: {file}: no room for its module receipt on the bus");
+                    }
+                }
                 crate::log!(
                     "hot reload: {file} generation {generation} live ({why}, {} KB, via {}, from {from}){}",
                     bytes.len() / 1024,
@@ -347,7 +365,7 @@ impl Host {
         bytes: &[u8],
         now: u64,
         generation: u32,
-    ) -> Result<(usize, Option<UnloadFn>, String, sys::LibraryLoader), String> {
+    ) -> Result<LoadedBuild, String> {
         if !h::is_dll(bytes) {
             return Err(alloc::format!("not a 64-bit DLL ({} bytes)", bytes.len()));
         }
@@ -425,6 +443,27 @@ impl Host {
         }
         // SAFETY: the export `viper::register!` emits, `extern "C" fn() -> i32`.
         let unload = unload.map(|f| unsafe { core::mem::transmute::<usize, UnloadFn>(f) });
-        Ok((entry, unload, full, loader))
+        // What was mapped: the copy read back (the host wrote it just now), and the mapping's
+        // headers (at least a page, readable in a mapped image).
+        let loaded = sys::read_file(&path, h::MAX_DLL);
+        // SAFETY: the image the system loader just mapped.
+        let headers = unsafe { core::slice::from_raw_parts(base as *const u8, 0x400) };
+        let receipt = bus::ModuleFacts {
+            loader: bus::MODULE_LOADER_HOT,
+            loader_slot: self.mods[i].ordinal as u16,
+            loader_generation: generation,
+            image_base: base as u64,
+            mapped: bus::pe_identity(headers).unwrap_or((0, 0)),
+            loaded_bytes: loaded.as_deref().unwrap_or(bytes),
+            source_bytes: bytes,
+            locked_read: false,
+            source_id: None,
+            loaded_id: None,
+            source_name: &self.mods[i].file,
+            loaded_name: &copy,
+            now_ms: now,
+        }
+        .row();
+        Ok((entry, unload, full, loader, base, receipt))
     }
 }

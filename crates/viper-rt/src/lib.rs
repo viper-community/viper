@@ -10,6 +10,7 @@
 //! * [`config`]: the `viper.toml` format (a TOML subset; plain `key = value` lines work too).
 //! * [`keys`]: keys, hotkey chords, the [`keys::KeyState`] source and press detection.
 //! * [`hash`]: the game's name hash (joaat), usable in `const` context.
+//! * [`sha256`]: SHA-256 for active-module receipts (what was actually mapped).
 //! * [`hot`]: linking a mod DLL loaded while the game runs (hot reload).
 //! * [`math`]: a small `Vec3` and heading helpers.
 //! * [`script`]: the running script threads and their statics.
@@ -39,6 +40,7 @@ pub mod log;
 pub mod math;
 pub mod pad;
 pub mod script;
+pub mod sha256;
 pub mod sys;
 pub mod ui;
 pub mod win32;
