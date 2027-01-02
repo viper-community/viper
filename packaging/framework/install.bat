@@ -120,6 +120,11 @@ if exist "%LOCALAPPDATA%\LarpLauncher\mods\" call :install_stub "%LOCALAPPDATA%\
 if exist "%LOCALAPPDATA%\larp-launcher\mods\" call :install_stub "%LOCALAPPDATA%\larp-launcher\mods" "LarpLauncher"
 if exist "%LOCALAPPDATA%\VIctoryBogdy\mods\" call :install_stub "%LOCALAPPDATA%\VIctoryBogdy\mods" "VIctory-Bogdy"
 
+rem Scan common standalone portable emulator folders (VODKA, ReVIctory, Darner, LARP, Tequila, Clancy)
+for %%R in ("%USERPROFILE%\Desktop" "%USERPROFILE%\Downloads" "%USERPROFILE%" "C:\Games" "D:\Games" "E:\Games" "%VDIR%\runtimes") do (
+  if exist "%%~R\" call :scan_portable_root "%%~R"
+)
+
 rem Optional custom emulator folder passed as argument (e.g. install.bat "D:\Games\vodka")
 for %%A in (%*) do (
   if /i not "%%~A"=="/nopause" if /i not "%%~A"=="--nopause" (
@@ -268,6 +273,26 @@ if not exist "%CDIR%\xinput1_4.dll" (
   )
 )
 call :install_stub "%CDIR%\mods" "Custom (%CDIR%)"
+exit /b 0
+
+:scan_portable_root
+call :check_portable_dir "%~1"
+for /d %%D in ("%~1\*") do call :check_portable_dir "%%~D"
+exit /b 0
+
+:check_portable_dir
+set "PDIR=%~1"
+set "FOUND_RT=0"
+if exist "%PDIR%\vodka*.exe" set "FOUND_RT=1"
+if exist "%PDIR%\darner*.exe" set "FOUND_RT=1"
+if exist "%PDIR%\viper-darner.exe" set "FOUND_RT=1"
+if exist "%PDIR%\victory*.exe" set "FOUND_RT=1"
+if exist "%PDIR%\revictory*.exe" set "FOUND_RT=1"
+if exist "%PDIR%\viper-revictory.exe" set "FOUND_RT=1"
+if exist "%PDIR%\larp*.exe" set "FOUND_RT=1"
+if exist "%PDIR%\tequila*.exe" set "FOUND_RT=1"
+if exist "%PDIR%\clancy*.exe" set "FOUND_RT=1"
+if "%FOUND_RT%"=="1" call :install_custom_dir "%PDIR%"
 exit /b 0
 
 :ensure_iid
