@@ -7,7 +7,10 @@ update card shows (the publish script refuses a release without one). The bullet
 it are the full details, shown under "Full changelog".
 
 ## v0.3.15-beta.1 - Unreleased
-> Limits how long a stuck menu input can block gameplay after a menu closes.
+> Held shortcuts no longer open menus on startup or when keyboard focus changes. Limits how long a stuck menu input can block gameplay after a menu closes.
+
+- **Shortcuts**: each alternative waits for release independently. Menu logs identify the triggering key, controller chord or request and keyboard source.
+- **Mixed mod versions**: updated controller hosts limit how long they block for another mod, even if an older mod keeps refreshing the shared deadline.
 
 - **Menu controls**: only inputs held at close can extend the brief pause, and the extension now expires. A stuck key or controller button was one possible cause of losing movement while menus still worked.
 

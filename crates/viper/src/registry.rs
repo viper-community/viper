@@ -460,6 +460,7 @@ mod tests {
         assert_eq!(hk.binding(1), Some(Chord::new(Key::F6)));
         assert_eq!(hk.binding(2), None);
         assert_eq!(hk.binding(3), None);
+        assert!(hk.poll(&Down(&[])).is_empty());
         assert_eq!(hk.poll(&Down(&[Key::F5])), Vec::<usize>::new(), "plain F5 no longer bound");
         assert_eq!(hk.poll(&Down(&[Key::Ctrl, Key::F5, Key::F6])), vec![0]);
     }
@@ -562,6 +563,7 @@ mod tests {
         let (mut hk3, bad3) = trainer.bindings(true);
         assert!(bad3.is_empty(), "{bad3:?}");
         assert_eq!(hk3.bindings(0), &[Chord::new(Key::F4), Chord::new(Key::M)]);
+        assert!(hk3.poll(&Down(&[])).is_empty());
         assert_eq!(hk3.poll(&Down(&[Key::M])), vec![0]);
     }
 

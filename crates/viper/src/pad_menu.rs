@@ -180,6 +180,43 @@ pub(crate) const MENU_BUTTONS: u16 = pad::BTN_DPAD_UP
 /// Stop refreshing control suppression this long after close even if an input source is stale.
 pub(crate) const CLOSE_CARRY_MAX_MS: u64 = 400;
 
+/// A legacy peer can refresh the same deadline forever. The bus has no owner or open
+/// flag. Assist for one bounded interval, then let the menu owner block its own controls.
+/// Only observing an expired deadline starts a new interval. Never echo this to the bus.
+#[derive(Default)]
+pub(crate) struct HostBlock {
+    since: Option<u64>,
+    capped: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HostStep {
+    Idle,
+    Block,
+    Capped,
+}
+
+impl HostBlock {
+    pub(crate) fn step(&mut self, now: u64, shared: u64, local: u64, grace: u64) -> HostStep {
+        if shared <= now {
+            *self = Self::default();
+            return HostStep::Idle;
+        }
+        // Include our own grace in this episode. Otherwise an old host echoing
+        // the deadline on the last grace tick could buy another full interval.
+        let since = *self.since.get_or_insert(shared.saturating_sub(grace).min(now));
+        if shared <= local || self.capped {
+            return HostStep::Idle;
+        }
+        if now.saturating_sub(since) >= CLOSE_CARRY_MAX_MS {
+            self.capped = true;
+            HostStep::Capped
+        } else {
+            HostStep::Block
+        }
+    }
+}
+
 /// The longest the game's controls stay blocked after a chord fires or stops being complete.
 const CHORD_CARRY_MAX_MS: u64 = 1000;
 
@@ -322,7 +359,7 @@ pub(crate) fn describe_held(vks: &[u8], buttons: u16, key_source: &str, sources:
         let from = if from.is_empty() { String::from("?") } else { from.join(", ") };
         parts.push(alloc::format!("pad {} [{from}]", pad::format_chord(buttons)));
     }
-    parts.join(", ")
+    if parts.is_empty() { "none".into() } else { parts.join(", ") }
 }
 
 /// Keeps the chord's buttons out of a menu: once every button of the chord is down, each of them
@@ -607,8 +644,8 @@ pub(crate) struct Entry {
 /// uses the host's. Level 4: the host relays the pad only while a mod with no level (one that may
 /// not read the game's devices) has a menu ([`relay_needed`]), and a mod that reads GameInput or the
 /// devices itself ignores the bus's raw buttons ([`with_bus`]): the relay was the second press of
-/// every double input. Older mods list no level (0).
-pub(crate) const PAD_LEVEL: u32 = 4;
+/// every double input. Level 5 prefers a host that bounds shared suppression. Older mods list no level (0).
+pub(crate) const PAD_LEVEL: u32 = 5;
 
 /// What a mod lists as [`bus::PAD_CHORD_NAME`]: `"View + DPadDown;600"`.
 pub(crate) fn chord_listing(chord: u16, hold_ms: u64) -> String {
@@ -1025,6 +1062,37 @@ mod tests {
         let mut c = armed(&[], &[], pad::BTN_B);
         assert_eq!(c.step(1100, &table(&[]), pad::BTN_B | pad::BTN_RB), CarryStep::Block);
         assert_eq!(c.step(1150, &table(&[]), pad::BTN_RB), CarryStep::Idle);
+    }
+
+    #[test]
+    fn driving_after_back_never_extends_the_close() {
+        for drive in [pad::BTN_A, pad::BTN_DPAD_RIGHT] {
+            let mut c = armed(&[], &[], pad::BTN_B);
+            assert_eq!(c.step(1020, &table(&[]), drive), CarryStep::Idle);
+            assert_eq!(c.step(1351, &table(&[]), drive), CarryStep::Idle);
+        }
+    }
+
+    #[test]
+    fn old_host_first_and_unbounded_peer_refreshes() {
+        let mut all = vec![
+            ex("old", bus::KIND_MENU, "menu", "Old"),
+            ex("old", bus::KIND_PAD_HOST, bus::PAD_HOST_NAME, "4"),
+        ];
+        assert_eq!(host_of(&all).as_deref(), Some("old"));
+        all.push(ex("fixed", bus::KIND_MENU, "menu", "New"));
+        all.push(ex("fixed", bus::KIND_PAD_HOST, bus::PAD_HOST_NAME, &alloc::format!("{PAD_LEVEL}")));
+        assert_eq!(host_of(&all).as_deref(), Some("fixed"));
+
+        let mut host = HostBlock::default();
+        assert_eq!(host.step(1000, 1350, 1350, 350), HostStep::Idle);
+        assert_eq!(host.step(1010, 1360, 1350, 350), HostStep::Block);
+        assert_eq!(host.step(1399, 1749, 0, 350), HostStep::Block);
+        assert_eq!(host.step(1400, 1750, 0, 350), HostStep::Capped);
+        assert_eq!(host.step(2000, u64::MAX, 0, 350), HostStep::Idle);
+        assert_eq!(host.step(2500, 2500, 0, 350), HostStep::Idle);
+        assert_eq!(host.step(2600, u64::MAX, 0, 350), HostStep::Block);
+        assert_eq!(host.step(3000, u64::MAX, 0, 350), HostStep::Capped);
     }
 
     #[test]

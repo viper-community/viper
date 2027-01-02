@@ -524,9 +524,15 @@ pub fn async_table(down: impl Fn(u8) -> bool) -> KeyTable {
 ///
 /// Only meaningful inside a patched game.
 pub fn read_game_keyboard() -> KeyTable {
-    let mut t = read_game_keyboard_raw();
+    read_keyboard_sample().0
+}
+
+/// Return the source with its table, even if another reader samples during this call.
+pub fn read_keyboard_sample() -> (KeyTable, KeySource) {
+    let source = pick_source(crate::win32::focused_window().is_some());
+    let mut t = read_game_keyboard_raw(source);
     merge_injected(&mut t);
-    t
+    (t, source)
 }
 
 /// Test-only injected keys (debugctl `vkey`): virtual keys held down until a local time, merged
@@ -566,10 +572,9 @@ fn merge_injected(t: &mut KeyTable) {
     }
 }
 
-fn read_game_keyboard_raw() -> KeyTable {
+fn read_game_keyboard_raw(source: KeySource) -> KeyTable {
     use crate::link::game_addr;
     use viper_layout::game::{KEYBOARD_BUFFER, KEYBOARD_CURRENT, KEYBOARD_STATE};
-    let source = pick_source(crate::win32::focused_window().is_some());
     LAST_SOURCE.store(source as u8, core::sync::atomic::Ordering::Relaxed);
     if source == KeySource::Async {
         return async_table(|vk| crate::win32::async_key_down(i32::from(vk)));
@@ -641,13 +646,23 @@ impl KeyPresses {
 
 /// Press detection for a list of bindings: [`Hotkeys::poll`] returns the indices of bindings whose
 /// chord went from not held to held since the previous poll. Holding a key fires once.
+/// Initial and rebound samples establish a baseline. Already-down keys must come up first.
 /// Each binding may have zero (unbound), one, or multiple chords (e.g. `F4, M`).
 #[derive(Clone, Debug, Default)]
 pub struct Hotkeys {
     bindings: Vec<Vec<Chord>>,
-    held: Vec<bool>,
-    /// When each chord was last released ([`Hotkeys::poll_at`] only).
-    released_at: Vec<Option<u64>>,
+    states: Vec<Vec<ChordState>>,
+    source: Option<KeySource>,
+    fired: Vec<Option<Chord>>,
+}
+
+// Alternatives such as F4 and M must remain independent even if one never comes up.
+#[derive(Clone, Debug, Default)]
+struct ChordState {
+    initialized: bool,
+    wait_for_up: bool,
+    held: bool,
+    released_at: Option<u64>,
 }
 
 /// With [`Hotkeys::poll_at`], a chord counts as pressed again only once it has been released for
@@ -667,8 +682,8 @@ impl Hotkeys {
     /// Adds a binding with zero, one, or more chords and returns its index.
     pub fn add_many(&mut self, chords: impl IntoIterator<Item = Chord>) -> usize {
         self.bindings.push(Binding::many(chords).into_chords());
-        self.held.push(false);
-        self.released_at.push(None);
+        self.states.push(alloc::vec![ChordState::default(); self.bindings.last().unwrap().len()]);
+        self.fired.push(None);
         self.bindings.len() - 1
     }
 
@@ -680,8 +695,8 @@ impl Hotkeys {
     /// Changes a binding to zero, one, or more chords.
     pub fn rebind_many(&mut self, index: usize, chords: impl IntoIterator<Item = Chord>) {
         self.bindings[index] = Binding::many(chords).into_chords();
-        self.held[index] = false;
-        self.released_at[index] = None;
+        self.states[index] = alloc::vec![ChordState::default(); self.bindings[index].len()];
+        self.fired[index] = None;
     }
 
     /// The primary chord for `index`, if bound.
@@ -701,31 +716,59 @@ impl Hotkeys {
 
     /// Indices (in binding order) of the chords pressed since the last poll.
     pub fn poll(&mut self, ks: &dyn KeyState) -> Vec<usize> {
-        self.poll_inner(ks, None)
+        self.poll_inner(ks, None, None)
     }
 
     /// Like [`Hotkeys::poll`], at time `now_ms`, ignoring releases shorter than
     /// [`RELEASE_DEBOUNCE_MS`].
     pub fn poll_at(&mut self, ks: &dyn KeyState, now_ms: u64) -> Vec<usize> {
-        self.poll_inner(ks, Some(now_ms))
+        self.poll_inner(ks, Some(now_ms), None)
     }
 
-    fn poll_inner(&mut self, ks: &dyn KeyState, now_ms: Option<u64>) -> Vec<usize> {
+    /// Poll a game sample. A change of source establishes a new baseline, never an edge.
+    pub fn poll_sample(&mut self, ks: &dyn KeyState, now_ms: u64, source: KeySource) -> Vec<usize> {
+        self.poll_inner(ks, Some(now_ms), Some(source))
+    }
+
+    /// The actual alternative that triggered this action on the last poll.
+    pub fn fired_chord(&self, index: usize) -> Option<Chord> {
+        self.fired.get(index).copied().flatten()
+    }
+
+    fn poll_inner(&mut self, ks: &dyn KeyState, now_ms: Option<u64>, source: Option<KeySource>) -> Vec<usize> {
+        let changed = self.source != source;
+        self.source = source;
         let mut fired = Vec::new();
-        for (i, b) in self.bindings.iter().enumerate() {
-            let down = b.iter().any(|c| c.is_held(ks));
-            if down && !self.held[i] {
-                let settled = match (now_ms, self.released_at[i]) {
-                    (Some(now), Some(at)) => now.saturating_sub(at) >= RELEASE_DEBOUNCE_MS,
-                    _ => true,
-                };
-                if settled {
-                    fired.push(i);
+        for (i, binding) in self.bindings.iter().enumerate() {
+            self.fired[i] = None;
+            for (&chord, state) in binding.iter().zip(&mut self.states[i]) {
+                if changed || !state.initialized {
+                    // Releasing a modifier must not turn an already-held primary into a press.
+                    *state = ChordState { initialized: true, wait_for_up: ks.is_down(chord.key), ..Default::default() };
+                    continue;
                 }
-            } else if !down && self.held[i] {
-                self.released_at[i] = now_ms;
+                if state.wait_for_up {
+                    if !ks.is_down(chord.key) {
+                        state.wait_for_up = false;
+                        state.released_at = now_ms;
+                    }
+                    continue;
+                }
+                let down = chord.is_held(ks);
+                if down && !state.held && self.fired[i].is_none() {
+                    let settled = match (now_ms, state.released_at) {
+                        (Some(now), Some(at)) => now.saturating_sub(at) >= RELEASE_DEBOUNCE_MS,
+                        _ => true,
+                    };
+                    if settled {
+                        self.fired[i] = Some(chord);
+                        fired.push(i);
+                    }
+                } else if !down && state.held {
+                    state.released_at = now_ms;
+                }
+                state.held = down;
             }
-            self.held[i] = down;
         }
         fired
     }
@@ -805,6 +848,46 @@ mod tests {
     }
 
     #[test]
+    fn held_at_startup_needs_release_and_a_new_press() {
+        let mut h = Hotkeys::new();
+        let menu = h.add(Some(Key::F4.into()));
+        let ks = Fake::default();
+        ks.set(&[Key::F4]);
+        assert!(h.poll_at(&ks, 0).is_empty());
+        assert!(h.poll_at(&ks, 1000).is_empty());
+        ks.set(&[]);
+        assert!(h.poll_at(&ks, 1100).is_empty());
+        ks.set(&[Key::F4]);
+        assert_eq!(h.poll_at(&ks, 1200), vec![menu]);
+    }
+
+    #[test]
+    fn startup_and_source_changes_require_primary_release_per_alternative() {
+        use KeySource::{Async, GameTable};
+        let ks = Fake::default();
+        let mut h = Hotkeys::new();
+        let menu = h.add_many([Key::F4.into(), Key::M.into()]);
+        let other = h.add(Some(Key::F5.into()));
+        ks.set(&[Key::F4, Key::Ctrl]);
+        assert!(h.poll_sample(&ks, 0, Async).is_empty());
+        ks.set(&[Key::F4]);
+        assert!(h.poll_sample(&ks, 100, Async).is_empty());
+        ks.set(&[Key::F4, Key::M, Key::F5]);
+        assert_eq!(h.poll_sample(&ks, 200, Async), vec![menu, other]);
+        assert_eq!(h.fired_chord(menu), Some(Key::M.into()));
+        assert!(h.poll_sample(&ks, 300, GameTable).is_empty());
+        ks.set(&[]);
+        assert!(h.poll_sample(&ks, 400, GameTable).is_empty());
+        ks.set(&[Key::F4]);
+        assert!(h.poll_sample(&ks, 500, Async).is_empty());
+        assert!(h.poll_sample(&ks, 5000, Async).is_empty());
+        ks.set(&[]);
+        assert!(h.poll_sample(&ks, 5100, Async).is_empty());
+        ks.set(&[Key::F4]);
+        assert_eq!(h.poll_sample(&ks, 5200, Async), vec![menu]);
+    }
+
+    #[test]
     fn presses_fire_once_per_press() {
         let ks = Fake::default();
         let mut h = Hotkeys::new();
@@ -841,6 +924,7 @@ mod tests {
         assert_eq!(h.conflicts(), vec![(a, b)]);
         h.rebind(a, None);
         assert!(h.conflicts().is_empty());
+        assert!(h.poll(&ks).is_empty());
         ks.set(&[Key::F5]);
         assert_eq!(h.poll(&ks), vec![b]);
     }
@@ -863,6 +947,7 @@ mod tests {
         // Edges come from VIper's own state: polling the same table twice fires once.
         let mut h = Hotkeys::new();
         h.add(Some(Chord::new(Key::F6).ctrl()));
+        assert!(h.poll(&t0).is_empty());
         assert_eq!(h.poll(&t1), vec![0]);
         assert!(h.poll(&t1).is_empty());
         assert!(h.poll(&t0).is_empty());
@@ -879,6 +964,7 @@ mod tests {
         let mut h = Hotkeys::new();
         let a = h.add(Some(Chord::new(Key::F5)));
         let ks = Fake::default();
+        assert!(h.poll_at(&ks, 900).is_empty());
         ks.set(&[Key::F5]);
         assert_eq!(h.poll_at(&ks, 1000), vec![a]);
         ks.set(&[]);
@@ -978,6 +1064,7 @@ mod tests {
         assert_eq!(h.conflicts(), vec![(menu, other)]);
         h.rebind(other, None);
         assert!(h.conflicts().is_empty());
+        assert!(h.poll(&ks).is_empty());
 
         ks.set(&[Key::F4]);
         assert_eq!(h.poll_at(&ks, 100), vec![menu]);
