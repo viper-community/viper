@@ -704,9 +704,9 @@ impl Hotkeys {
         self.bindings[index].first().copied()
     }
 
-    /// All chords bound to `index` (empty when unbound).
+    /// All chords bound to `index` (empty when unbound or a synthetic menu has no action).
     pub fn bindings(&self, index: usize) -> &[Chord] {
-        &self.bindings[index]
+        self.bindings_or_none(index)
     }
 
     /// [`Hotkeys::bindings`], empty for an index that was never added.
@@ -845,6 +845,13 @@ mod tests {
         assert_eq!(parse_binding("Slash"), Ok(Some(Chord::new(Key::Slash))));
         assert_eq!(parse_binding("Ctrl+/"), Ok(Some(Chord::new(Key::Slash).ctrl())));
         assert_eq!(Chord::new(Key::Slash).to_string(), "Slash");
+    }
+
+    #[test]
+    fn picker_and_prompt_have_no_close_hotkey() {
+        let mut h = Hotkeys::new();
+        h.add(Some(Key::F4.into()));
+        assert!(h.bindings(usize::MAX).is_empty());
     }
 
     #[test]
