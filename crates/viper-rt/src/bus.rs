@@ -22,9 +22,10 @@
 //!   events after the last one it saw.
 //!
 //! The spare room after [`Block`] holds append-only extensions that older mods never touch, so
-//! adding one keeps [`VERSION`] at 1: the [`PromptTable`] at [`PROMPT_TABLE_OFFSET`], the
-//! [`ChordTable`] at [`CHORD_TABLE_OFFSET`], and the in-vehicle word in the last 8 bytes. Each
-//! starts with its own magic (zeroed memory reads as "not set up yet").
+//! adding one keeps [`VERSION`] at 1: the [`ModuleTable`] (active-module receipts) at
+//! [`MODULE_TABLE_OFFSET`], the [`PromptTable`] at [`PROMPT_TABLE_OFFSET`], the [`ChordTable`] at
+//! [`CHORD_TABLE_OFFSET`], and the in-vehicle word in the last 8 bytes. Each starts with its own
+//! magic (zeroed memory reads as "not set up yet").
 //!
 //! ## Calls
 //!
@@ -469,6 +470,20 @@ pub fn set_player_in_vehicle(in_vehicle: bool) {
     }
 }
 
+/// Fills the header of a bus block its creator just committed (zeroed), then marks it ready.
+/// `viper_core.dll` uses this too when it creates the bus before any mod runs.
+///
+/// # Safety
+/// `b` is a freshly committed, zeroed, writable block of [`SIZE`] bytes nobody else uses yet.
+pub unsafe fn init_header(b: *mut Block) {
+    write_volatile(addr_of_mut!((*b).header.magic), MAGIC);
+    write_volatile(addr_of_mut!((*b).header.version), VERSION);
+    write_volatile(addr_of_mut!((*b).header.size), SIZE as u32);
+    write_volatile(addr_of_mut!((*b).header.next_seq), 1);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+    write_volatile(addr_of_mut!((*b).header.ready), 1);
+}
+
 impl Bus {
     /// Finds the bus, creating it if this is the first mod. Call once, on the home thread.
     pub fn open() -> Result<Self, NoBus> {
@@ -477,14 +492,7 @@ impl Bus {
                 // We created it: fill the header, then mark it ready.
                 let b = addr as *mut Block;
                 // SAFETY: freshly committed, zeroed, ours.
-                unsafe {
-                    write_volatile(addr_of_mut!((*b).header.magic), MAGIC);
-                    write_volatile(addr_of_mut!((*b).header.version), VERSION);
-                    write_volatile(addr_of_mut!((*b).header.size), SIZE as u32);
-                    write_volatile(addr_of_mut!((*b).header.next_seq), 1);
-                    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-                    write_volatile(addr_of_mut!((*b).header.ready), 1);
-                }
+                unsafe { init_header(b) };
                 CACHED_BLOCK.store(addr, Ordering::Release);
                 return Ok(Self { block: b, me: None });
             }
@@ -713,6 +721,441 @@ pub struct ExportInfo {
     pub help: String,
     /// Whether its mod is running (has had a hook call lately).
     pub running: bool,
+}
+
+// --- Active-module receipts ------------------------------------------------------------------------
+//
+// What was actually mapped for every mod image: the loader that mapped it (`viper_core.dll` or the
+// hot-reload host) writes one [`ModuleRow`] per image it maps, with the SHA-256 of the exact bytes
+// of the file the system loader mapped, the SHA-256 of the source file in the mods folder it was
+// copied from, both files' identities (volume serial, file index, size, last write), the image
+// base / size / PE timestamp read from the mapping, and its own slot and generation. When it
+// unloads or replaces that image it marks the row retired (the old mapping stays in memory, but
+// nothing calls it any more). The bus slot and bus generation are never stored here: readers bind
+// a row to the [`ModSlot`] whose call entry lies inside the row's image, under the same lock, so the
+// binding can't go stale.
+//
+// The table sits in the bus block's spare room right after [`Block`]: mods built before it never
+// read or write there, so the bus [`VERSION`] stays 1 and old and new mods keep sharing one bus.
+// Read and written only under the header's lock. A table whose magic is another value is left
+// alone.
+
+/// Where the [`ModuleTable`] sits in the bus block.
+pub const MODULE_TABLE_OFFSET: usize = SIZE - 34 * 1024;
+/// `"VIPRMOD1"`: the table is set up (zeroed memory reads as "not yet").
+pub const MODULE_MAGIC: u64 = u64::from_le_bytes(*b"VIPRMOD1");
+/// As many rows as the bus has mod slots; retired rows are reused oldest first.
+pub const MODULE_ROWS: usize = MOD_SLOTS;
+pub const MODULE_SOURCE_NAME_LEN: usize = 64;
+pub const MODULE_LOADED_NAME_LEN: usize = 96;
+
+/// [`ModuleRow::state`]: a free row.
+pub const MODULE_FREE: u32 = 0;
+/// The loader still runs this image (its hook entry is live).
+pub const MODULE_ACTIVE: u32 = 1;
+/// The loader unloaded or replaced this image: a stale mapping, nothing calls it any more.
+pub const MODULE_RETIRED: u32 = 2;
+
+/// [`ModuleRow::loader`]: mapped by `viper_core.dll` (the mods folder).
+pub const MODULE_LOADER_CORE: u8 = 1;
+/// Mapped by the hot-reload host mod (`viper_hotload.dll`, the `hotreload` folder).
+pub const MODULE_LOADER_HOT: u8 = 2;
+
+/// [`ModuleRow::flags`]: the mapped file's bytes equal the source file's (`sha256 == source_sha256`).
+pub const MODULE_FLAG_SOURCE_MATCHES: u32 = 1 << 0;
+/// The mapped file's bytes were read through a handle that denied writers, deleters and renamers
+/// from before the system loader mapped the file until after: the hashed bytes are the mapped file.
+pub const MODULE_FLAG_LOCKED_READ: u32 = 1 << 1;
+/// `image_size` / `pe_timestamp` read from the mapping equal the ones in the hashed file's headers.
+pub const MODULE_FLAG_HEADERS_MATCH: u32 = 1 << 2;
+/// [`ModuleRow::source_id`] is filled.
+pub const MODULE_FLAG_SOURCE_ID: u32 = 1 << 3;
+/// [`ModuleRow::loaded_id`] is filled.
+pub const MODULE_FLAG_LOADED_ID: u32 = 1 << 4;
+
+/// A file's identity on its volume (`GetFileInformationByHandle`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileId {
+    pub volume_serial: u32,
+    pub _pad: u32,
+    /// `nFileIndexHigh << 32 | nFileIndexLow`.
+    pub file_index: u64,
+    pub size: u64,
+    /// Last write time, a Windows `FILETIME` (100 ns since 1601).
+    pub last_write: u64,
+}
+
+/// One mapped mod image: a receipt for the bytes a loader mapped.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleRow {
+    /// [`MODULE_FREE`], [`MODULE_ACTIVE`] or [`MODULE_RETIRED`].
+    pub state: u32,
+    /// `MODULE_FLAG_*`.
+    pub flags: u32,
+    /// Unique per process, increasing (assigned by [`ModuleTable::publish`]).
+    pub receipt_id: u64,
+    pub image_base: u64,
+    /// `SizeOfImage` of the mapping.
+    pub image_size: u32,
+    /// `TimeDateStamp` of the mapping's file header.
+    pub pe_timestamp: u32,
+    /// The loader's slot for the mod (`viper_core`: its link slot; hot host: its ordinal).
+    pub loader_slot: u16,
+    /// [`MODULE_LOADER_CORE`] or [`MODULE_LOADER_HOT`].
+    pub loader: u8,
+    pub _pad0: u8,
+    /// The loader's generation for this slot (1 for the first image, +1 per hot replace).
+    pub loader_generation: u32,
+    /// When it was mapped, on the bus clock (`sys::now_ms`, QPC milliseconds).
+    pub loaded_at_ms: u64,
+    /// When it was retired (0 while active).
+    pub retired_at_ms: u64,
+    /// The mapped file's size in bytes.
+    pub file_size: u64,
+    /// SHA-256 of the exact bytes of the file the system loader mapped (the per-process copy).
+    pub sha256: [u8; 32],
+    /// SHA-256 of the source file in the mods folder, as read when it was copied.
+    pub source_sha256: [u8; 32],
+    pub source_id: FileId,
+    pub loaded_id: FileId,
+    /// [`receipt_binding`] of this row: SHA-256 over every identity field, so a reader can check a
+    /// receipt it copied is whole. Integrity, not authenticity: any code in the process can write
+    /// the bus.
+    pub binding: [u8; 32],
+    /// The source file's name in its folder (`viper_trainer.dll`).
+    pub source_name: [u8; MODULE_SOURCE_NAME_LEN],
+    /// The mapped copy's file name (`<fnv64>_g2_viper_trainer.dll`).
+    pub loaded_name: [u8; MODULE_LOADED_NAME_LEN],
+}
+
+#[repr(C)]
+pub struct ModuleTable {
+    pub magic: u64,
+    /// The next [`ModuleRow::receipt_id`] minus one.
+    pub last_receipt: u64,
+    pub _reserved: [u64; 6],
+    pub rows: [ModuleRow; MODULE_ROWS],
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<FileId>() == 32);
+    assert!(core::mem::size_of::<ModuleRow>() == 384);
+    assert!(core::mem::size_of::<Block>() <= MODULE_TABLE_OFFSET);
+    assert!(MODULE_TABLE_OFFSET.is_multiple_of(64));
+    assert!(MODULE_TABLE_OFFSET + core::mem::size_of::<ModuleTable>() <= PROMPT_TABLE_OFFSET);
+};
+
+impl ModuleRow {
+    pub const fn zeroed() -> Self {
+        Self {
+            state: MODULE_FREE,
+            flags: 0,
+            receipt_id: 0,
+            image_base: 0,
+            image_size: 0,
+            pe_timestamp: 0,
+            loader_slot: 0,
+            loader: 0,
+            _pad0: 0,
+            loader_generation: 0,
+            loaded_at_ms: 0,
+            retired_at_ms: 0,
+            file_size: 0,
+            sha256: [0; 32],
+            source_sha256: [0; 32],
+            source_id: FileId { volume_serial: 0, _pad: 0, file_index: 0, size: 0, last_write: 0 },
+            loaded_id: FileId { volume_serial: 0, _pad: 0, file_index: 0, size: 0, last_write: 0 },
+            binding: [0; 32],
+            source_name: [0; MODULE_SOURCE_NAME_LEN],
+            loaded_name: [0; MODULE_LOADED_NAME_LEN],
+        }
+    }
+
+    pub fn source_name(&self) -> &str {
+        name_of(&self.source_name)
+    }
+
+    pub fn loaded_name(&self) -> &str {
+        name_of(&self.loaded_name)
+    }
+
+    /// Whether `addr` lies inside this row's image.
+    pub fn contains(&self, addr: usize) -> bool {
+        let a = addr as u64;
+        self.image_base != 0 && a >= self.image_base && a - self.image_base < self.image_size as u64
+    }
+
+    /// Whether [`ModuleRow::binding`] matches the row's fields.
+    pub fn binding_ok(&self) -> bool {
+        self.binding == receipt_binding(self)
+    }
+}
+
+/// SHA-256 over a row's identity fields, in a fixed little-endian order after a domain tag: the
+/// receipt id, image base / size / PE timestamp, loader / slot / generation, load time, file size,
+/// both content hashes, both file identities and both names. `state`, `flags`, `retired_at_ms` and
+/// `binding` itself are left out, so retiring a row keeps its binding valid.
+pub fn receipt_binding(r: &ModuleRow) -> [u8; 32] {
+    let mut h = crate::sha256::Sha256::new();
+    h.update(b"VIPER-MODULE-RECEIPT-1\0");
+    h.update(&r.receipt_id.to_le_bytes());
+    h.update(&r.image_base.to_le_bytes());
+    h.update(&r.image_size.to_le_bytes());
+    h.update(&r.pe_timestamp.to_le_bytes());
+    h.update(&[r.loader]);
+    h.update(&r.loader_slot.to_le_bytes());
+    h.update(&r.loader_generation.to_le_bytes());
+    h.update(&r.loaded_at_ms.to_le_bytes());
+    h.update(&r.file_size.to_le_bytes());
+    h.update(&r.sha256);
+    h.update(&r.source_sha256);
+    for id in [&r.source_id, &r.loaded_id] {
+        h.update(&id.volume_serial.to_le_bytes());
+        h.update(&id.file_index.to_le_bytes());
+        h.update(&id.size.to_le_bytes());
+        h.update(&id.last_write.to_le_bytes());
+    }
+    h.update(&r.source_name);
+    h.update(&r.loaded_name);
+    h.finish()
+}
+
+/// `(SizeOfImage, TimeDateStamp)` from a PE32+ image's headers (a file's first bytes, or the first
+/// page of a mapping: the headers are mapped as they are in the file).
+pub fn pe_identity(headers: &[u8]) -> Option<(u32, u32)> {
+    let u32_at = |o: usize| headers.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    if headers.get(..2)? != b"MZ" {
+        return None;
+    }
+    let nt = u32_at(0x3C)? as usize;
+    if nt > 0x1000 || u32_at(nt)? != 0x0000_4550 {
+        return None;
+    }
+    let timestamp = u32_at(nt + 8)?;
+    // The optional header follows the 20-byte file header; PE32+ magic 0x20B, SizeOfImage at +56.
+    let opt = nt + 24;
+    if headers.get(opt..opt + 2)? != [0x0B, 0x02] {
+        return None;
+    }
+    Some((u32_at(opt + 56)?, timestamp))
+}
+
+/// What a loader knows about an image it just mapped: everything in a [`ModuleRow`] but the state,
+/// receipt id, binding and retirement, which [`ModuleTable::publish`] fills.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleFacts<'a> {
+    pub loader: u8,
+    pub loader_slot: u16,
+    pub loader_generation: u32,
+    pub image_base: u64,
+    /// `(SizeOfImage, TimeDateStamp)` read from the mapping.
+    pub mapped: (u32, u32),
+    /// The mapped file's bytes, read as described by `locked_read`.
+    pub loaded_bytes: &'a [u8],
+    /// The source file's bytes (the same slice when the loader maps the source itself).
+    pub source_bytes: &'a [u8],
+    pub locked_read: bool,
+    pub source_id: Option<FileId>,
+    pub loaded_id: Option<FileId>,
+    pub source_name: &'a str,
+    pub loaded_name: &'a str,
+    pub now_ms: u64,
+}
+
+impl ModuleFacts<'_> {
+    /// The row for these facts (state and receipt id still unset). Hashes the source only when its
+    /// bytes differ from the mapped file's.
+    pub fn row(&self) -> ModuleRow {
+        let mut r = ModuleRow::zeroed();
+        r.loader = self.loader;
+        r.loader_slot = self.loader_slot;
+        r.loader_generation = self.loader_generation;
+        r.image_base = self.image_base;
+        (r.image_size, r.pe_timestamp) = self.mapped;
+        r.loaded_at_ms = self.now_ms;
+        r.file_size = self.loaded_bytes.len() as u64;
+        r.sha256 = crate::sha256::sha256(self.loaded_bytes);
+        if self.source_bytes == self.loaded_bytes {
+            r.source_sha256 = r.sha256;
+            r.flags |= MODULE_FLAG_SOURCE_MATCHES;
+        } else {
+            r.source_sha256 = crate::sha256::sha256(self.source_bytes);
+        }
+        if self.locked_read {
+            r.flags |= MODULE_FLAG_LOCKED_READ;
+        }
+        if pe_identity(self.loaded_bytes) == Some(self.mapped) {
+            r.flags |= MODULE_FLAG_HEADERS_MATCH;
+        }
+        if let Some(id) = self.source_id {
+            r.source_id = id;
+            r.flags |= MODULE_FLAG_SOURCE_ID;
+        }
+        if let Some(id) = self.loaded_id {
+            r.loaded_id = id;
+            r.flags |= MODULE_FLAG_LOADED_ID;
+        }
+        put_name(&mut r.source_name, self.source_name);
+        put_name(&mut r.loaded_name, self.loaded_name);
+        r
+    }
+}
+
+impl ModuleTable {
+    /// Sets a zeroed table up; `false` if the memory holds something else (a later layout).
+    pub fn ready(&mut self) -> bool {
+        if self.magic == 0 {
+            self.last_receipt = 0;
+            self.rows = [ModuleRow::zeroed(); MODULE_ROWS];
+            self.magic = MODULE_MAGIC;
+        }
+        self.magic == MODULE_MAGIC
+    }
+
+    /// Adds a receipt for a freshly mapped image and returns its receipt id. Any active row of the
+    /// same loader slot, or overlapping the new image's address range (that memory was unmapped
+    /// and reused), is retired first. Takes a free row, else the oldest retired one; `None` when
+    /// every row is active.
+    pub fn publish(&mut self, row: &ModuleRow, now: u64) -> Option<u64> {
+        let (lo, hi) = (row.image_base, row.image_base.saturating_add(row.image_size as u64));
+        for r in self.rows.iter_mut().filter(|r| r.state == MODULE_ACTIVE) {
+            let same_slot = r.loader == row.loader && r.loader_slot == row.loader_slot;
+            let overlaps = r.image_base < hi && lo < r.image_base.saturating_add(r.image_size as u64);
+            if same_slot || overlaps {
+                r.state = MODULE_RETIRED;
+                r.retired_at_ms = now;
+            }
+        }
+        let at = self.rows.iter().position(|r| r.state == MODULE_FREE).or_else(|| {
+            self.rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.state == MODULE_RETIRED)
+                .min_by_key(|(_, r)| r.receipt_id)
+                .map(|(i, _)| i)
+        })?;
+        self.last_receipt += 1;
+        let mut r = *row;
+        r.state = MODULE_ACTIVE;
+        r.retired_at_ms = 0;
+        r.receipt_id = self.last_receipt;
+        r.binding = receipt_binding(&r);
+        self.rows[at] = r;
+        Some(r.receipt_id)
+    }
+
+    /// Marks the active row of the image at `image_base` retired. Returns whether there was one.
+    pub fn retire(&mut self, image_base: u64, now: u64) -> bool {
+        let mut found = false;
+        for r in self.rows.iter_mut().filter(|r| r.state == MODULE_ACTIVE && r.image_base == image_base) {
+            r.state = MODULE_RETIRED;
+            r.retired_at_ms = now;
+            found = true;
+        }
+        found
+    }
+
+    /// Every receipt, oldest first.
+    pub fn receipts(&self) -> Vec<ModuleRow> {
+        let mut v: Vec<ModuleRow> = self.rows.iter().filter(|r| r.state != MODULE_FREE).copied().collect();
+        v.sort_by_key(|r| r.receipt_id);
+        v
+    }
+
+    /// The receipt of the image containing `addr`: the active one, else the newest retired one.
+    pub fn containing(&self, addr: usize) -> Option<ModuleRow> {
+        let hits = self.rows.iter().filter(|r| r.state != MODULE_FREE && r.contains(addr));
+        hits.max_by_key(|r| (r.state == MODULE_ACTIVE, r.receipt_id)).copied()
+    }
+}
+
+/// The mod slot bound to an image: the one whose call entry lies inside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlotBinding {
+    pub slot: u16,
+    pub generation: u32,
+    pub name: String,
+    pub version: String,
+    /// It has had a hook call within [`HEARTBEAT_STALE_MS`].
+    pub running: bool,
+}
+
+/// Finds the mod slot whose call entry lies inside `row`'s image.
+pub fn bind_slot(mods: &[ModSlot], row: &ModuleRow, now: u64) -> Option<SlotBinding> {
+    let (i, m) = mods.iter().enumerate().find(|(_, m)| m.generation != 0 && m.call != 0 && row.contains(m.call))?;
+    Some(SlotBinding {
+        slot: i as u16,
+        generation: m.generation,
+        name: name_of(&m.name).to_string(),
+        version: name_of(&m.version).to_string(),
+        running: now.saturating_sub(m.heartbeat_ms) < HEARTBEAT_STALE_MS,
+    })
+}
+
+/// A receipt with its live bus binding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleView {
+    pub row: ModuleRow,
+    /// `None` when no mod slot's call entry lies in the image (not registered yet, a retired
+    /// image whose slot a newer copy took over, or a mod without bus access).
+    pub slot: Option<SlotBinding>,
+}
+
+impl ModuleView {
+    /// Active, bound to a mod slot, and that slot's mod is running.
+    pub fn is_live(&self) -> bool {
+        self.row.state == MODULE_ACTIVE && self.slot.as_ref().is_some_and(|s| s.running)
+    }
+}
+
+/// Every receipt in the block at `block`, oldest first, each bound to its mod slot. Empty if the
+/// table isn't set up.
+///
+/// # Safety
+/// `block` is a live bus block and the caller holds its lock.
+pub unsafe fn module_views_at(block: *const Block, now: u64) -> Vec<ModuleView> {
+    let t = &*((block as usize + MODULE_TABLE_OFFSET) as *const ModuleTable);
+    if t.magic != MODULE_MAGIC {
+        return Vec::new();
+    }
+    let mods = &(*block).mods;
+    t.receipts().into_iter().map(|row| ModuleView { slot: bind_slot(mods, &row, now), row }).collect()
+}
+
+impl Bus {
+    /// Runs `f` on the shared module table, under the bus lock. `None` if the table's memory holds
+    /// something else.
+    pub fn with_modules<R>(&self, f: impl FnOnce(&mut ModuleTable) -> R) -> Option<R> {
+        let _l = self.lock();
+        // SAFETY: the table lies inside the committed bus block (checked at compile time) and is
+        // only touched under the lock we hold.
+        let t = unsafe { &mut *((self.block as usize + MODULE_TABLE_OFFSET) as *mut ModuleTable) };
+        t.ready().then(|| f(t))
+    }
+
+    /// Every receipt with its live mod-slot binding, oldest first.
+    pub fn modules(&self, now: u64) -> Vec<ModuleView> {
+        let _l = self.lock();
+        // SAFETY: we hold the lock; the block lives for the process.
+        unsafe { module_views_at(self.block, now) }
+    }
+
+    /// The receipt of the image containing `addr` (pass the address of a function in your own
+    /// image for your own receipt), with its binding.
+    pub fn module_containing(&self, addr: usize, now: u64) -> Option<ModuleView> {
+        let _l = self.lock();
+        // SAFETY: as above.
+        let t = unsafe { &*((self.block as usize + MODULE_TABLE_OFFSET) as *const ModuleTable) };
+        if t.magic != MODULE_MAGIC {
+            return None;
+        }
+        let row = t.containing(addr)?;
+        // SAFETY: as above.
+        let mods = unsafe { &(*self.block).mods };
+        Some(ModuleView { slot: bind_slot(mods, &row, now), row })
+    }
 }
 
 // --- Button prompts --------------------------------------------------------------------------------
@@ -1622,5 +2065,141 @@ mod tests {
 
     fn chord_held_in(t: *mut ChordTable, vk: u8, now: u64) -> bool {
         unsafe { chord_mask_at(t, now)[(vk >> 6) as usize] & (1u64 << (vk & 63)) != 0 }
+    }
+
+    /// A minimal PE32+ header: `SizeOfImage` and `TimeDateStamp` where a loader reads them.
+    fn fake_pe(size_of_image: u32, timestamp: u32, len: usize) -> Vec<u8> {
+        let mut b = alloc::vec![0u8; len.max(0x200)];
+        b[0..2].copy_from_slice(b"MZ");
+        b[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        b[0x80..0x84].copy_from_slice(b"PE\0\0");
+        b[0x88..0x8C].copy_from_slice(&timestamp.to_le_bytes());
+        b[0x98..0x9A].copy_from_slice(&[0x0B, 0x02]);
+        b[0x98 + 56..0x98 + 60].copy_from_slice(&size_of_image.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn pe_identity_reads_headers() {
+        let pe = fake_pe(0x5000, 0x6543_2100, 0x400);
+        assert_eq!(pe_identity(&pe), Some((0x5000, 0x6543_2100)));
+        assert_eq!(pe_identity(&pe[..0x90]), None, "truncated");
+        let mut bad = pe.clone();
+        bad[0x98] = 0x0B;
+        bad[0x99] = 0x01;
+        assert_eq!(pe_identity(&bad), None, "PE32, not PE32+");
+        assert_eq!(pe_identity(b"not a pe"), None);
+    }
+
+    fn facts<'a>(slot: u16, generation: u32, base: u64, loaded: &'a [u8], source: &'a [u8], now: u64) -> ModuleFacts<'a> {
+        ModuleFacts {
+            loader: MODULE_LOADER_CORE,
+            loader_slot: slot,
+            loader_generation: generation,
+            image_base: base,
+            mapped: pe_identity(loaded).unwrap_or((0x4000, 0)),
+            loaded_bytes: loaded,
+            source_bytes: source,
+            locked_read: true,
+            source_id: Some(FileId { volume_serial: 7, _pad: 0, file_index: 42, size: source.len() as u64, last_write: 9 }),
+            loaded_id: Some(FileId { volume_serial: 7, _pad: 0, file_index: 43, size: loaded.len() as u64, last_write: 10 }),
+            source_name: "mod_a.dll",
+            loaded_name: "0123456789abcdef_g1_mod_a.dll",
+            now_ms: now,
+        }
+    }
+
+    #[test]
+    fn module_receipts_publish_retire_and_bind() {
+        let mut mem: Vec<u64> = alloc::vec![0; SIZE / 8];
+        let b = mem.as_mut_ptr() as *mut Block;
+        unsafe { init_header(b) };
+        let bus = Bus { block: b, me: None };
+        assert!(bus.modules(0).is_empty(), "zeroed table: no receipts");
+
+        let v1 = fake_pe(0x4000, 111, 0x600);
+        let row1 = facts(0, 1, 0x1_8000_0000, &v1, &v1, 100).row();
+        assert_eq!(row1.sha256, crate::sha256::sha256(&v1));
+        assert_eq!(row1.source_sha256, row1.sha256);
+        assert_eq!((row1.image_size, row1.pe_timestamp, row1.file_size), (0x4000, 111, 0x600));
+        let want = MODULE_FLAG_SOURCE_MATCHES | MODULE_FLAG_LOCKED_READ | MODULE_FLAG_HEADERS_MATCH | MODULE_FLAG_SOURCE_ID | MODULE_FLAG_LOADED_ID;
+        assert_eq!(row1.flags, want);
+        assert_eq!(bus.with_modules(|t| t.publish(&row1, 100)), Some(Some(1)));
+
+        // The mod registers: its call entry lies inside its image, so the row binds to its slot.
+        let mut a = Bus { block: b, me: None };
+        unsafe extern "C" fn nothing(_: u32, _: *const u8, _: usize, _: *const u8, _: usize, _: *mut u8, _: usize, _: *mut usize) -> i32 {
+            0
+        }
+        a.register("other", "1", nothing, 100); // slot 0: its call entry is in no receipt's image
+        a.register("mod_a", "1.0", nothing, 100); // slot 1
+        unsafe { (*b).mods[1].call = 0x1_8000_1234 };
+        let views = bus.modules(200);
+        assert_eq!(views.len(), 1);
+        let s = views[0].slot.clone().expect("bound");
+        assert_eq!((s.slot, s.generation, s.name.as_str(), s.running), (1, 1, "mod_a", true));
+        assert!(views[0].is_live() && views[0].row.binding_ok());
+        assert_eq!(bus.module_containing(0x1_8000_3FFF, 200).map(|v| v.row.receipt_id), Some(1));
+        assert!(bus.module_containing(0x1_8000_4000, 200).is_none(), "one past the image");
+        assert!(!bus.modules(100 + HEARTBEAT_STALE_MS).first().unwrap().is_live(), "stale heartbeat");
+
+        // Hot replace: the loader publishes generation 2 of the same slot at another base; the new
+        // copy registers and takes the mod slot over. Generation 1 reads retired and unbound.
+        let mut v2 = fake_pe(0x5000, 222, 0x700);
+        v2[0x300] = 1;
+        let mut source = v2.clone();
+        source[0x301] = 9; // the source changed again after the copy was made
+        let row2 = facts(0, 2, 0x1_9000_0000, &v2, &source, 300).row();
+        assert_ne!(row2.sha256, row2.source_sha256);
+        assert_eq!(row2.flags & MODULE_FLAG_SOURCE_MATCHES, 0);
+        assert_eq!(bus.with_modules(|t| t.publish(&row2, 300)), Some(Some(2)));
+        a.register("mod_a", "1.1", nothing, 300);
+        unsafe { (*b).mods[1].call = 0x1_9000_0010 };
+        let views = bus.modules(310);
+        assert_eq!(views.len(), 2);
+        assert_eq!((views[0].row.state, views[0].row.retired_at_ms), (MODULE_RETIRED, 300));
+        assert!(views[0].slot.is_none() && !views[0].is_live(), "the old mapping is no longer the slot's");
+        assert!(views[0].row.binding_ok(), "retiring keeps the binding valid");
+        assert_eq!(views[1].row.state, MODULE_ACTIVE);
+        assert_eq!(views[1].slot.as_ref().map(|s| (s.slot, s.generation)), Some((1, 2)));
+        // An address in the old image still finds its (retired) receipt.
+        assert_eq!(bus.module_containing(0x1_8000_0010, 310).map(|v| v.row.state), Some(MODULE_RETIRED));
+
+        // Tampering shows.
+        unsafe {
+            let t = &mut *((b as usize + MODULE_TABLE_OFFSET) as *mut ModuleTable);
+            let r = t.rows.iter_mut().find(|r| r.receipt_id == 2).unwrap();
+            r.sha256[0] ^= 1;
+        }
+        assert!(!bus.modules(310)[1].row.binding_ok());
+
+        // Explicit retire (unload) and reuse of retired rows when the table is full.
+        assert_eq!(bus.with_modules(|t| t.retire(0x1_9000_0000, 400)), Some(true));
+        assert_eq!(bus.with_modules(|t| t.retire(0x1_9000_0000, 400)), Some(false));
+        bus.with_modules(|t| {
+            for k in 0..MODULE_ROWS as u64 {
+                let mut r = row1;
+                r.loader_slot = 10 + k as u16;
+                r.image_base = 0x2_0000_0000 + k * 0x10_0000;
+                assert!(t.publish(&r, 500).is_some(), "retired rows are reused, oldest first");
+            }
+            assert!(t.receipts().iter().all(|r| r.state == MODULE_ACTIVE), "both retired rows were reused");
+            let mut r = row1;
+            r.loader_slot = 999;
+            r.image_base = 0x3_0000_0000;
+            assert_eq!(t.publish(&r, 600), None, "every row active");
+            // Mapping over an address range an active row claims retires it (memory was reused).
+            let mut r = row1;
+            r.loader_slot = 1000;
+            r.image_base = 0x2_0000_0000 + 0x1000;
+            assert!(t.publish(&r, 700).is_some());
+            assert!(t.containing(0x2_0000_0000).is_none(), "the overlapped row was retired, then reused");
+            assert_eq!(t.containing(0x2_0000_1000).map(|r| r.loader_slot), Some(1000));
+        });
+
+        // Memory that holds something else is left alone.
+        unsafe { *((b as usize + MODULE_TABLE_OFFSET) as *mut u64) = 0x1234 };
+        assert!(bus.with_modules(|_| ()).is_none());
+        assert!(bus.modules(0).is_empty());
     }
 }

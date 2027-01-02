@@ -6,6 +6,10 @@ Each release starts with a `> ` summary of at most 3 sentences: it is what the l
 update card shows (the publish script refuses a release without one). The bullets below
 it are the full details, shown under "Full changelog".
 
+## Unreleased
+
+- **Active-module receipts (#17)**: `viper_core.dll` and the hot-reload host publish a read-only receipt for every mod image they map in a new append-only bus table (bus layout v1 and `VIPER_LINK` ABI v2 unchanged): SHA-256 of the exact bytes of the mapped per-process copy (read under a share-deny-write lock held across `LoadLibraryExW`), SHA-256 and file identity (volume serial, file index, size, last write) of the source file, image base / size / PE timestamp from the mapping, loader slot and generation, a binding hash over all of them, and a `retired` flag for replaced or unloaded images. The Rust SDK adds `Game::active_module()`, `Game::active_modules()` and `Game::is_active_generation()` (`ActiveModuleInfo` with the live bus slot and generation), and the overlay pipe's `{"type":"list_mods"}` reply carries the same receipts with full paths for external verifiers. `viper_rt::sha256` is a new `no_std` SHA-256.
+
 ## v0.3.14 - 2026-12-31
 > Adds full LarpMoreBetter (LMB) support in `viper_core.dll` (TLS rewrite and bounded runtime-detour tolerance), zero-exe standalone framework installer with in-DLL background auto-updates, and `Vehicle::is_radio_on()` / `Vehicle::set_radio_on(bool)` in the Rust SDK.
 

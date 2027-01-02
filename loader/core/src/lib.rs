@@ -574,6 +574,8 @@ pub struct Loaded {
     pub notice_slot: Option<usize>,
     pub dll_hash: u64,
     pub config: Vec<u8>,
+    /// What was mapped: published to the bus module table once the mod is linked.
+    pub receipt: receipts::Receipt,
 }
 
 /// Loads every mod in `dir` (file-name order, case-insensitive) from a copy in `cache`, and
@@ -607,7 +609,7 @@ fn load_mods(dir: &str, cache: &str, refused: &mut Vec<(String, String)>) -> Vec
             break;
         }
         let path = format!("{dir}\\{name}");
-        let Some(bytes) = read_file(&path, rthot::MAX_DLL) else {
+        let Some((bytes, source_id)) = receipts::read_source(&path, rthot::MAX_DLL) else {
             log!("mod {name}: cannot read it (error {})", last_error());
             continue;
         };
@@ -656,14 +658,14 @@ fn load_mods(dir: &str, cache: &str, refused: &mut Vec<(String, String)>) -> Vec
             }
         }
         keep.push(copy.clone());
-        let w = wide(&copy);
-        let base = unsafe { LoadLibraryExW(w.as_ptr(), core::ptr::null_mut(), 0) };
-        if base == 0 {
-            let e = last_error();
-            log!("mod {name}: the system loader refused it (error {e})");
-            refused.push((name.clone(), format!("Windows refused to load it (error {e})")));
-            continue;
-        }
+        let (base, receipt) = match receipts::load_copy(&copy, &path, &bytes, source_id) {
+            Ok(v) => v,
+            Err(e) => {
+                log!("mod {name}: the system loader refused it (error {e})");
+                refused.push((name.clone(), format!("Windows refused to load it (error {e})")));
+                continue;
+            }
+        };
         // SAFETY: an image the system loader just mapped.
         let (link, entry, unload, reload_config, early, table_slot, home_slot) = unsafe {
             (
@@ -705,6 +707,7 @@ fn load_mods(dir: &str, cache: &str, refused: &mut Vec<(String, String)>) -> Vec
             notice_slot,
             dll_hash,
             config,
+            receipt,
         });
     }
     for (f, d) in list(cache) {
@@ -1412,6 +1415,7 @@ mod beta_logs;
 mod framework_update;
 mod hot;
 mod ipc;
+mod receipts;
 mod keyremap;
 mod vise;
 
